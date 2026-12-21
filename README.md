@@ -1,0 +1,106 @@
+# `ve` — Agent-First Video Editor
+
+`ve` is a CLI-native video editor built for AI coding agents and multi-agent swarms. Every project is a tiny JSON document (`ve.json`, typically 2–8 KB per revision) with deterministic frame-grid compilation, visual/audio inspection tools, reactive HTML/WebGL overlays, a live browser director stage (`ve play`), and DaVinci Resolve `.otio` export.
+
+Only **3 Python runtime dependencies** (`msgspec`, `numpy`, `pillow`) plus `ffmpeg`/`ffprobe`.
+
+## Highlights
+
+- **Tiny JSON timelines, zero video duplication:** Every edit and `--alt` branch is a small JSON snapshot in `.ve/history/`. Source footage stays untouched in place.
+- **Swarm-native concurrency:**
+  - **Scoped writes (`--scope`):** Restrict agents to lanes (`visuals`, `audio`, `cuts`) and/or program spans (`0s-30s`, `f0-f900`, `k1`). Span scopes prevent downstream ripple.
+  - **Optimistic conflict-free merge (`--rev N --merge`):** Parallel agents writing non-overlapping spans or separate track lanes merge atomically under `fcntl.flock`; overlapping writes or cut changes return structured `code: "CONFLICT"` errors.
+  - **Branch variants (`version`, `--alt`, `merge`, `promote`):** Prototype hooks or beat slices in isolated branches, then `merge` disjoint track branches or `promote` a full cut variant onto `main`.
+  - **Provenance & selective rollback (`--by <agent>`, `ve undo --by <agent>`):** Tag every edit with its author, inspect it in `ve show tracks` and `ve play` tooltips, or roll back one agent's track edits in a single atomic revision.
+- **Audio & visual signals (`ve show map`):** Cached voice-energy RMS and visual-motion curves surface visual droughts, `emphasis_flat` moments, `visual_spikes`, and `silence_dips`.
+- **Reactive HTML/WebGL plates (`ve run html`):** Renders static or animated HTML/Canvas/WebGL overlays via headless Chrome CDP with `window.__veContext` and `window.__veSignal(t)` (`audio`, `motion`, `words`, `cuts`), plus optional subject cutout compositing (`depth=behind`).
+- **Live director stage (`ve play`):** Zero-build browser UI with SSE live reload, proxy preview caching (auto-pruned per branch), timeline ribbon, audio/motion sparkline, storyboard drawer, and branch switcher.
+- **Technical verification (`ve check --final`):** Verifies frame-exact CFR output, resolution, frame rate, audio loudness (LUFS) and true peak (dBFS), and zero hard findings.
+- **DaVinci Resolve handoff (`ve export otio`):** Exports clean OpenTimelineIO `.otio` timelines with speed ramps, J/L cuts, dialogue/system audio tracks, and markers.
+
+## Requirements
+
+- Python 3.11 (`uv` recommended)
+- `ffmpeg` and `ffprobe` on `PATH`
+- Optional: `google-chrome-stable` (for `ve run html` plates), NVIDIA NVENC / Apple VideoToolbox (automatic GPU encoding), `ve-render` (optional GPU compositor backend).
+
+## Install
+
+```bash
+uv sync
+uv run ve --help
+```
+
+Or install into your `PATH`:
+
+```bash
+uv tool install .
+```
+
+## Quickstart
+
+```bash
+# 1. Initialize a project from raw clips (or a Klippt handoff.json)
+ve init clip1.mp4 clip2.mp4 --preset short   # presets: short | split | youtube
+
+# 2. Inspect pacing, droughts, and voice/motion beats
+ve show map
+ve show cuts
+ve look storyboard
+
+# 3. Edit declaratively (every command returns structured JSON)
+ve do "edge k1 end c0@12.5s" "text 0s 'Ship faster' dur=2.5s" "zoom k1 1.15 ease=snappy"
+
+# 4. Watch live in the browser while editing
+ve play
+
+# 5. Render and verify
+ve render --final
+ve check --final
+ve export otio
+```
+
+## Multi-Agent Swarm Workflow
+
+Multiple agents can safely edit the same project concurrently:
+
+```bash
+# Visual designer agent owns visuals on 0s–20s
+ve do "hook 0s '24 hours -> 3 seconds' dur=3s" "zoom 4s 1.2 dur=4s" \
+  --by opus --scope visuals,0s-20s --rev 4 --merge
+
+# Audio/pacing agent concurrently owns audio across the whole timeline
+ve do "sfx 3.2s whoosh.wav" "audio-fx k1 gain=1.5" \
+  --by codex --scope audio --rev 4 --merge
+
+# Or build isolated beat/hook branches and merge them cleanly
+ve do "version hook-a" "version hook-b"
+ve do "hook 0s 'Option A' dur=2.5s" --alt hook-a --by opus
+ve do "sfx 0.2s hit.wav" --alt hook-b --by codex
+ve do "merge hook-a hook-b"
+
+# Roll back one agent's track edits without touching anyone else's work
+ve undo --by opus
+```
+
+## Configuration
+
+| Env var | Purpose |
+|---|---|
+| `VE_SFX_DIR` | Local sound-effects folder searched by `ve run sfx` (defaults to `~/dev/sfx-library`) |
+| `VE_CUDA_LIBS` | Optional extra CUDA library path prepended to `LD_LIBRARY_PATH` when present |
+
+## Architecture & Development
+
+`vedit/v2/core/` is a strictly pure functional core (zero I/O, enforced via `import-linter`). All media I/O, locking, caching, rendering, and browser serving live in the outer layers.
+
+```bash
+uv run pytest
+uv run pyright
+uv run ruff check vedit tests
+uv run lint-imports
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

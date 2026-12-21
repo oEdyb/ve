@@ -1,0 +1,109 @@
+from collections.abc import Sequence
+from typing import TypedDict
+
+from .timeline import CompiledTimeline
+
+
+class Signals(TypedDict):
+    bucket_s: float
+    audio: list[float]
+    motion: list[float]
+
+
+def detect_beats(
+    t: CompiledTimeline, audio: Sequence[float], motion: Sequence[float], bucket_s: float, limit: int = 30
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, int]]:
+    duration = t.frames / t.fps
+    visual = [(lo / t.fps, hi / t.fps) for op, lo, hi in t.pins if op.name in ("place", "text", "hook", "zoom", "cam", "layout")]
+    result: dict[str, list[dict[str, object]]] = {"emphasis_flat": [], "visual_spikes": [], "silence_dips": []}
+    totals: dict[str, int] = {"emphasis_flat": 0, "visual_spikes": 0, "silence_dips": 0}
+    lengths = {
+        "emphasis_flat": min(len(audio), len(motion)),
+        "visual_spikes": len(motion),
+        "silence_dips": len(audio),
+    }
+
+    for name, spans in result.items():
+        count = lengths[name]
+        if not count:
+            continue
+
+        def boundary(i: int, n: int = count) -> float:
+            return duration if i == n else min(duration, round(i * bucket_s, 8))
+
+        start = 0
+        for i in range(count + 1):
+            if i < count:
+                if name == "emphasis_flat":
+                    active = (
+                        audio[i] >= 0.65 and motion[i] <= 0.15 and not any(lo < boundary(i + 1) and hi > boundary(i) for lo, hi in visual)
+                    )
+                elif name == "visual_spikes":
+                    active = motion[i] >= 0.70
+                else:
+                    active = audio[i] <= 0.08
+                if active:
+                    continue
+            if start < i:
+                left, right = boundary(start), boundary(i)
+                if name != "silence_dips" or right - left >= 1:
+                    totals[name] += 1
+                    if len(spans) < limit:
+                        row: dict[str, object] = dict(from_s=left, to_s=right)
+                        if name == "silence_dips":
+                            row["duration_s"] = round(right - left, 8)
+                        else:
+                            row["motion"] = max(motion[start:i])
+                            if name == "emphasis_flat":
+                                row["audio"] = max(audio[start:i])
+                        spans.append(row)
+            start = i + 1
+    return result, totals
+
+
+def timeline_map(t: CompiledTimeline, limit: int = 100, signals: Signals | None = None, include_signals: bool = False) -> dict[str, object]:
+    duration = t.frames / t.fps
+    step = round(15 * t.fps)
+    windows: list[dict[str, object]] = []
+    total = (t.frames + step - 1) // step
+    for a in range(0, min(t.frames, limit * step), step):
+        b = min(t.frames, a + step)
+        active = [op for op, lo, hi in t.pins if lo < b and hi > a]
+        windows.append(
+            dict(
+                from_s=a / t.fps,
+                to_s=b / t.fps,
+                cuts=sum(a <= s.start_frame < b for s in t.shots),
+                visuals=[o.id for o in active if o.name in ("place", "text", "hook", "layout", "cam")][:100],
+                zooms=[o.id for o in active if o.name == "zoom"][:100],
+                music=[o.id for o in active if o.name == "music"][:100],
+            )
+        )
+    spans: list[tuple[int, int]] = []
+    for op, lo, hi in t.pins:
+        if op.name in ("layout", "cam"):
+            spans.extend([(lo, lo), (hi, hi)])
+        elif op.name in ("place", "text", "hook", "zoom"):
+            spans.append((lo, hi))
+    cursor = 0
+    droughts: list[dict[str, float]] = []
+    for lo, hi in sorted(spans + [(t.frames, t.frames)]):
+        if lo - cursor >= 8 * t.fps:
+            droughts.append(dict(from_s=cursor / t.fps, to_s=lo / t.fps, duration_s=(lo - cursor) / t.fps))
+        cursor = max(cursor, hi)
+    result: dict[str, object] = dict(
+        duration_s=duration,
+        cuts=len(t.shots),
+        cuts_per_min=len(t.shots) * 60 / duration if duration else 0,
+        windows=windows,
+        total=total,
+        truncated=total > limit,
+        visual_droughts=droughts[:limit],
+        droughts_total=len(droughts),
+    )
+    if signals is not None:
+        beats, beats_total = detect_beats(t, **signals, limit=limit)
+        result.update(beats=beats, beats_total=beats_total, signals_bucket_s=signals["bucket_s"])
+        if include_signals:
+            result["signals"] = signals
+    return result

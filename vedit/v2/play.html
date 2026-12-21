@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ve play</title>
+<style>
+:root {
+  --bg: #0b0c0e; --panel: #121418; --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16);
+  --text: #e7e9ee; --dim: #8a909c; --faint: #5a606b;
+  --cyan: #5fd4e6; --emerald: #4fd1a1; --violet: #a99cf5; --amber: #f0b44c; --rose: #f2647e;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Inter, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.3 var(--sans); overflow: hidden; }
+button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); height: 24px; padding: 0 8px; cursor: pointer; border-radius: 3px; }
+button:hover { border-color: var(--line2); background: rgba(255,255,255,0.03); }
+button.on { border-color: var(--cyan); color: var(--cyan); }
+.mono, .tc { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; vertical-align: -2px; }
+
+#app { display: grid; grid-template-rows: 44px minmax(0,1fr) 36px auto; height: 100%; }
+
+/* top bar */
+#bar { display: flex; align-items: center; gap: 14px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--bg); white-space: nowrap; }
+.tag { font-family: var(--mono); font-size: 11px; color: var(--dim); text-transform: lowercase; }
+#live { display: flex; align-items: center; gap: 6px; }
+#dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+#dot.on { background: var(--emerald); animation: pulse 2s ease-in-out infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 4px rgba(79,209,161,0.12); } }
+#versions { display: flex; gap: 4px; }
+#versions button { height: 22px; padding: 0 9px; font-family: var(--mono); font-size: 11px; border-radius: 11px; }
+.stats { display: flex; gap: 14px; margin-left: auto; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.stat b { font-weight: 500; color: var(--text); }
+.stat i { font-style: normal; color: var(--faint); margin-left: 3px; }
+.stat.hard b { color: var(--rose); } .stat.adv b { color: var(--amber); } .stat.dry b { color: var(--amber); }
+.stat.zero b { color: var(--faint); }
+.sep { width: 1px; height: 18px; background: var(--line); }
+
+/* stage */
+#stage { position: relative; display: flex; align-items: center; justify-content: center; padding: 14px; min-height: 0; background: radial-gradient(ellipse at center, #111317 0%, var(--bg) 70%); }
+#frame { position: relative; max-width: 100%; max-height: 100%; border: 1px solid var(--line2); background: #000; }
+#frame video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
+#veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--dim); font-family: var(--mono); font-size: 11px; }
+#veil.gone { display: none; }
+#veil .err { color: var(--rose); max-width: 80%; text-align: center; }
+#veil .fix { color: var(--faint); }
+#bigplay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity .15s; cursor: pointer; }
+#frame:hover #bigplay.paused { opacity: 1; }
+#bigplay span { width: 54px; height: 54px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.4); display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.35); }
+#bigplay svg { width: 20px; height: 20px; fill: #fff; stroke: none; }
+.spin { width: 14px; height: 14px; border: 1px solid var(--line2); border-top-color: var(--cyan); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* transport */
+#transport { display: flex; align-items: center; gap: 6px; padding: 0 14px; border-top: 1px solid var(--line); background: var(--panel); white-space: nowrap; overflow: hidden; }
+#transport button { height: 24px; min-width: 28px; padding: 0 6px; }
+#tc { font-size: 13px; margin: 0 8px 0 6px; color: var(--text); }
+#tc i { font-style: normal; color: var(--faint); }
+#fr { color: var(--faint); font-size: 11px; }
+.badge { font-family: var(--mono); font-size: 11px; padding: 2px 6px; border: 1px solid var(--line2); border-radius: 3px; color: var(--text); }
+#active { display: flex; gap: 4px; margin-left: 6px; overflow: hidden; }
+#active .badge { border-color: transparent; background: rgba(255,255,255,0.05); color: var(--dim); }
+#active .badge.v { color: var(--cyan); } #active .badge.z { color: var(--violet); } #active .badge.a { color: var(--emerald); }
+#status { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--faint); display: flex; align-items: center; gap: 6px; }
+#status.warn { color: var(--rose); }
+
+/* ribbon */
+#l-wave { display:block; width:100%; height:16px; pointer-events:none; stroke-width:1; }
+.pin.emphasis { transform:translateX(-50%); background:linear-gradient(90deg, transparent 38%, #34d39999 38% 62%, transparent 62%); }
+#ribbon { position: relative; border-top: 1px solid var(--line); background: var(--bg); padding: 0 14px 10px; user-select: none; }
+#lanes { position: relative; cursor: col-resize; touch-action: none; }
+.lane { position: relative; height: 22px; border-bottom: 1px solid var(--line); }
+.lane.ruler { height: 18px; }
+.lane.pins { height: 14px; border-bottom: none; }
+.lane.short { height: 14px; }
+.lane > .name { position: absolute; left: -2px; top: 50%; transform: translate(-100%, -50%); font-family: var(--mono); font-size: 9px; color: var(--faint); padding-right: 6px; }
+#ribbon { padding-left: 46px; }
+.tick { position: absolute; top: 0; height: 100%; border-left: 1px solid var(--line); }
+.tick span { position: absolute; left: 3px; top: 3px; font-family: var(--mono); font-size: 9px; color: var(--faint); }
+.cut { position: absolute; top: 3px; bottom: 3px; border-left: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.035); font-family: var(--mono); font-size: 10px; color: var(--dim); padding: 0 4px; overflow: hidden; white-space: nowrap; display: flex; align-items: center; gap: 4px; }
+.cut.odd { background: rgba(255,255,255,0.07); }
+.cut.now { background: rgba(95,212,230,0.14); color: var(--text); }
+.cut em { font-style: normal; color: var(--amber); }
+.bar { position: absolute; height: 8px; border-radius: 1px; opacity: .85; }
+.bar:hover { opacity: 1; outline: 1px solid rgba(255,255,255,0.5); }
+.k-place { background: var(--cyan); } .k-text, .k-hook { background: #e6e1a9; } .k-hook { background: #f5d36a; }
+.k-zoom { background: var(--violet); } .k-cam, .k-layout { background: #6f8fb6; }
+.k-sfx { background: var(--emerald); } .k-music { background: rgba(79,209,161,0.45); } .k-audio-fx { background: rgba(79,209,161,0.25); }
+.drought { position: absolute; top: 0; bottom: 0; pointer-events: none; background: repeating-linear-gradient(135deg, rgba(240,180,76,0.10) 0 2px, transparent 2px 7px); border-left: 1px solid rgba(240,180,76,0.35); border-right: 1px solid rgba(240,180,76,0.35); }
+.pin { position: absolute; top: 2px; width: 9px; height: 9px; transform: translateX(-50%) rotate(45deg); cursor: pointer; }
+.pin.hard { background: var(--rose); } .pin.advisory { background: var(--amber); }
+#head { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--text); pointer-events: none; }
+#head::before { content: ""; position: absolute; top: 0; left: -4px; border: 4px solid transparent; border-top-color: var(--text); }
+
+/* tooltip */
+#tip { position: fixed; z-index: 30; pointer-events: none; background: #1a1d23; border: 1px solid var(--line2); padding: 6px 8px; font-family: var(--mono); font-size: 11px; max-width: 360px; display: none; border-radius: 3px; }
+#tip b { font-weight: 600; } #tip .d { color: var(--dim); } #tip .f { color: var(--cyan); margin-top: 3px; }
+
+/* storyboard drawer */
+#board { position: fixed; inset: 44px 0 0 0; z-index: 20; background: rgba(11,12,14,0.96); display: none; align-items: center; justify-content: center; padding: 24px; }
+#board.open { display: flex; }
+#board img { max-width: 100%; max-height: 100%; border: 1px solid var(--line2); }
+#board .spin { position: absolute; }
+
+#toast { position: fixed; left: 50%; top: 56px; transform: translateX(-50%); background: #1a1d23; border: 1px solid var(--line2); padding: 5px 10px; font-family: var(--mono); font-size: 11px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 40; border-radius: 3px; }
+#toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="app" data-stage="director">
+  <header id="bar">
+    <span class="tag" id="preset">—</span>
+    <span id="live" title="Live: ve.json"><span id="dot"></span><span class="tag mono" id="rev">r—</span></span>
+    <div class="sep"></div>
+    <div id="versions"></div>
+    <div class="stats">
+      <span class="stat" title="Duration"><b id="s-dur">0:00.0</b></span>
+      <span class="stat" title="Cuts per minute"><b id="s-cpm">0</b><i>cuts/min</i></span>
+      <span class="stat dry" id="w-dry" title="Visual droughts ≥8s"><b id="s-dry">0</b><i>dry</i></span>
+      <span class="stat hard" id="w-hard" title="Hard findings"><b id="s-hard">0</b><i>hard</i></span>
+      <span class="stat adv" id="w-adv" title="Advisory findings"><b id="s-adv">0</b><i>adv</i></span>
+    </div>
+    <div class="sep"></div>
+    <button id="b-board" title="Storyboard (S)"><svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="5" height="5"/><rect x="9.5" y="2.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="4"/><rect x="9.5" y="9.5" width="5" height="4"/></svg></button>
+    <button id="b-note" title="Copy note (N)"><svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="9" height="10" rx="1"/><path d="M11.5 4.5v-2a1 1 0 0 0-1-1h-7a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h1"/></svg></button>
+  </header>
+
+  <main id="stage">
+    <div id="frame">
+      <video id="video" preload="auto" playsinline></video>
+      <div id="bigplay" class="paused"><span><svg viewBox="0 0 16 16"><path d="M5 3l8 5-8 5z"/></svg></span></div>
+      <div id="veil"><div class="spin"></div><div id="veil-msg">rendering proxy</div></div>
+    </div>
+  </main>
+
+  <nav id="transport">
+    <button id="t-back" title="−1 frame (,)"><svg viewBox="0 0 16 16"><path d="M10 4L6 8l4 4"/><path d="M4 4v8"/></svg></button>
+    <button id="t-play" title="Play/Pause (Space)"><svg viewBox="0 0 16 16" id="i-play"><path d="M5 3l8 5-8 5z" fill="currentColor"/></svg></button>
+    <button id="t-fwd" title="+1 frame (.)"><svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/><path d="M12 4v8"/></svg></button>
+    <button id="t-rate" class="mono" title="Speed">1x</button>
+    <span id="tc" class="tc">0:00.0<i> / 0:00.0</i></span>
+    <span id="fr" class="tc">f0</span>
+    <span id="cutnow" class="badge">k—</span>
+    <span id="active"></span>
+    <span id="status"></span>
+  </nav>
+
+  <section id="ribbon">
+    <div id="lanes">
+      <div class="lane ruler" id="l-ruler"></div>
+      <div class="lane pins" id="l-pins"><span class="name">find</span></div>
+      <div class="lane" id="l-cuts"><span class="name">cuts</span></div>
+      <div class="lane short" id="l-vis"><span class="name">vis</span></div>
+      <div class="lane short" id="l-mot"><span class="name">motion</span></div>
+      <div class="lane short" id="l-aud"><span class="name">audio</span></div>
+      <svg id="l-wave" viewBox="0 0 1000 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div id="l-dry"></div>
+      <div id="head"></div>
+    </div>
+  </section>
+</div>
+
+<div id="board"><div class="spin"></div><img id="board-img" alt=""></div>
+<div id="tip"></div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const params = new URLSearchParams(location.search);
+let alt = params.has("alt") ? (params.get("alt") === "main" ? null : params.get("alt") || null) : undefined;
+let S = null;            // stage state
+let rev = null;
+let fp = null;
+let shuttle = 0;         // J/L shuttle: negative = reverse
+let rafReverse = 0;
+let renderToken = 0;
+let virtual = 0;         // playhead when no video
+const RATES = [1, 1.5, 2];
+
+const fmt = (s) => {
+  s = Math.max(0, s || 0);
+  const m = Math.floor(s / 60), r = s - m * 60;
+  return `${m}:${r.toFixed(1).padStart(4, "0")}`;
+};
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const now = () => (S && hasVideo() ? video.currentTime : virtual);
+const hasVideo = () => !!video.currentSrc && video.readyState >= 1;
+const pct = (t) => (S && S.duration_s ? (100 * t) / S.duration_s : 0) + "%";
+const q = (extra = {}) => {
+  const p = new URLSearchParams(extra);
+  if (alt !== undefined) p.set("alt", alt || "main");
+  const s = p.toString();
+  return s ? "?" + s : "";
+};
+
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove("show"), 1400);
+}
+
+function status(html, warn = false) {
+  $("status").innerHTML = html;
+  $("status").classList.toggle("warn", warn);
+}
+
+/* ---------- state ---------- */
+async function loadState(token) {
+  let res, data;
+  try {
+    res = await fetch("/api/state" + q());
+    data = await res.json();
+  } catch (err) {
+    if (token === renderToken) status(esc(err.message || "offline"), true);
+    return null;
+  }
+  if (token !== renderToken) return null;
+  if (!res.ok || data.ok === false) {
+    status(esc(data.error || res.status), true);
+    return null;
+  }
+  S = data;
+  alt = S.alt || null;
+  rev = S.rev;
+  fp = S.fp || null;
+  drawBar();
+  fitFrame();
+  drawRibbon();
+  tick();
+  return S;
+}
+
+function drawBar() {
+  $("preset").textContent = S.preset;
+  $("rev").textContent = "r" + S.rev;
+  $("s-dur").textContent = fmt(S.duration_s);
+  $("s-cpm").textContent = Math.round(S.cuts_per_min * 10) / 10;
+  const hard = S.findings.filter((f) => f.sev === "hard").length;
+  const adv = S.findings.length - hard;
+  $("s-dry").textContent = S.droughts.length;
+  $("s-hard").textContent = hard;
+  $("s-adv").textContent = adv;
+  $("w-dry").classList.toggle("zero", !S.droughts.length);
+  $("w-hard").classList.toggle("zero", !hard);
+  $("w-adv").classList.toggle("zero", !adv);
+  const box = $("versions");
+  box.innerHTML = "";
+  for (const v of S.versions) {
+    const b = document.createElement("button");
+    b.textContent = v;
+    b.className = (alt || "main") === v ? "on" : "";
+    b.onclick = () => switchVersion(v === "main" ? null : v);
+    box.appendChild(b);
+  }
+}
+
+function fitFrame() {
+  const stage = $("stage"), frame = $("frame");
+  const pad = 28, w = stage.clientWidth - pad, h = stage.clientHeight - pad;
+  const ar = S ? S.canvas.width / S.canvas.height : 9 / 16;
+  let fw = w, fh = w / ar;
+  if (fh > h) { fh = h; fw = h * ar; }
+  frame.style.width = Math.max(0, Math.floor(fw)) + "px";
+  frame.style.height = Math.max(0, Math.floor(fh)) + "px";
+}
+
+/* ---------- ribbon ---------- */
+function tipAttrs(title, lines, fix) {
+  return `data-tip="${esc(JSON.stringify({ title, lines, fix }))}"`;
+}
+
+function drawRibbon() {
+  const D = S.duration_s || 1;
+  const { audio, motion, bucket_s } = S.signals;
+  function curve(values) {
+    if (!values.length) return "";
+    const y = v => 15 - 14 * v;
+    const points = values.map((v, i) => {
+      const a = i * bucket_s, b = i === values.length - 1 ? D : Math.min(D, (i + 1) * bucket_s);
+      return `L${((a + b) / 2 / D) * 1000},${y(v)}`;
+    });
+    return `M0,${y(values[0])} ${points.join(" ")} L1000,${y(values.at(-1))}`;
+  }
+  $("l-wave").innerHTML = (audio.length || motion.length) ? `
+    ${audio.length ? `<path d="${curve(audio)} L1000,16 H0 Z" vector-effect="non-scaling-stroke" fill="rgba(52,211,153,.12)" stroke="rgba(52,211,153,.35)"/>` : ""}
+    ${motion.length ? `<path d="${curve(motion)}" vector-effect="non-scaling-stroke" stroke="rgba(56,189,248,.45)"/>` : ""}` : "";
+  // ruler
+  const step = [1, 2, 5, 10, 15, 30, 60, 120].find((s) => D / s <= 14) || 300;
+  let html = "";
+  for (let t = 0; t <= D - step * 0.25; t += step) html += `<div class="tick" style="left:${pct(t)}"><span>${fmt(t).replace(/\.0$/, "")}</span></div>`;
+  $("l-ruler").innerHTML = html;
+  // cuts
+  html = '<span class="name">cuts</span>';
+  S.shots.forEach((s, i) => {
+    const sp = s.speed !== 1 ? `<em>${s.speed}x</em>` : "";
+    const jl = (s.audio_lead_s ? ` L${s.audio_lead_s}s` : "") + (s.audio_trail_s ? ` J${s.audio_trail_s}s` : "");
+    html += `<div class="cut ${i % 2 ? "odd" : ""}" data-cut="${esc(s.id)}" style="left:${pct(s.start_s)};width:${pct(s.end_s - s.start_s)}" ${tipAttrs(s.id, [`${fmt(s.start_s)} → ${fmt(s.end_s)}`, `${s.source}${s.speed !== 1 ? " · " + s.speed + "x" : ""}${jl}`])}>${esc(s.id)}${sp}</div>`;
+  });
+  $("l-cuts").innerHTML = html;
+  // tracks
+  const lanes = { vis: [], mot: [], aud: [] };
+  for (const [field, items] of Object.entries(S.tracks)) {
+    for (const it of items) {
+      const lane = it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].includes(it.kind) ? "mot" : "vis";
+      lanes[lane].push(it);
+    }
+  }
+  for (const [lane, items] of Object.entries(lanes)) {
+    const name = { vis: "vis", mot: "motion", aud: "audio" }[lane];
+    // stack overlapping bars into 2 rows
+    const ends = [-1, -1];
+    let h = `<span class="name">${name}</span>`;
+    items.sort((a, b) => a.start_s - b.start_s);
+    for (const it of items) {
+      const row = ends[0] <= it.start_s ? 0 : ends[1] <= it.start_s ? 1 : 0;
+      ends[row] = it.end_s;
+      h += `<div class="bar k-${esc(it.kind)}" style="left:${pct(it.start_s)};width:max(2px,${pct(it.end_s - it.start_s)});top:${row ? 8 : 2}px;height:${items.length > 1 ? 5 : 8}px" data-seek="${it.start_s}" ${tipAttrs(`${it.id} · ${it.kind}${it.by ? ` · by ${it.by}` : ""}`, [it.label, `${fmt(it.start_s)} → ${fmt(it.end_s)}`])}></div>`;
+    }
+    $("l-" + lane).innerHTML = h;
+  }
+  // droughts
+  $("l-dry").innerHTML = S.droughts.map((d) => `<div class="drought" style="left:${pct(d.start_s)};width:${pct(d.duration_s)}"></div>`).join("");
+  $("l-dry").style.cssText = "position:absolute;left:0;right:0;top:18px;bottom:0;pointer-events:none";
+  // findings
+  html = '<span class="name">find</span>';
+  for (const b of S.beats.emphasis_flat) {
+    html += `<div class="pin emphasis" style="left:${pct(b.from_s)}" data-seek="${b.from_s}" ${tipAttrs("EMPHASIS_FLAT", [`${fmt(b.from_s)} → ${fmt(b.to_s)}`])}></div>`;
+  }
+  for (const f of S.findings) {
+    if (f.time_s == null) continue;
+    html += `<div class="pin ${esc(f.sev)}" style="left:${pct(f.time_s)}" data-seek="${f.time_s}" ${tipAttrs(`${f.code} · ${f.at}`, [f.msg], f.fix)}></div>`;
+  }
+  for (const d of S.droughts) {
+    html += `<div class="pin" style="left:${pct(d.start_s)};background:transparent;border:1px solid var(--amber)" data-seek="${d.start_s}" ${tipAttrs("VISUAL_DROUGHT", [`${fmt(d.start_s)} → ${fmt(d.end_s)}`, `${d.duration_s.toFixed(1)}s flat`])}></div>`;
+  }
+  $("l-pins").innerHTML = html;
+}
+
+/* ---------- playhead ---------- */
+function seek(t) {
+  if (!S) return;
+  t = Math.min(Math.max(0, t), Math.max(0, S.duration_s - 1 / S.fps));
+  virtual = t;
+  if (hasVideo()) video.currentTime = t;
+  tick();
+}
+
+function activeAt(t) {
+  const cut = S.shots.find((s) => s.start_s <= t && t < s.end_s) || S.shots[S.shots.length - 1];
+  const items = Object.values(S.tracks).flat().filter((it) => it.start_s <= t && t < it.end_s);
+  return { cut, items };
+}
+
+function tick() {
+  if (!S) return;
+  const t = now();
+  $("head").style.left = pct(t);
+  $("tc").innerHTML = `${fmt(t)}<i> / ${fmt(S.duration_s)}</i>`;
+  $("fr").textContent = "f" + Math.round(t * S.fps);
+  const { cut, items } = activeAt(t);
+  $("cutnow").textContent = cut ? cut.id : "k—";
+  for (const el of document.querySelectorAll(".cut.now")) el.classList.remove("now");
+  if (cut) document.querySelector(`.cut[data-cut="${CSS.escape(cut.id)}"]`)?.classList.add("now");
+  $("active").innerHTML = items
+    .slice(0, 6)
+    .map((it) => {
+      const c = it.lane === "audio" ? "a" : ["zoom", "cam", "layout"].includes(it.kind) ? "z" : "v";
+      return `<span class="badge ${c}" title="${esc(it.label + (it.by ? ` · by ${it.by}` : ""))}">${esc(it.id)}</span>`;
+    })
+    .join("");
+  const playing = hasVideo() && !video.paused;
+  $("i-play").innerHTML = playing ? '<path d="M5 3v10M11 3v10"/>' : '<path d="M5 3l8 5-8 5z" fill="currentColor"/>';
+  $("bigplay").classList.toggle("paused", !playing);
+}
+
+function loop() {
+  if (hasVideo() && !video.paused) tick();
+  requestAnimationFrame(loop);
+}
+
+const lanes = $("lanes");
+function scrubAt(ev) {
+  const r = lanes.getBoundingClientRect();
+  seek(((ev.clientX - r.left) / r.width) * S.duration_s);
+}
+lanes.addEventListener("pointerdown", (ev) => {
+  if (!S) return;
+  const target = ev.target.closest("[data-seek]");
+  if (target) { seek(parseFloat(target.dataset.seek)); return; }
+  lanes.setPointerCapture(ev.pointerId);
+  stopShuttle();
+  scrubAt(ev);
+  const move = (e) => scrubAt(e);
+  const up = () => { lanes.removeEventListener("pointermove", move); lanes.removeEventListener("pointerup", up); };
+  lanes.addEventListener("pointermove", move);
+  lanes.addEventListener("pointerup", up);
+});
+
+/* tooltips */
+document.addEventListener("pointerover", (ev) => {
+  const el = ev.target.closest?.("[data-tip]");
+  const tip = $("tip");
+  if (!el) { tip.style.display = "none"; return; }
+  const d = JSON.parse(el.dataset.tip);
+  tip.innerHTML = `<b>${esc(d.title)}</b>` + d.lines.filter(Boolean).map((l) => `<div class="d">${esc(l)}</div>`).join("") + (d.fix ? `<div class="f">${esc(d.fix)}</div>` : "");
+  tip.style.display = "block";
+});
+document.addEventListener("pointermove", (ev) => {
+  const tip = $("tip");
+  if (tip.style.display !== "block") return;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.min(innerWidth - w - 8, ev.clientX + 12) + "px";
+  tip.style.top = Math.max(8, ev.clientY - h - 12) + "px";
+});
+
+/* ---------- transport ---------- */
+function togglePlay() {
+  stopShuttle();
+  if (!hasVideo()) return;
+  video.paused ? video.play() : video.pause();
+}
+function step(n) {
+  stopShuttle();
+  if (hasVideo()) video.pause();
+  seek(now() + n / S.fps);
+}
+function setRate(r) {
+  video.playbackRate = r;
+  $("t-rate").textContent = r + "x";
+}
+function stopShuttle() {
+  shuttle = 0;
+  cancelAnimationFrame(rafReverse);
+}
+function shuttleTo(dir) {
+  if (!hasVideo()) return;
+  if (dir > 0) {
+    if (shuttle < 0) stopShuttle();
+    shuttle = Math.min(3, shuttle + 1);
+    setRate(RATES[shuttle - 1]);
+    video.play();
+    return;
+  }
+  video.pause();
+  shuttle = Math.max(-3, Math.min(0, shuttle) - 1);
+  cancelAnimationFrame(rafReverse);
+  let last = performance.now();
+  const back = (ts) => {
+    const dt = (ts - last) / 1000;
+    last = ts;
+    seek(now() - dt * RATES[-shuttle - 1]);
+    if (shuttle < 0 && now() > 0) rafReverse = requestAnimationFrame(back);
+  };
+  rafReverse = requestAnimationFrame(back);
+}
+
+$("t-play").onclick = togglePlay;
+$("bigplay").onclick = togglePlay;
+$("t-back").onclick = () => step(-1);
+$("t-fwd").onclick = () => step(1);
+$("t-rate").onclick = () => setRate(RATES[(RATES.indexOf(video.playbackRate) + 1) % RATES.length]);
+video.addEventListener("play", tick);
+video.addEventListener("pause", tick);
+video.addEventListener("seeked", tick);
+
+/* ---------- notes ---------- */
+async function copyNote() {
+  const note = (alt ? alt + " " : "") + "at " + fmt(now());
+  try {
+    await navigator.clipboard.writeText(note);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = note;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  toast("copied · " + note);
+}
+$("b-note").onclick = copyNote;
+
+/* ---------- storyboard ---------- */
+function toggleBoard(force) {
+  const board = $("board");
+  const open = force ?? !board.classList.contains("open");
+  board.classList.toggle("open", open);
+  $("b-board").classList.toggle("on", open);
+  if (open && S) {
+    const img = $("board-img");
+    const url = S.storyboard_url;
+    if (img.dataset.url !== url) {
+      img.dataset.url = url;
+      img.removeAttribute("src");
+      board.querySelector(".spin").style.display = "";
+      img.onload = () => (board.querySelector(".spin").style.display = "none");
+      img.onerror = () => {
+        img.dataset.url = "";
+        board.querySelector(".spin").style.display = "none";
+        toast("storyboard failed");
+      };
+      img.src = url;
+    }
+  }
+}
+$("b-board").onclick = () => toggleBoard();
+$("board").onclick = (ev) => { if (ev.target.id === "board") toggleBoard(false); };
+
+/* ---------- keys ---------- */
+document.addEventListener("keydown", (ev) => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey || !S) return;
+  const k = ev.key.toLowerCase();
+  const map = {
+    " ": togglePlay, k: () => { stopShuttle(); if (hasVideo()) video.pause(); setRate(1); },
+    j: () => shuttleTo(-1), l: () => shuttleTo(1), ",": () => step(-1), ".": () => step(1),
+    n: copyNote, s: () => toggleBoard(), escape: () => toggleBoard(false),
+    arrowleft: () => step(-1), arrowright: () => step(1), home: () => seek(0), end: () => seek(S.duration_s),
+  };
+  if (map[k]) { ev.preventDefault(); map[k](); }
+});
+
+/* ---------- preview ---------- */
+function veil(msg, error, fix) {
+  const v = $("veil");
+  v.classList.toggle("gone", !msg && !error);
+  v.innerHTML = error
+    ? `<div class="err">${esc(error)}</div>${fix ? `<div class="fix">${esc(fix)}</div>` : ""}`
+    : `<div class="spin"></div><div>${esc(msg || "")}</div>`;
+}
+
+async function attachVideo(token) {
+  let url = S.video_url;
+  if (!S.video_ready) {
+    veil(hasVideo() ? "" : "rendering proxy");
+    status(`<span class="spin"></span>r${S.rev}`);
+    let res, data;
+    try {
+      res = await fetch("/api/render" + q(), { method: "POST" });
+      data = await res.json().catch(() => ({}));
+    } catch (err) {
+      if (token === renderToken) status(esc(err.message || "render failed"), true);
+      return;
+    }
+    if (token !== renderToken) return;
+    if (!res.ok || data.ok === false) {
+      status(esc(data.error || "render failed"), true);
+      if (!hasVideo()) veil("", data.error || "render failed", data.fix);
+      return;
+    }
+    url = data.video_url;
+  }
+  if (token !== renderToken) return;
+  status("");
+  if (video.getAttribute("src") === url) { veil(""); return; }
+  const keep = now();
+  const wasPlaying = hasVideo() && !video.paused;
+  video.src = url;
+  video.addEventListener("loadedmetadata", () => {
+    if (token !== renderToken) return;
+    seek(Math.min(keep, S.duration_s));
+    veil("");
+    if (wasPlaying) video.play();
+    tick();
+  }, { once: true });
+  video.addEventListener("error", () => {
+    if (token !== renderToken) return;
+    status("video load failed", true);
+    veil("", "video load failed", "ve render --proxy");
+  }, { once: true });
+}
+
+async function refresh() {
+  const token = ++renderToken;
+  if (!(await loadState(token))) return;
+  await attachVideo(token);
+}
+
+async function switchVersion(v) {
+  alt = v;
+  const p = new URLSearchParams(location.search);
+  p.set("alt", v || "main");
+  history.replaceState(null, "", location.pathname + "?" + p);
+  $("board-img").dataset.url = "";
+  await refresh();
+  if ($("board").classList.contains("open")) toggleBoard(true);
+}
+
+/* ---------- live ---------- */
+function connect() {
+  const es = new EventSource("/events");
+  es.onopen = () => $("dot").classList.add("on");
+  es.onerror = () => $("dot").classList.remove("on");
+  es.addEventListener("rev", async (ev) => {
+    const payload = JSON.parse(ev.data);
+    if (payload.fp ? payload.fp === fp : payload.rev === rev) return;
+    await refresh();
+    if ($("board").classList.contains("open")) toggleBoard(true);
+  });
+}
+
+addEventListener("resize", fitFrame);
+connect();
+loop();
+refresh();
+</script>
+</body>
+</html>

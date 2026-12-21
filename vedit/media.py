@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Sequence
+from contextlib import nullcontext
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
+
+from vedit import gpu
+
+TIMEOUT_S = 900
+SR = 48000
+CUDA_LIBS = os.environ.get("VE_CUDA_LIBS", "/usr/local/lib/ollama/cuda_v12")
+MATTE_TOOL = Path(__file__).resolve().parents[1] / "matte"
+MATTE_TIMEOUT_S = 3600
+
+
+class ToolFailed(Exception):
+    pass
+
+
+def tool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if Path(CUDA_LIBS).exists() and CUDA_LIBS not in env.get("LD_LIBRARY_PATH", ""):
+        env["LD_LIBRARY_PATH"] = CUDA_LIBS + ":" + env.get("LD_LIBRARY_PATH", "")
+    return env
+
+
+def gpu_need(argv: Sequence[str]) -> gpu.Need | None:
+    decoders = sum(1 for i, a in enumerate(argv[:-1]) if a == "-hwaccel" and argv[i + 1] == "cuda")
+    encoders = sum(1 for a in argv if a.endswith("_nvenc"))
+    if not decoders and not encoders:
+        return None
+    return gpu.Need(f"{Path(argv[0]).name} {argv[-1][-60:]}", 300 + 450 * decoders + 350 * encoders, encoders)
+
+
+def run(
+    args: Sequence[str | Path],
+    *,
+    stdin: bytes | None = None,
+    timeout: float = TIMEOUT_S,
+    cwd: Path | None = None,
+    need: gpu.Need | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    argv = [str(a) for a in args]
+    wanted = need or gpu_need(argv)
+    with gpu.lease(wanted) if wanted else nullcontext():
+        done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout, cwd=cwd, env=tool_env())
+    if done.returncode:
+        tail = done.stderr.decode(errors="replace")[-1200:]
+        raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
+    return done
+
+
+def spawn(args: Sequence[str | Path], log: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    with log.open("ab") as out:
+        return subprocess.Popen([str(a) for a in args], stdout=out, stderr=subprocess.STDOUT, env=env or tool_env(), start_new_session=True)
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def decode_mono(path: Path, rate: int = SR) -> npt.NDArray[np.float32]:
+    out = run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]).stdout
+    return np.frombuffer(out, np.float32)
+
+
+def loudness(path: Path) -> tuple[float, float]:
+    err = run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]).stderr.decode()
+    return float(re.findall(r"I:\s+(-?[\d.]+) LUFS", err)[-1]), float(re.findall(r"Peak:\s+(-?[\d.]+) dBFS", err)[-1])
+
+
+def matte_blocks(
+    raw: Path,
+    width: int,
+    height: int,
+    fps: float,
+    start_s: float,
+    blocks: Sequence[tuple[int, int, int, int]],
+    resets: Sequence[int],
+    out: Path,
+    need: gpu.Need,
+) -> None:
+    uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    rate = Fraction(fps).limit_denominator(1001)
+    args = [uv, "run", "--project", MATTE_TOOL, "--frozen", "--quiet", "vematte", "--raw", raw, "--out", out, "--width", str(width)]
+    args += ["--height", str(height), "--fps", f"{rate.numerator}/{rate.denominator}", "--start-s", f"{start_s:.6f}"]
+    args += ["--resets", ",".join(map(str, resets)), "--blocks", ",".join(":".join(map(str, b)) for b in blocks)]
+    run(args, timeout=MATTE_TIMEOUT_S, need=need)

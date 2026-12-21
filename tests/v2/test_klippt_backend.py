@@ -1,0 +1,306 @@
+import json
+import socketserver
+import sys
+import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import pytest
+from msgspec.structs import replace
+
+from vedit import media
+from vedit.v2 import klippt
+from vedit.v2.cli import main
+from vedit.v2.core.scene import compile_scene, klippt_unsupported
+from vedit.v2.core.schema import PRESETS, BackendUnavailable, Canvas, CutItem, Op, Refused, SourceTrack, Tracks
+from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.inspect import look_at
+from vedit.v2.render import render
+from vedit.v2.store import save
+
+
+def timeline(preset="short", camera=False, tracks=None, width=None, height=None, **kwargs):
+    c = PRESETS[preset].canvas
+    screen = SourceTrack(
+        "c0", "screen", "/screen.mp4", duration_s=10, width=width or c.width, height=height or c.height, audio=True, group="a"
+    )
+    sources = {"c0": screen}
+    if camera:
+        sources["cam"] = replace(screen, id="cam", role="camera", path="/cam.mp4", offset_s=0.25)
+    doc = replace(PRESETS[preset], sources=sources, cuts=(CutItem("k1", "c0", "2s", "4s"),), tracks=tracks or Tracks())
+    return compile_timeline(replace(doc, **kwargs), {})
+
+
+@pytest.mark.parametrize(
+    "preset,camera,layout,fps",
+    [("short", False, "no-webcam", 30), ("split", True, "vertical-stack", 30), ("youtube", True, "no-webcam", 60)],
+)
+def test_scene(preset, camera, layout, fps):
+    tracks = Tracks(
+        zooms=(Op("zoom", ("0.5s", "2", "dur=0.5s"), "z"),),
+        texts=() if preset == "split" else (Op("text", ("k1", "Hi", "there"), "t"),),
+        cam_modes=(Op("cam", ("k1", "full")),),
+        music=(Op("music", ("0.5s", "/music.wav"), "m"),),
+    )
+    t = timeline(preset, camera, tracks)
+    scene = compile_scene(t, True)
+    assert scene["layout"]["preset"] == layout
+    assert scene["layout"]["screenCover"] == (preset == "split")
+    assert scene["layout"]["webcamShape"] == "rectangle"
+    if preset == "split":
+        assert scene["layout"]["screenRect"] == dict(x=0.0, y=0.0, width=1.0, height=0.5)
+        assert scene["layout"]["webcamRect"] == dict(x=0.0, y=0.5, width=1.0, height=0.5)
+    else:
+        assert scene["layout"]["screenRect"] == dict(x=0.0, y=0.0, width=1.0, height=1.0)
+        assert scene["annotations"][0]["text"]["content"] == "Hi there"
+    assert scene["clips"] == [
+        dict(
+            screenPath="/screen.mp4",
+            webcamPath="/cam.mp4" if camera else "",
+            webcamOffsetSec=0.25 if camera else 0,
+            sourceStartSec=2,
+            sourceEndSec=4,
+            hasAudio=True,
+            muted=False,
+        )
+    ]
+    assert scene["output"] == dict(width=960 if fps == 60 else 540, height=540 if fps == 60 else 960, fps=fps)
+    assert scene["cropByClip"] == [None]
+    assert scene["zoomRegions"] == [
+        dict(id="z", clipIndex=0, startSec=2.5, endSec=3, scale=2, focusX=0.5, focusY=0.5, focusMode="manual", motionStyle="snappy")
+    ]
+    assert scene["audioOverlays"] == [
+        dict(id="m", sourcePath="/music.wav", startSec=0.5, endSec=2, sourceOffsetSec=0, gain=1, fadeInSec=0, fadeOutSec=0)
+    ]
+    assert bool(scene["cameraFullscreenRegions"]) == camera
+
+
+def test_cross_cut_source_times():
+    t = timeline(
+        tracks=Tracks(texts=(Op("hook", ("0.5s", "hi", "dur=1s")),)),
+        cuts=(CutItem("k1", "c0", "2s", "4s", speed=2), CutItem("k2", "c0", "7s", "8s")),
+    )
+    scene = compile_scene(t)
+    assert scene["speedRegions"] == [dict(clipIndex=0, startSec=2, endSec=4, speed=2)]
+    assert [(a["clipIndex"], a["startSec"], a["endSec"]) for a in scene["annotations"]] == [(0, 3, 4), (1, 7, 7.5)]
+
+
+def j_cut():
+    return timeline(cuts=(CutItem("k1", "c0", "0s", "1s"), CutItem("k2", "c0", "2s", "3s", audio_lead_s=0.2)))
+
+
+def test_unsupported():
+    for t, reason in [
+        (timeline(tracks=Tracks(overlays=(Op("place", ("k1", "/x.html")),))), "place"),
+        (timeline(tracks=Tracks(audio_fx=(Op("audio-fx", ("k1", "gain=3", "dur=1s")),))), "audio-fx"),
+        (j_cut(), "J/L"),
+        (timeline(canvas=Canvas(fps_num=30000, fps_den=1001)), "fractional"),
+        (timeline(cuts=(CutItem("k1", "c0", "0s", "1s", speed=1.35),)), "rounding"),
+        (timeline(over={"layout": "pip"}), "layout"),
+        (timeline("split", True, Tracks(texts=(Op("text", ("k1", "Hi")),))), "text/hook"),
+        (timeline("short", False, Tracks(texts=(Op("text", ("k1", "Hi")),)), width=1920, height=1080), "aspect"),
+        (timeline(sources={"c0": SourceTrack("c0", "audio", "/a.wav", duration_s=10, audio=True)}), "audio-only"),
+    ]:
+        assert reason in " ".join(klippt_unsupported(t))
+    sources = timeline().doc.sources
+    for role in ("system", "microphone"):
+        sources[role] = SourceTrack(role, role, f"/{role}.wav", group="a", audio=True, duration_s=10)
+        assert "separate audio" in " ".join(klippt_unsupported(timeline(sources=sources)))
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    state = SimpleNamespace(requests=[], error=None)
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            request = json.loads(self.rfile.readline())
+            state.requests.append(request)
+
+            def send(**fields):
+                self.wfile.write(json.dumps(dict(v=1, id=request["id"], **fields)).encode() + b"\n")
+
+            if request["op"] == "hello":
+                send(ok=True, gpu="mock", features={}, encoders=[], commit="abc")
+                return
+            send(event="queued", position=1)
+            send(event="progress", frame=1)
+            if state.error == "disconnect":
+                return
+            if state.error:
+                send(ok=False, code=state.error, error="test", retryable=False)
+                return
+            path = Path(request["output"]["path"])
+            path.write_bytes(b"gpu")
+            send(ok=True, path=str(path), frames=1)
+
+    with TemporaryDirectory(dir="/tmp") as folder:
+        sock = folder + "/worker.sock"
+        monkeypatch.setenv("VE_RENDER_SOCKET", sock)
+        monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+        with socketserver.UnixStreamServer(sock, Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                yield state
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+@pytest.mark.parametrize("backend", ["auto", "klippt"])
+def test_warm_worker(worker, tmp_path, backend):
+    assert klippt.Client().hello()["gpu"] == "mock"
+    assert render(timeline(), tmp_path / "video.mp4", backend=backend).read_bytes() == b"gpu"
+    req = worker.requests[-1]
+    assert req["output"] == dict(path=str(tmp_path / "video.mp4"), kind="video", codec="h264", profile="master")
+    assert "range" not in req
+    assert look_at(timeline(), 12, tmp_path).read_bytes() == b"gpu"
+    req = worker.requests[-1]
+    assert req["range"] == dict(start=12, end=13)
+    assert req["output"]["kind"] == "still" and req["output"]["profile"] == "proxy"
+
+
+def test_fallback(worker, tmp_path, monkeypatch):
+    def ffmpeg(args, **kwargs):
+        assert args[0] == "ffmpeg"
+        Path(args[-1]).write_bytes(b"cpu")
+
+    monkeypatch.setattr(media, "run", ffmpeg)
+    out = tmp_path / "out.mp4"
+    assert render(j_cut(), out).read_bytes() == b"cpu"
+    assert render(timeline(), out, backend="ffmpeg").read_bytes() == b"cpu"
+    with pytest.raises(BackendUnavailable, match="J/L"):
+        render(j_cut(), out, backend="klippt")
+    assert not worker.requests
+    worker.error = "unsupported_feature"
+    assert render(timeline(), out).read_bytes() == b"cpu"
+    assert worker.requests[-1]["op"] == "render"
+    with pytest.raises(BackendUnavailable, match="unsupported_feature"):
+        render(timeline(), out, backend="klippt")
+    worker.error = "missing_media"
+    assert render(timeline(), out).read_bytes() == b"cpu"
+    with pytest.raises(Refused, match="missing_media"):
+        render(timeline(), out, backend="klippt")
+    monkeypatch.setenv("VE_RENDER_BIN", str(tmp_path / "missing"))
+    with pytest.raises(BackendUnavailable, match="executable"):
+        render(timeline(), out, backend="klippt")
+
+
+def test_disconnect_and_connect_retry(worker, tmp_path, monkeypatch):
+    worker.error = "disconnect"
+    with pytest.raises(BackendUnavailable, match="after send"):
+        render(timeline(), tmp_path / "out.mp4", backend="klippt")
+
+    calls = []
+
+    def retry(args, **kwargs):
+        calls.append(args)
+        assert args[1:3] == ["run", "--request"]
+        request = json.loads(Path(args[3]).read_text())
+        Path(request["output"]["path"]).write_bytes(b"retry")
+        return SimpleNamespace(stdout=json.dumps(dict(v=1, id=request["id"], ok=True)).encode())
+
+    monkeypatch.setattr(media, "run", retry)
+    client = klippt.Client(tmp_path / "missing.sock", Path(sys.executable))
+    reply = client.render(compile_scene(timeline()), tmp_path / "out2.mp4", kind="video", codec="h264", profile="master")
+    assert reply["ok"] is True and (tmp_path / "out2.mp4").read_bytes() == b"retry" and len(calls) == 1
+
+
+def test_cli_backend_exit(worker, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ve", "render", "--backend", "klippt"])
+    save(tmp_path, replace(timeline().doc, state="edited"))
+    assert main() == 0
+    assert Path(json.loads(capsys.readouterr().out)["data"]["path"]).read_bytes() == b"gpu"
+    save(tmp_path, replace(j_cut().doc, state="edited"))
+    assert main() == 3
+    assert "J/L" in json.loads(capsys.readouterr().out)["error"]
+    save(tmp_path, replace(timeline().doc, state="edited"))
+    monkeypatch.setenv("VE_RENDER_BIN", str(tmp_path / "missing"))
+    assert main() == 3
+    assert "VE_RENDER_BIN" in json.loads(capsys.readouterr().out)["fix"]
+
+
+@pytest.mark.parametrize("offset,duration,start,end,seek", [(0, 10, 0, 2, 0), (0.25, 1, 0.25, 1.25, 0), (-0.5, 10, 0, 2, 0.5)])
+def test_dialogue_gain(offset, duration, start, end, seek, worker, tmp_path):
+    sources = timeline("split", True).doc.sources
+    sources["dialogue"] = SourceTrack("dialogue", "dialogue", "clean.wav", offset_s=offset, duration_s=duration, audio=True)
+    cut = CutItem("k1", "c0", "2s", "4s", dialogue_offset_s=2)
+    tracks = Tracks(audio_fx=(Op("audio-fx", ("k1", "gain=-6dB")),))
+    t = timeline("split", sources=sources, cuts=(cut,), tracks=tracks)
+    render(t, tmp_path / "out.mp4", backend="klippt")
+    req = worker.requests[-1]
+    assert req["audio"] == dict(normalize=False, even=False)
+    scene = req["scene"]
+    clip = scene["clips"][0]
+    assert clip["muted"] and not clip["hasAudio"] and "volume" not in clip
+    assert scene["audioOverlays"] == [
+        dict(
+            id="dialogue-k1",
+            sourcePath=str(Path("clean.wav").absolute()),
+            startSec=start,
+            endSec=end,
+            sourceOffsetSec=seek,
+            gain=pytest.approx(0.50118723),
+            fadeInSec=0,
+            fadeOutSec=0,
+        )
+    ]
+    for changed in (replace(cut, speed=2), replace(cut, audio_trail_s=0.25)):
+        assert klippt_unsupported(timeline(sources=sources, cuts=(changed, replace(cut, id="k2"))))
+    sources["system"] = SourceTrack("system", "system", "system.wav", group="a", audio=True, duration_s=2)
+    assert klippt_unsupported(timeline(sources=sources, cuts=(cut,)))
+
+
+def test_clip_gain_focus(worker, tmp_path):
+    from vedit.v2.core.ops import parse_op
+
+    t = timeline(
+        tracks=Tracks(
+            audio_fx=(parse_op("audio-fx k1 gain=3"), parse_op("audio-fx k1 gain=3")),
+            zooms=(parse_op("zoom k1 2 fx=0.72 fy=0.34"),),
+        )
+    )
+    render(t, tmp_path / "out.mp4", backend="klippt")
+    req = worker.requests[-1]
+    assert req["audio"] == dict(normalize=False, even=False)
+    assert req["scene"]["clips"][0]["volume"] == pytest.approx(1.99526231)
+    zoom = req["scene"]["zoomRegions"][0]
+    assert (zoom["focusX"], zoom["focusY"]) == (0.72, 0.34)
+    for line in ("zoom k1 2 fx=nan", "zoom k1 2 fy=1.1", "zoom k1 2 fx=-1", "place k1 p depth=bad"):
+        with pytest.raises(Refused):
+            parse_op(line)
+    for line in ("text k1 hi depth=behind", "hook hi depth=behind", "audio-fx 0s gain=1"):
+        op = parse_op(line)
+        assert klippt_unsupported(timeline(tracks=Tracks(**{"audio_fx" if op.name == "audio-fx" else "texts": (op,)})))
+
+
+def test_follow_cursor(tmp_path, monkeypatch):
+    from vedit.v2.core.ops import parse_op
+
+    for bad in ("follow=face", "ease=bad", "follow=cursor fx=0.5", "fy=0.5 follow=cursor"):
+        with pytest.raises(Refused):
+            parse_op("zoom k1 2 " + bad)
+    zoom = parse_op("zoom f8 1.5 dur=2s follow=cursor ease=smooth")
+    t = timeline(tracks=Tracks(zooms=(zoom,)))
+    region = compile_scene(t, False)["zoomRegions"][0]
+    assert (region["focusMode"], region["motionStyle"]) == ("auto", "smooth")
+    src = tmp_path / "screen.mp4"
+    sidecar = Path(str(src) + ".cursor.json")
+    sidecar.write_text(json.dumps([dict(timeMs=ms, cx=x, cy=y) for ms, x, y in [(100, 0, 0), (2400, 0.6, 0.3), (2900, 0.8, 0.5)]]))
+    screen = replace(t.doc.sources["c0"], path=str(src), normalized_path=str(tmp_path / "normalized.mp4"))
+    t = compile_timeline(replace(t.doc, sources={"c0": screen}), {})
+    monkeypatch.setattr(klippt, "render", lambda *a, **kw: None)
+    render(t, tmp_path / "clip.mp4", backend="klippt")
+    assert Path(screen.media + ".cursor.json").resolve() == sidecar
+    calls = []
+
+    def capture(args, **kw):
+        calls.append(args[args.index("-/filter_complex") + 1].read_text())
+        args[-1].touch()
+
+    monkeypatch.setattr(media, "run", capture)
+    render(t, tmp_path / "clip.mp4", backend="ffmpeg")
+    assert "iw*0.7" in calls[0] and "ih*0.4" in calls[0]
