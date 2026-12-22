@@ -1,0 +1,124 @@
+"""Content-addressed stage media. A preview and storyboard age out together."""
+
+import contextlib
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import time
+import uuid
+from collections.abc import Generator, Iterable
+from pathlib import Path
+
+import msgspec
+from msgspec.structs import replace
+
+from .core.ops import versioned
+from .core.schema import ProjectDoc
+
+CACHE_VERSION = 1
+KEY = re.compile("[0-9a-f]{12}")
+
+
+def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None) -> str:
+    effective = replace(
+        versioned(doc, alt), rev=0, parent_rev=None, next_id=1, counters={}, state="edited", versions={}, accepted=(), commit=None
+    )
+    stamps: dict[str, tuple[int, int] | None] = {}
+    if root is not None:
+        paths = {asset.path for asset in effective.assets.values()}
+        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
+        paths.update(asset_refs(effective) - effective.assets.keys())
+        for name in sorted(paths):
+            try:
+                stat = (root / name).stat()
+                stamps[name] = stat.st_size, stat.st_mtime_ns
+            except OSError:
+                stamps[name] = None
+    return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps))).hexdigest()[:12]
+
+
+def asset_refs(doc: ProjectDoc) -> set[str]:
+    tracks = doc.tracks
+    return {op.args[1] for op in (*tracks.overlays, *tracks.sfx, *tracks.music) if op.name in ("place", "sfx", "music")}
+
+
+def artifact(root: Path, key: str, *, storyboard: bool = False) -> Path:
+    if not KEY.fullmatch(key):
+        raise ValueError("Invalid render key")
+    return root / ".ve/play" / (f"storyboard-{key}.jpg" if storyboard else f"preview-{key}.mp4")
+
+
+@contextlib.contextmanager
+def locked(root: Path) -> Generator[None]:
+    (root / ".ve").mkdir(exist_ok=True)
+    with (root / ".ve/play.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def touch(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.utime(path, None)
+
+
+@contextlib.contextmanager
+def publish(root: Path, target: Path) -> Generator[Path]:
+    folder = target.parent / "tmp" / uuid.uuid4().hex
+    with locked(root):
+        folder.mkdir(parents=True)
+        (folder / ".active").touch()
+    try:
+        temporary = folder / target.name
+        yield temporary
+        with locked(root):
+            temporary.replace(target)
+    finally:
+        with locked(root):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def prune(root: Path, keep_keys: Iterable[str] = (), max_groups: int = 8, max_bytes: int = 2 * 1024**3) -> list[str]:
+    folder = root / ".ve/play"
+    keep = set(keep_keys)
+    removed: list[str] = []
+    groups: dict[str, list[Path]] = {}
+    newest: dict[str, int] = {}
+    sizes: dict[str, int] = {}
+
+    def remove(path: Path) -> None:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        removed.append(str(path.relative_to(root / ".ve")))
+
+    with locked(root):
+        tmp = folder / "tmp"
+        if tmp.is_dir() and not tmp.is_symlink():
+            for child in sorted(tmp.iterdir()):
+                if child.is_symlink():
+                    continue
+                if (child.is_dir() and not any(child.iterdir())) or child.stat().st_mtime < time.time() - 86400:
+                    remove(child)
+            if not any(tmp.iterdir()):
+                remove(tmp)
+        for pattern in ("preview-*.mp4", "storyboard-*.jpg"):
+            for path in sorted(folder.glob(pattern)):
+                key = path.stem.partition("-")[2]
+                if not KEY.fullmatch(key):
+                    remove(path)
+                    continue
+                stat = path.stat()
+                groups.setdefault(key, []).append(path)
+                newest[key] = max(newest.get(key, 0), stat.st_mtime_ns)
+                sizes[key] = sizes.get(key, 0) + stat.st_size
+        total = sum(sizes.values())
+        for key in sorted(groups.keys() - keep, key=lambda k: (newest[k], k)):
+            if len(groups) <= max_groups and total <= max_bytes and max_bytes > 0:
+                break
+            for path in groups.pop(key):
+                remove(path)
+            total -= sizes[key]
+    return removed

@@ -3,30 +3,36 @@
 import contextlib
 import hashlib
 import json
+import os
 import re
-import shutil
+import socket
+import sys
 import threading
 import time
 from collections.abc import Generator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast
-from urllib.parse import parse_qs, urlencode, urlsplit
+from typing import BinaryIO, Literal, cast
+from urllib.parse import parse_qs, urlsplit
 
 import msgspec
-from msgspec.structs import replace
 from PIL import Image
 
-from . import inspect
+from . import comments, inspect, play_cache
+from .cache import Cache
+from .core.comments import MissingComment
+from .core.diff import diff_timelines
 from .core.map import timeline_map
-from .core.ops import FIELDS, options
-from .core.schema import ProjectDoc, Refused
+from .core.ops import FIELDS, op_label, options, versioned
+from .core.schema import Conflict, ProjectDoc, Refused, valid_agent
 from .core.timeline import CompiledTimeline, compile_timeline, resolve
 from .ingest import read_words
+from .layers import matte_for
 from .render import render
 from .signals import analyze_timeline
-from .store import load
+from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
+from .store import history, load
 
 PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
@@ -44,44 +50,84 @@ def _inside(root: Path) -> Generator[None, None, None]:
         yield
 
 
-def _absolute(doc: ProjectDoc, root: Path) -> ProjectDoc:
-    def fix(value: str | None) -> str | None:
-        return value if value is None or Path(value).is_absolute() else str(root / value)
-
-    sources = {
-        k: replace(s, path=fix(s.path) or s.path, normalized_path=fix(s.normalized_path), words_path=fix(s.words_path))
-        for k, s in doc.sources.items()
-    }
-    return replace(doc, sources=sources)
+def _revision(value: str) -> int | None:
+    if value == "current":
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        raise StageError("BAD_REQUEST", "Invalid revision", "Use current or a positive revision number", 400)
+    return int(value)
 
 
-def _snapshot(root: Path) -> tuple[ProjectDoc, str]:
-    path = root / "ve.json"
+def _target(value: str) -> tuple[str | None, int | None]:
+    match = re.fullmatch(r"([\w-]+)(?:@r([0-9]+))?", value)
+    if not match:
+        raise StageError("BAD_REQUEST", "Invalid target", "Use main or name@rN", 400)
+    return None if match[1] == "main" else match[1], _revision(match[2] or "current")
+
+
+class Add(msgspec.Struct, forbid_unknown_fields=True):
+    frame: int
+    text: str
+    by: str = "local"
+    alt: str | None = None
+    rev: int | None = None
+    fp: str | None = None
+    x: float | None = None
+    y: float | None = None
+
+
+class Reply(msgspec.Struct, forbid_unknown_fields=True):
+    text: str
+    by: str = "local"
+    version: int | None = None
+
+
+class Patch(msgspec.Struct, forbid_unknown_fields=True):
+    status: Literal["open", "resolved", "restore"]
+    by: str = "local"
+    resolution: str = ""
+    version: int | None = None
+
+
+class Delete(msgspec.Struct, forbid_unknown_fields=True):
+    version: int | None = None
+
+
+def _verify(root: Path, cache: Cache, name: str, sha: str = "") -> None:
+    path = root / name
     if not path.is_file():
-        raise Refused("Not a ve project", "ve init FILE")
-    raw = path.read_bytes()
-    return msgspec.json.decode(raw, type=ProjectDoc), hashlib.sha256(raw).hexdigest()[:12]
+        raise StageError("MISSING_ASSET", f"Missing {name}", f"Restore {name} and retry")
+    if sha and cache.file_fingerprint(path) != sha:
+        raise StageError("ASSET_CHANGED", f"Changed {name}", f"Restore the original {name} and retry")
 
 
-def _compile(root: Path, alt: str | None) -> tuple[CompiledTimeline, ProjectDoc, str]:
-    doc, fp = _snapshot(root)
-    if alt and alt not in doc.versions:
-        raise Refused(f"Unknown version {alt}", "ve show status")
-    full = _absolute(doc, root)
-    return compile_timeline(full, read_words(full), alt or None), doc, fp
+def _preflight(root: Path, cache: Cache, doc: ProjectDoc) -> None:
+    for source in doc.sources.values():
+        # Ingest fingerprints the original, not the normalized proxy.
+        _verify(root, cache, source.media, "" if source.normalized_path else source.sha256)
+        if source.words_path:
+            _verify(root, cache, source.words_path)
+    refs = play_cache.asset_refs(doc)
+    for name in sorted(refs):
+        asset = doc.assets.get(name)
+        _verify(root, cache, asset.path if asset else name, asset.sha256 if asset else "")
 
 
-def _name(alt: str | None) -> str:
-    return alt or "main"
-
-
-def _cached(root: Path, fp: str, alt: str | None) -> Path | None:
-    path = root / f".ve/play/preview-{_name(alt)}-{fp}.mp4"
-    return path if path.is_file() else None
-
-
-def _query(fp: str, rev: int, alt: str | None) -> str:
-    return urlencode({"fp": fp, "rev": rev, "alt": _name(alt)})
+def _compile(root: Path, snap: Snapshot, *, check: bool = True) -> CompiledTimeline:
+    doc = absolute_sources(versioned(snap.doc, snap.alt), root)
+    if not check:
+        return compile_timeline(doc, read_words(doc))
+    cache = Cache(root)
+    with contextlib.closing(cache.db):
+        _preflight(root, cache, doc)
+        timeline = compile_timeline(doc, read_words(doc))
+        for op, lo, hi in timeline.pins:
+            opts = options(op.args)
+            if opts.get("depth") == "behind":
+                path, _ = matte_for(timeline, opts.get("matte", ""), lo, hi)
+                item = next(a for a in reversed(list(doc.assets.values())) if a.kind == "alpha" and a.path == path)
+                _verify(root, cache, path, item.sha256)
+    return timeline
 
 
 def _finding_time(t: CompiledTimeline, at: str) -> float | None:
@@ -103,15 +149,11 @@ def _finding_time(t: CompiledTimeline, at: str) -> float | None:
         return None
 
 
-def _label(args: tuple[str, ...]) -> str:
-    flags = set(options(args))
-    rest = [a for a in args[1:] if a.split("=", 1)[0] not in flags]
-    return " ".join(rest)[:48]
-
-
-def stage_state(root: Path, alt: str | None = None) -> dict[str, object]:
+def stage_state(root: Path, alt: str | None = None, rev: int | None = None) -> dict[str, object]:
     root = root.resolve()
-    t, stored, fp = _compile(root, alt)
+    snap = load_snapshot(root, alt, rev)
+    stored = snap.doc
+    t = _compile(root, snap, check=rev is not None)
     doc, fps = t.doc, t.fps
     cuts = {c.id: c for c in doc.cuts}
     shots: list[dict[str, object]] = [
@@ -134,7 +176,7 @@ def stage_state(root: Path, alt: str | None = None) -> dict[str, object]:
                 **({"by": op.by} if op.by else {}),
                 kind=op.name,
                 lane="visual" if op.name in VISUAL else "audio",
-                label=_label(op.args),
+                label=op_label(op.args),
                 start_s=lo / fps,
                 end_s=hi / fps,
             )
@@ -142,12 +184,21 @@ def stage_state(root: Path, alt: str | None = None) -> dict[str, object]:
     tmap = timeline_map(t, signals=analyze_timeline(t, root), include_signals=True)
     raw = cast(list[dict[str, float]], tmap["visual_droughts"])
     droughts = [dict(start_s=d["from_s"], end_s=d["to_s"], duration_s=d["duration_s"]) for d in raw]
-    findings = [dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at)) for f in t.findings]
-    query = _query(fp, stored.rev, alt)
-    ready = _cached(root, fp, alt) is not None
+    count = comments.open_count(root)
+    findings = [
+        dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at))
+        for f in (*t.findings, *comments.count_findings(count))
+    ]
+    query = snap.query()
+    ready = play_cache.artifact(root, snap.key).is_file()
     return dict(
+        comments_open=count,
         rev=stored.rev,
-        fp=fp,
+        fp=snap.fp,
+        key=snap.key,
+        is_current=rev is None,
+        fps_num=doc.canvas.fps_num,
+        fps_den=doc.canvas.fps_den,
         preset=doc.preset,
         alt=alt,
         versions=["main", *stored.versions.keys()],
@@ -168,41 +219,34 @@ def stage_state(root: Path, alt: str | None = None) -> dict[str, object]:
     )
 
 
-def _prune(folder: Path, prefix: str, keep: Path | None = None) -> None:
-    if not folder.is_dir():
-        return
-    for child in folder.iterdir():
-        if child.name.startswith(prefix) and child != keep:
-            shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
-
-
-def ensure_preview(root: Path, alt: str | None = None) -> tuple[Path, int, str]:
-    root = root.resolve()
+def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False) -> Path:
+    target = play_cache.artifact(root, snap.key, storyboard=storyboard)
     with _inside(root):
-        t, stored, fp = _compile(root, alt)
-        found = _cached(root, fp, alt)
-        if found:
-            return found, stored.rev, fp
-        target = root / f".ve/play/preview-{_name(alt)}-{fp}.mp4"
-        rendered = render(t, target, proxy=True)
-        _prune(target.parent, f"preview-{_name(alt)}-", rendered)
-        return rendered, stored.rev, fp
+        t = _compile(root, snap)
+        with play_cache.locked(root):
+            cached = target.is_file()
+            if cached:
+                play_cache.touch(target)
+        if not cached:
+            with play_cache.publish(root, target) as out:
+                if storyboard:
+                    with Image.open(inspect.storyboard(t, out.parent / "frames")) as im:
+                        im.convert("RGB").save(out, "JPEG", quality=85)
+                else:
+                    render(t, out, proxy=True)
+        play_cache.prune(root, keep_keys={snap.key})
+    return target
 
 
-def ensure_storyboard(root: Path, alt: str | None = None) -> Path:
+def ensure_preview(root: Path, alt: str | None = None, rev: int | None = None) -> tuple[Path, int, str]:
     root = root.resolve()
-    with _inside(root):
-        t, _, fp = _compile(root, alt)
-        out = root / f".ve/play/storyboard-{_name(alt)}-{fp}.jpg"
-        if out.is_file():
-            return out
-        sb_dir = root / f".ve/play/sb-{_name(alt)}-{fp}"
-        png = inspect.storyboard(t, sb_dir)
-        with Image.open(png) as im:
-            im.convert("RGB").save(out, "JPEG", quality=85)
-        shutil.rmtree(sb_dir, ignore_errors=True)
-        _prune(out.parent, f"storyboard-{_name(alt)}-", out)
-        return out
+    snap = load_snapshot(root, alt, rev)
+    return _ensure(root, snap), snap.doc.rev, snap.fp
+
+
+def ensure_storyboard(root: Path, alt: str | None = None, rev: int | None = None) -> Path:
+    root = root.resolve()
+    return _ensure(root, load_snapshot(root, alt, rev), storyboard=True)
 
 
 def _stamp(root: Path) -> tuple[str, int]:
@@ -221,6 +265,10 @@ def _stamp(root: Path) -> tuple[str, int]:
 
 class StageServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def handle_error(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+        if not isinstance(sys.exception(), (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
 
     def __init__(self, root: Path, port: int, alt: str | None) -> None:
         self.root = root.resolve()
@@ -250,11 +298,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
         return
 
-    def _alt(self) -> str | None:
-        values = parse_qs(urlsplit(self.path).query).get("alt")
-        if values is None:
-            return self.stage.alt
-        return None if values[0] in ("", "main") else values[0]
+    def _param(self, name: str, default: str = "") -> str:
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=True).get(name, [default])[0]
+
+    def _selection(self) -> tuple[str | None, int | None]:
+        alt = self._param("alt", self.stage.alt or "main")
+        return None if alt in ("", "main") else alt, _revision(self._param("rev", "current"))
 
     def _send(self, status: int, body: bytes, kind: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
@@ -273,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self, action: str) -> None:
         try:
             getattr(self, action)()
+        except StageError as e:
+            self._json(dict(ok=False, code=e.code, error=str(e), fix=e.fix), e.status)
         except Refused as e:
             self._json(dict(ok=False, error=str(e), fix=e.fix), HTTPStatus.CONFLICT)
         except (BrokenPipeError, ConnectionResetError):
@@ -288,6 +339,9 @@ class Handler(BaseHTTPRequestHandler):
         actions = {
             "/": "_page",
             "/index.html": "_page",
+            "/api/comments": "_comments",
+            "/api/log": "_log",
+            "/api/diff": "_diff",
             "/api/state": "_state",
             "/media/preview.mp4": "_preview",
             "/media/storyboard.jpg": "_storyboard",
@@ -299,41 +353,164 @@ class Handler(BaseHTTPRequestHandler):
         self._guard(actions[route])
 
     def do_POST(self) -> None:
-        if urlsplit(self.path).path != "/api/render":
-            self._json(dict(ok=False, error="Not found"), HTTPStatus.NOT_FOUND)
+        self.close_connection = True
+        port = self.stage.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        valid_host = len(host) == 1 and host[0] in hosts
+        valid_origin = not origins or (len(origins) == 1 and origins[0] in {f"http://{h}" for h in hosts})
+        if not valid_host or not valid_origin:
+            self._json(dict(ok=False, error="Loopback host and origin required", fix="Use the local ve play URL"), 403)
+        elif len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+            self._json(dict(ok=False, error="Expected application/json", fix="Send Content-Type: application/json"), 415)
+        elif urlsplit(self.path).path.split("/")[:3] == ["", "api", "comments"]:
+            self._guard("_comments")
+        elif self.command != "POST" or urlsplit(self.path).path != "/api/render":
+            self._json(dict(ok=False, error="Not found"), 404)
+        else:
+            self._guard("_render")
+
+    do_PATCH = do_DELETE = do_POST
+
+    def _body(self) -> bytes:
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            self.headers.get("Transfer-Encoding") is not None
+            or len(lengths) > 1
+            or (lengths and not re.fullmatch(r"[0-9]{1,18}", lengths[0]))
+        ):
+            raise StageError("BAD_REQUEST", "Invalid body length", "Send one Content-Length", 400)
+        size = int(lengths[0]) if lengths else 0
+        if size > 16384:
+            raise StageError("TOO_LARGE", "Body exceeds 16 KiB", "Shorten the request", 413)
+        return self.rfile.read(size)
+
+    def _comments(self) -> None:
+        try:
+            self._comment_request()
+        except StageError:
+            raise
+        except MissingComment as e:
+            raise StageError("NOT_FOUND", str(e), e.fix, 404) from e
+        except Conflict as e:
+            raise StageError("CONFLICT", str(e), e.fix) from e
+        except Refused as e:
+            raise StageError("BAD_REQUEST", str(e), e.fix, 400) from e
+        except (ValueError, msgspec.DecodeError) as e:
+            raise StageError("BAD_REQUEST", str(e)[:250], "Check JSON fields, limit and version", 400) from e
+
+    def _comment_request(self) -> None:
+        root = self.stage.root
+        path = urlsplit(self.path).path
+        if self.command in ("GET", "HEAD"):
+            alt, rev = self._selection()
+            _, timeline, words = comment_snapshot(root, alt, rev, offline=True)
+            data = comments.list_comments(
+                root, timeline, words, self._param("status", "open"), alt, rev, limit=int(self._param("limit", "100"))
+            )
+            self._json(dict(ok=True, **data))
             return
-        self._guard("_render")
+        body = self._body()
+        if path == "/api/comments" and self.command == "POST":
+            add = msgspec.json.decode(body, type=Add)
+            alt = None if add.alt == "main" else add.alt
+            snap, t, words = comment_snapshot(root, alt, add.rev, add.fp)
+            assert t is not None and words is not None
+            book, c = comments.create_comment(root, t, words, snap.fp, add.frame, add.text, add.by, alt, add.x, add.y)
+            self._json(dict(ok=True, generation=book.generation, comment=comments.response_comment(c, t, words)), 201)
+            return
+        match = re.fullmatch(r"/api/comments/(n[1-9][0-9]*)(/reply)?", path)
+        if not match or bool(match[2]) != (self.command == "POST"):
+            raise StageError("NOT_FOUND", "Unknown comment route", "GET /api/comments", 404)
+        cid = match[1]
+        if self.command == "DELETE":
+            delete = msgspec.json.decode(body or b"{}", type=Delete)
+            versions = {int(v.strip('"')) for v in self.headers.get_all("If-Match", [])}
+            if self._param("version"):
+                versions.add(int(self._param("version")))
+            if delete.version is not None:
+                versions.add(delete.version)
+            if len(versions) > 1:
+                raise StageError("BAD_REQUEST", "Conflicting versions", "Send one version", 400)
+            book, c = comments.mutate_delete(root, cid, next(iter(versions), None))
+            self._json(dict(ok=True, generation=book.generation, deleted=c.id))
+            return
+        if self.command == "POST":
+            reply = msgspec.json.decode(body, type=Reply)
+            book, c = comments.mutate_reply(root, cid, reply.text, reply.by, reply.version)
+        else:
+            patch = msgspec.json.decode(body, type=Patch)
+            valid_agent(patch.by)
+            if patch.status == "restore":
+                book, c = comments.mutate_restore(root, cid, patch.version)
+            elif patch.status == "open":
+                book, c = comments.mutate_reopen(root, cid, patch.version)
+            else:
+                book, c = comments.mutate_resolve(root, cid, patch.by, patch.resolution, patch.version)
+        self._json(dict(ok=True, generation=book.generation, comment=comments.response_comment(c, None)))
 
     def _page(self) -> None:
         self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
 
+    def _log(self) -> None:
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        try:
+            limit = int(query.get("limit", ["50"])[0])
+            before = int(query["before"][0]) if "before" in query else None
+        except ValueError as exc:
+            raise Refused("Expected integer limit and before", "ve log --help") from exc
+        by = valid_agent(query["by"][0]) if "by" in query else None
+        self._json(history(self.stage.root, limit, before, by, query.get("alt", [None])[0]))
+
     def _state(self) -> None:
-        self._json(stage_state(self.stage.root, self._alt()))
+        self._json(stage_state(self.stage.root, *self._selection()))
+
+    def _diff(self) -> None:
+        root = self.stage.root
+        a, b = (load_snapshot(root, *_target(self._param(name))) for name in ("a", "b"))
+        left, right = _compile(root, a), _compile(root, b)
+
+        def info(snap: Snapshot, t: CompiledTimeline) -> dict[str, object]:
+            return dict(alt=snap.alt, rev=snap.doc.rev, key=snap.key, duration_s=t.frames / t.fps)
+
+        self._json(dict(ok=True, a=info(a, left), b=info(b, right), identical=a.key == b.key, **diff_timelines(left, right)))
 
     def _render(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        alt = self._alt()
-        _, rev, fp = ensure_preview(self.stage.root, alt)
-        self._json(dict(ok=True, rev=rev, fp=fp, video_url=f"/media/preview.mp4?{_query(fp, rev, alt)}"))
+        root = self.stage.root
+        expected = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("fp", [None])[0]
+        snap = load_snapshot(root, *self._selection(), expected)
+        _ensure(root, snap)
+        self._json(dict(ok=True, rev=snap.doc.rev, fp=snap.fp, key=snap.key, video_url=f"/media/preview.mp4?{snap.query()}"))
 
     def _storyboard(self) -> None:
-        path = ensure_storyboard(self.stage.root, self._alt())
-        self._send(200, path.read_bytes(), "image/jpeg")
+        self._media(storyboard=True)
 
     def _preview(self) -> None:
-        alt = self._alt()
-        requested = parse_qs(urlsplit(self.path).query).get("fp", [None])[0]
-        fp = requested if requested and re.fullmatch(r"[0-9a-f]{12}", requested) else _stamp(self.stage.root)[0]
-        path = _cached(self.stage.root, fp, alt) if fp else None
-        if path is None:
-            self._json(dict(ok=False, error="No preview for this rev", fix="POST /api/render"), HTTPStatus.NOT_FOUND)
-            return
-        self._file(path, "video/mp4")
+        self._media(storyboard=False)
 
-    def _file(self, path: Path, kind: str) -> None:
-        size = path.stat().st_size
+    def _media(self, *, storyboard: bool) -> None:
+        root = self.stage.root
+        requested = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("key", [None])[0]
+        snap = load_snapshot(root, *self._selection()) if requested is None else None
+        key = snap.key if snap else checked_key(requested or "")
+        path = play_cache.artifact(root, key, storyboard=storyboard)
+        if storyboard and not path.is_file():
+            snap = snap or load_snapshot(root, *self._selection())
+            if snap.key != key:
+                raise StageError("NOT_FOUND", "Storyboard unavailable", "Refresh /api/state", 404)
+            _ensure(root, snap, storyboard=True)
+        with play_cache.locked(root):
+            try:
+                f = path.open("rb")
+            except FileNotFoundError as e:
+                raise StageError("NOT_FOUND", "Preview unavailable", "POST /api/render", 404) from e
+            play_cache.touch(path)
+            size = os.fstat(f.fileno()).st_size
+        with f:
+            self._file(f, size, "image/jpeg" if storyboard else "video/mp4")
+
+    def _file(self, f: BinaryIO, size: int, kind: str) -> None:
         header = self.headers.get("Range")
         start, end, status = 0, size - 1, 200
         if header:
@@ -361,15 +538,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD":
             return
-        with path.open("rb") as f:
-            f.seek(start)
-            left = end - start + 1
-            while left > 0:
-                chunk = f.read(min(CHUNK, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+        f.seek(start)
+        left = end - start + 1
+        while left > 0:
+            chunk = f.read(min(CHUNK, left))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            left -= len(chunk)
 
     def _events(self) -> None:
         self.close_connection = True
@@ -379,11 +555,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         root, closing = self.stage.root, self.stage.closing
+        generation = comments.book_generation(root)
         last = _stamp(root)
-        self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': last[1], 'fp': last[0]})}\n\n".encode())
+        self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': last[1], 'fp': last[0], 'comments_generation': generation})}\n\n".encode())
         self.wfile.flush()
         quiet = time.monotonic()
         while not closing.wait(POLL_S):
+            current = comments.book_generation(root)
+            if current != generation:
+                generation = current
+                self.wfile.write(f"event: comments\ndata: {json.dumps({'generation': generation})}\n\n".encode())
+                self.wfile.flush()
+                quiet = time.monotonic()
             now = _stamp(root)
             if now != last:
                 last = now

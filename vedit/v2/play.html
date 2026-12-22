@@ -6,6 +6,7 @@
 <title>ve play</title>
 <style>
 :root {
+  color-scheme: dark;
   --bg: #0b0c0e; --panel: #121418; --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16);
   --text: #e7e9ee; --dim: #8a909c; --faint: #5a606b;
   --cyan: #5fd4e6; --emerald: #4fd1a1; --violet: #a99cf5; --amber: #f0b44c; --rose: #f2647e;
@@ -39,19 +40,75 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 .sep { width: 1px; height: 18px; background: var(--line); }
 
 /* stage */
-#stage { position: relative; display: flex; align-items: center; justify-content: center; padding: 14px; min-height: 0; background: radial-gradient(ellipse at center, #111317 0%, var(--bg) 70%); }
-#frame { position: relative; max-width: 100%; max-height: 100%; border: 1px solid var(--line2); background: #000; }
-#frame video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
-#veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--dim); font-family: var(--mono); font-size: 11px; }
-#veil.gone { display: none; }
-#veil .err { color: var(--rose); max-width: 80%; text-align: center; }
-#veil .fix { color: var(--faint); }
-#bigplay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity .15s; cursor: pointer; }
-#frame:hover #bigplay.paused { opacity: 1; }
-#bigplay span { width: 54px; height: 54px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.4); display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.35); }
-#bigplay svg { width: 20px; height: 20px; fill: #fff; stroke: none; }
-.spin { width: 14px; height: 14px; border: 1px solid var(--line2); border-top-color: var(--cyan); border-radius: 50%; animation: spin .8s linear infinite; }
+#work { display: grid; grid-template-columns: minmax(0,1fr); min-height: 0; }
+#work.rail { grid-template-columns: minmax(0,1fr) 280px; }
+#stage { position: relative; display: flex; flex-direction: column; padding: 14px; gap: 10px; min-width: 0; min-height: 0; overflow: hidden; background: radial-gradient(ellipse at center, #111317 0%, var(--bg) 70%); }
+#panes { position: relative; flex: 1; min-height: 0; }
+.pane { position: absolute; }
+.pane.off { visibility: hidden; }
+.head { display: none; align-items: center; gap: 6px; height: 26px; padding-bottom: 4px; color: var(--faint); cursor: pointer; }
+.compare .head { display: flex; }
+.head b { font: 600 11px var(--mono); width: 18px; height: 18px; line-height: 18px; text-align: center; border-radius: 3px; background: rgba(255,255,255,0.06); }
+.pane.active .head b { background: var(--cyan); color: var(--bg); }
+.head select { flex: 1; min-width: 0; height: 22px; padding: 0 4px; font: 11px var(--mono); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; }
+.head button { height: 22px; padding: 0 5px; border-color: transparent; }
+.pane.active .head button { color: var(--cyan); }
+.frame { position: relative; margin: 0 auto; border: 1px solid var(--line2); background: #000; overflow: hidden; }
+.compare .pane.active .frame { border-color: rgba(95,212,230,0.55); }
+.frame.live { cursor: crosshair; }
+.frame video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transition: opacity .15s; }
+.frame video.loading { visibility: hidden; }
+.pane.ended video { opacity: .35; }
+.ended-pill { display: none; position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 2px 8px; font: 11px var(--mono); color: var(--dim); background: rgba(11,12,14,0.8); border: 1px solid var(--line2); border-radius: 10px; pointer-events: none; }
+.pane.ended .ended-pill { display: block; }
+.vpins { position: absolute; pointer-events: none; }
+.vpin { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; padding: 0; border-radius: 50%; font: 600 10px/16px var(--mono); text-align: center; color: var(--cyan); background: rgba(11,12,14,0.45); border: 1px solid rgba(95,212,230,0.6); pointer-events: auto; }
+.vpin:hover { background: rgba(11,12,14,0.8); border-color: var(--cyan); }
+.vpin.exact, .vpin.draft { background: var(--cyan); color: var(--bg); border-color: var(--cyan); }
+.vpin.resolved { color: var(--dim); border-color: var(--faint); background: rgba(11,12,14,0.6); }
+.vpin.stale { background: none; color: var(--cyan); border: 1px dashed var(--cyan); }
+.vpin.sel { box-shadow: 0 0 0 3px rgba(95,212,230,0.3); }
+.veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 12px; color: var(--dim); font-family: var(--mono); font-size: 11px; text-align: center; overflow-wrap: anywhere; cursor: default; }
+.veil:empty { display: none; }
+.veil .err { color: var(--rose); }
+.veil .fix { color: var(--faint); }
+.spin { flex: none; width: 14px; height: 14px; border: 1px solid var(--line2); border-top-color: var(--cyan); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+#diffbar { display: none; align-items: center; justify-content: center; gap: 6px; font-family: var(--mono); font-size: 11px; }
+.compare #diffbar { display: flex; }
+#diff { padding: 3px 10px; border: 1px solid var(--line2); border-radius: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* composer */
+#composer { position: absolute; z-index: 10; width: 240px; padding: 8px; background: #1a1d23; border: 1px solid var(--line2); border-radius: 4px; box-shadow: 0 8px 28px rgba(0,0,0,0.5); }
+#composer[hidden] { display: none; }
+textarea { display: block; width: 100%; resize: none; padding: 6px; font: 12px/1.4 var(--sans); color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 3px; outline: none; }
+textarea:focus { border-color: var(--cyan); }
+#composer .meta { display: flex; justify-content: space-between; margin-top: 6px; font: 10px var(--mono); color: var(--faint); white-space: nowrap; }
+#c-err { margin-top: 6px; font-size: 11px; color: var(--rose); }
+#c-err:empty { display: none; }
+
+/* comment rail */
+#rail { display: none; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--panel); }
+.rail #rail { display: flex; }
+#filters { display: flex; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+#filters button { height: 22px; font: 11px var(--mono); border-radius: 11px; }
+#rows { flex: 1; min-height: 0; overflow-y: auto; }
+.trunc { padding: 5px 12px; font: 10px var(--mono); color: var(--faint); border-bottom: 1px solid var(--line); }
+.none { padding: 20px 12px; color: var(--faint); text-align: center; }
+.row { position: relative; padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.row:hover { background: rgba(255,255,255,0.02); }
+.row.sel { background: rgba(95,212,230,0.06); box-shadow: inset 2px 0 var(--cyan); }
+.row .by { font: 10px var(--mono); color: var(--faint); }
+.row .by b { font-weight: 600; color: var(--cyan); }
+.row .by em { font-style: normal; margin-left: 5px; padding: 0 4px; border: 1px solid var(--line2); border-radius: 3px; }
+.row .by em.stale { color: var(--amber); }
+.row p { margin-top: 4px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.row.resolved p { color: var(--dim); }
+.reply { margin-top: 7px; padding-left: 8px; border-left: 1px solid var(--line2); }
+.row textarea { margin-top: 8px; }
+.acts { position: absolute; top: 5px; right: 8px; display: flex; gap: 4px; opacity: 0; background: var(--panel); }
+.row:hover .acts, .row:focus-within .acts { opacity: 1; }
+.acts button { height: 19px; padding: 0 6px; font-size: 10px; }
 
 /* transport */
 #transport { display: flex; align-items: center; gap: 6px; padding: 0 14px; border-top: 1px solid var(--line); background: var(--panel); white-space: nowrap; overflow: hidden; }
@@ -64,12 +121,13 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 #active .badge { border-color: transparent; background: rgba(255,255,255,0.05); color: var(--dim); }
 #active .badge.v { color: var(--cyan); } #active .badge.z { color: var(--violet); } #active .badge.a { color: var(--emerald); }
 #status { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--faint); display: flex; align-items: center; gap: 6px; }
-#status.warn { color: var(--rose); }
+#status .warn { color: var(--rose); }
 
 /* ribbon */
-#l-wave { display:block; width:100%; height:16px; pointer-events:none; stroke-width:1; }
+#l-wave { display:block; height:16px; pointer-events:none; stroke-width:1; }
 .pin.emphasis { transform:translateX(-50%); background:linear-gradient(90deg, transparent 38%, #34d39999 38% 62%, transparent 62%); }
 #ribbon { position: relative; border-top: 1px solid var(--line); background: var(--bg); padding: 0 14px 10px; user-select: none; }
+#lanes.blank { opacity: .25; }
 #lanes { position: relative; cursor: col-resize; touch-action: none; }
 .lane { position: relative; height: 22px; border-bottom: 1px solid var(--line); }
 .lane.ruler { height: 18px; }
@@ -91,11 +149,14 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 .drought { position: absolute; top: 0; bottom: 0; pointer-events: none; background: repeating-linear-gradient(135deg, rgba(240,180,76,0.10) 0 2px, transparent 2px 7px); border-left: 1px solid rgba(240,180,76,0.35); border-right: 1px solid rgba(240,180,76,0.35); }
 .pin { position: absolute; top: 2px; width: 9px; height: 9px; transform: translateX(-50%) rotate(45deg); cursor: pointer; }
 .pin.hard { background: var(--rose); } .pin.advisory { background: var(--amber); }
+.note { position: absolute; top: 2px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50% 50% 50% 1px; background: var(--cyan); border: 1px solid var(--cyan); cursor: pointer; }
+.note.resolved { background: var(--faint); border-color: var(--faint); opacity: .6; } .note.stale { background: none; }
+.note.sel { box-shadow: 0 0 0 2px rgba(95,212,230,0.35); }
 #head { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--text); pointer-events: none; }
 #head::before { content: ""; position: absolute; top: 0; left: -4px; border: 4px solid transparent; border-top-color: var(--text); }
 
 /* tooltip */
-#tip { position: fixed; z-index: 30; pointer-events: none; background: #1a1d23; border: 1px solid var(--line2); padding: 6px 8px; font-family: var(--mono); font-size: 11px; max-width: 360px; display: none; border-radius: 3px; }
+#tip { position: fixed; z-index: 30; pointer-events: none; background: #1a1d23; border: 1px solid var(--line2); padding: 6px 8px; font-family: var(--mono); font-size: 11px; max-width: 360px; overflow-wrap: anywhere; display: none; border-radius: 3px; }
 #tip b { font-weight: 600; } #tip .d { color: var(--dim); } #tip .f { color: var(--cyan); margin-top: 3px; }
 
 /* storyboard drawer */
@@ -106,6 +167,8 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 
 #toast { position: fixed; left: 50%; top: 56px; transform: translateX(-50%); background: #1a1d23; border: 1px solid var(--line2); padding: 5px 10px; font-family: var(--mono); font-size: 11px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 40; border-radius: 3px; }
 #toast.show { opacity: 1; }
+#toast button { height: 20px; margin-left: 10px; color: var(--cyan); }
+#toast.show button { pointer-events: auto; }
 </style>
 </head>
 <body>
@@ -123,17 +186,31 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
       <span class="stat adv" id="w-adv" title="Advisory findings"><b id="s-adv">0</b><i>adv</i></span>
     </div>
     <div class="sep"></div>
+    <button id="b-compare" title="Compare (V) · swap side (X) · full size (F)">Compare</button>
+    <button id="b-rail" title="Comments (C)"><svg viewBox="0 0 16 16"><path d="M2.5 3h11v8H7l-3 2.5V11H2.5z"/></svg> <span id="n-open" class="mono"></span></button>
     <button id="b-board" title="Storyboard (S)"><svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="5" height="5"/><rect x="9.5" y="2.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="4"/><rect x="9.5" y="9.5" width="5" height="4"/></svg></button>
     <button id="b-note" title="Copy note (N)"><svg viewBox="0 0 16 16"><rect x="4.5" y="4.5" width="9" height="10" rx="1"/><path d="M11.5 4.5v-2a1 1 0 0 0-1-1h-7a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h1"/></svg></button>
   </header>
 
-  <main id="stage">
-    <div id="frame">
-      <video id="video" preload="auto" playsinline></video>
-      <div id="bigplay" class="paused"><span><svg viewBox="0 0 16 16"><path d="M5 3l8 5-8 5z"/></svg></span></div>
-      <div id="veil"><div class="spin"></div><div id="veil-msg">rendering proxy</div></div>
-    </div>
-  </main>
+  <div id="work">
+    <main id="stage">
+      <div id="panes"></div>
+      <div id="diffbar">
+        <button id="d-prev" title="Previous change ([)">‹</button>
+        <span id="diff"></span>
+        <button id="d-next" title="Next change (])">›</button>
+      </div>
+      <div id="composer" hidden>
+        <textarea id="c-text" rows="3" maxlength="2000" placeholder="Comment on this frame"></textarea>
+        <div id="c-err"></div>
+        <div class="meta"><span id="c-at"></span><span>↵ save · esc cancel</span></div>
+      </div>
+    </main>
+    <aside id="rail">
+      <div id="filters"><button id="f-open"></button><button id="f-resolved"></button></div>
+      <div id="rows"></div>
+    </aside>
+  </div>
 
   <nav id="transport">
     <button id="t-back" title="−1 frame (,)"><svg viewBox="0 0 16 16"><path d="M10 4L6 8l4 4"/><path d="M4 4v8"/></svg></button>
@@ -151,6 +228,7 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
     <div id="lanes">
       <div class="lane ruler" id="l-ruler"></div>
       <div class="lane pins" id="l-pins"><span class="name">find</span></div>
+      <div class="lane pins" id="l-notes"></div>
       <div class="lane" id="l-cuts"><span class="name">cuts</span></div>
       <div class="lane short" id="l-vis"><span class="name">vis</span></div>
       <div class="lane short" id="l-mot"><span class="name">motion</span></div>
@@ -169,105 +247,516 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const video = $("video");
-const params = new URLSearchParams(location.search);
-let alt = params.has("alt") ? (params.get("alt") === "main" ? null : params.get("alt") || null) : undefined;
-let S = null;            // stage state
-let rev = null;
-let fp = null;
+const RATES = [1, 1.5, 2];
+const PIN_WINDOW_S = 0.75;
+const SPEAKER = '<svg viewBox="0 0 16 16"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/>';
+const ICON = {
+  play: '<path d="M5 3l8 5-8 5z" fill="currentColor"/>',
+  pause: '<path d="M5 3v10M11 3v10"/>',
+  on: SPEAKER + '<path d="M11 5.5a3.5 3.5 0 0 1 0 5M13 3.5a6.5 6.5 0 0 1 0 9"/></svg>',
+  off: SPEAKER + '<path d="M11 6l3.5 4M14.5 6L11 10"/></svg>',
+};
+
+let T = 0;               // program playhead in seconds, shared by every pane
+let playing = false;
+let rate = 1;
 let shuttle = 0;         // J/L shuttle: negative = reverse
 let rafReverse = 0;
-let renderToken = 0;
-let virtual = 0;         // playhead when no video
-const RATES = [1, 1.5, 2];
+let muted = false;
+let solo = false;        // blink mode: only the active pane, full size
+let A = null;            // compare reference, null in single-pane mode
+let B = null;            // current target
+let active = null;       // owns sound, ribbon and comments
+let versions = ["main"];
+let log = { entries: [], head_rev: null };
+let diff = null;
+let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
+let selected = null;     // comment id
+let filter = "open";
+const replies = new Map(); // unsent reply text by comment id
 
+const panes = () => [A, B].filter(Boolean);
+const branch = (alt) => alt || "main";
+const name = (t) => branch(t.alt) + (t.rev ? `@r${t.rev}` : "");
+const parseTarget = (value) => {
+  const [, alt, rev] = value.match(/^(.*?)(?:@r([1-9]\d*))?$/);
+  return { alt: alt === "main" ? null : alt || null, rev: rev ? Number(rev) : null };
+};
+// What a list of comments was placed on. Branches share one fp, so the branch is part of the identity.
+const snapId = (S) => (S ? [branch(S.alt), S.is_current ? "live" : S.rev, S.fp].join(" ") : "");
+const noNotes = () => ({ comments: [], open_count: 0, resolved_count: 0 });
+const span = () => Math.max(0, ...panes().map((p) => p.S?.duration_s || 0));
+const pct = (t) => (span() ? (100 * t) / span() : 0) + "%";
+// Seek to the middle of a frame so rounding never lands on its neighbour.
+const frameAt = (S, t) => Math.min(Math.max(0, Math.floor(t * S.fps + 1e-4)), S.frames - 1);
+const mid = (S, t) => (frameAt(S, t) + 0.5) / S.fps;
 const fmt = (s) => {
-  s = Math.max(0, s || 0);
-  const m = Math.floor(s / 60), r = s - m * 60;
-  return `${m}:${r.toFixed(1).padStart(4, "0")}`;
+  const tenths = Math.round(Math.max(0, s || 0) * 10);
+  return `${Math.floor(tenths / 600)}:${((tenths % 600) / 10).toFixed(1).padStart(4, "0")}`;
 };
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-const now = () => (S && hasVideo() ? video.currentTime : virtual);
-const hasVideo = () => !!video.currentSrc && video.readyState >= 1;
-const pct = (t) => (S && S.duration_s ? (100 * t) / S.duration_s : 0) + "%";
-const q = (extra = {}) => {
-  const p = new URLSearchParams(extra);
-  if (alt !== undefined) p.set("alt", alt || "main");
-  const s = p.toString();
-  return s ? "?" + s : "";
-};
 
-function toast(msg) {
-  const el = $("toast");
-  el.textContent = msg;
-  el.classList.add("show");
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => el.classList.remove("show"), 1400);
+function el(tag, cls = "", text = "") {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  return node;
 }
 
-function status(html, warn = false) {
-  $("status").innerHTML = html;
-  $("status").classList.toggle("warn", warn);
+function button(label, onclick) {
+  const node = el("button", "", label);
+  node.onclick = (ev) => { ev.stopPropagation(); onclick(); };
+  return node;
 }
 
-/* ---------- state ---------- */
-async function loadState(token) {
-  let res, data;
+async function api(path, method = "GET", body) {
+  const init = method === "GET" ? {} : { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) };
   try {
-    res = await fetch("/api/state" + q());
-    data = await res.json();
+    const res = await fetch(path, init);
+    const data = await res.json();
+    return { ...data, ok: res.ok && data.ok !== false };
   } catch (err) {
-    if (token === renderToken) status(esc(err.message || "offline"), true);
-    return null;
+    return { ok: false, error: err.message || "offline" };
   }
-  if (token !== renderToken) return null;
-  if (!res.ok || data.ok === false) {
-    status(esc(data.error || res.status), true);
-    return null;
+}
+
+function toast(msg, action) {
+  const box = $("toast");
+  box.replaceChildren(msg);
+  if (action) box.append(button(action.label, () => { box.classList.remove("show"); action.run(); }));
+  box.classList.add("show");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => box.classList.remove("show"), action ? 6000 : 1800);
+}
+
+const offerText = (msg, text) => toast(msg, { label: "Copy text", run: () => navigator.clipboard.writeText(text).catch(() => toast("copy failed")) });
+
+/* ---------- pane: one target, one player ---------- */
+class Pane {
+  constructor(side, target) {
+    this.side = side;
+    this.target = target;
+    this.S = null;         // state matching the frame on screen
+    this.fp = null;        // newest snapshot requested
+    this.video = null;
+    this.notes = noNotes();
+    this.token = 0;
+    this.notesToken = 0;   // bumped whenever the snapshot on screen changes, so late comment lists are dropped
+    this.retargeting = false; // new target chosen, old picture still on screen
+    this.held = false;     // newer render waiting for the comment draft
+    this.message = null;
+    this.pinKey = "";
+    this.el = el("section", "pane");
+    this.el.innerHTML = `<header class="head"><b>${side}</b><select title="Target"></select><button></button></header>
+      <div class="frame"><div class="vpins"></div><div class="ended-pill">ended</div><div class="veil"></div></div>`;
+    [this.select, this.speaker, this.frame, this.pins, this.cover] = ["select", ".head button", ".frame", ".vpins", ".veil"].map((s) => this.el.querySelector(s));
+    this.el.querySelector(".head").onclick = (ev) => { if (ev.target !== this.select) activate(this); };
+    this.speaker.onclick = (ev) => {
+      ev.stopPropagation();
+      if (active === this) toggleMute(); else activate(this);
+    };
+    this.select.onchange = () => {
+      this.select.blur();
+      retarget(this, parseTarget(this.select.value));
+    };
+    this.frame.onclick = (ev) => pinAt(this, ev);
+    $("panes").append(this.el);
   }
-  S = data;
-  alt = S.alt || null;
-  rev = S.rev;
-  fp = S.fp || null;
+
+  get dur() { return this.S?.duration_s || 0; }
+  past() { return T > this.dur - 0.25 / this.S.fps || (this.video.ended && T > this.dur - 0.5); }
+  ready() {
+    const v = this.video;
+    return !v.seeking && this.pending == null && (v.readyState >= 3 || (v.readyState === 2 && this.dur - T < 0.25));
+  }
+
+  query(extra = {}) {
+    const p = new URLSearchParams(extra);
+    if (this.target.alt !== undefined) p.set("alt", branch(this.target.alt));
+    if (this.target.rev) p.set("rev", this.target.rev);
+    return p;
+  }
+
+  say(text, kind = "") {
+    this.message = text ? { text, kind } : null;
+    drawStatus();
+  }
+
+  veil(...nodes) { this.cover.replaceChildren(...nodes); }
+  wait(text) { this.veil(el("div", "spin"), el("div", "", text)); }
+  fail(res, retry) {
+    this.say(res.error || "failed", "warn");
+    if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", retry));
+  }
+
+  drop() {
+    if (this.video) release(this.video);
+    this.video = null;
+    this.pending = null;
+  }
+
+  destroy() {
+    this.token++;
+    this.notesToken++;
+    this.drop();
+    this.el.remove();
+  }
+
+  async load() {
+    const token = ++this.token;
+    this.held = false;
+    const target = name(this.target);
+    if (!this.video) this.wait("loading");
+    const data = await api("/api/state?" + this.query());
+    if (token !== this.token) return;
+    this.retargeting = false;
+    this.frame.classList.toggle("live", !!this.S?.is_current);
+    const keep = this.video && this.shown === target; // same target: keep the old picture until the new one can play
+    if (!data.ok) {
+      if (!keep) { this.drop(); this.S = null; this.clearNotes(); drawAll(); }
+      this.fail(data, () => this.load());
+      return;
+    }
+    this.target.alt = data.alt;
+    this.shown = name(this.target);
+    this.fp = data.fp;
+    if (data.video_ready) { await this.mount(data.video_url, data, token, keep); return; }
+    if (!keep) { this.drop(); this.adopt(data); }
+    if (data.is_current) { await this.render(data); return; }
+    this.say("");
+    this.veil(button(`Render r${data.rev}`, () => this.render(data)));
+  }
+
+  async render(data) {
+    const token = ++this.token;
+    if (!this.video) this.wait(`rendering r${data.rev}`);
+    this.say(`r${data.rev}`, "busy");
+    const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST");
+    if (token !== this.token) return;
+    if (res.ok) await this.mount(res.video_url, data, token, true);
+    else if (res.code === "STALE_TARGET") await this.load();
+    else this.fail(res, () => this.render(data));
+  }
+
+  // Load off screen, then swap picture and state together so pins always match the frame shown.
+  async mount(url, data, token, keep) {
+    if (keep && this.video?.getAttribute("src") === url) {
+      this.adopt(data);
+      this.say("");
+      this.veil();
+      return;
+    }
+    if (keep && this.hold(data)) return;
+    if (!keep) { this.drop(); this.adopt(data); this.wait("loading"); }
+    const v = el("video", "loading");
+    v.preload = "auto";
+    v.playsInline = true;
+    v.muted = true;
+    const once = (event) => new Promise((resolve, reject) => {
+      v.addEventListener(event, resolve, { once: true });
+      v.addEventListener("error", reject, { once: true });
+    });
+    this.frame.prepend(v);
+    const loaded = once("loadeddata");
+    v.src = url;
+    try {
+      await loaded;
+      const seeked = once("seeked");
+      v.currentTime = mid(data, T);
+      await seeked;
+    } catch {
+      release(v);
+      if (token === this.token) this.fail({ error: "video load failed", fix: "Render it again" }, () => this.render(data));
+      return;
+    }
+    if (token !== this.token || (keep && this.hold(data))) { release(v); return; }
+    this.drop();
+    this.video = v;
+    v.classList.remove("loading");
+    v.addEventListener("seeked", () => {
+      if (this.pending == null || this.video !== v) return;
+      v.currentTime = this.pending;
+      this.pending = null;
+    });
+    v.addEventListener("error", () => {
+      if (this.video !== v) return;
+      this.drop();
+      this.fail({ error: "video load failed", fix: "Render it again" }, () => this.render(data));
+    });
+    this.say("");
+    this.veil();
+    this.adopt(data);
+    syncAudio();
+    if (!playing) seek(T);
+  }
+
+  hold(data) {
+    if (draft?.pane !== this) return false;
+    this.held = true;
+    this.say(`r${data.rev} ready`);
+    return true;
+  }
+
+  clearNotes() {
+    this.notesToken++;
+    this.notes = noNotes();
+  }
+
+  adopt(data) {
+    // A new revision of the same live branch keeps its rail (someone may be typing a reply); pins wait for the new list.
+    const sameLive = this.S?.is_current && data.is_current && branch(this.S.alt) === branch(data.alt);
+    if (!sameLive && snapId(this.S) !== snapId(data)) this.clearNotes();
+    this.S = data;
+    if (data.is_current) versions = data.versions;
+    this.frame.classList.toggle("live", data.is_current);
+    drawAll();
+    loadNotes(this);
+    loadDiff();
+    if (this === active && $("board").classList.contains("open")) toggleBoard(true);
+  }
+
+  // Scrubbing outruns the decoder: finish the running seek, then jump to the newest request.
+  seek(t) {
+    if (!this.video) return;
+    const at = mid(this.S, t);
+    if (this.video.seeking) this.pending = at;
+    else if (Math.abs(this.video.currentTime - at) > 1e-4) this.video.currentTime = at;
+  }
+
+  play() {
+    this.video.playbackRate = rate;
+    this.video.play().catch((err) => {
+      if (err.name !== "NotAllowedError") return;
+      stop();
+      toast("press play to start");
+    });
+  }
+
+  follow(t) {
+    const off = this.video.currentTime - t;
+    if (Math.abs(off) > 0.25) { this.video.currentTime = t; return; }
+    setSpeed(this.video, Math.abs(off) < 1 / this.S.fps ? rate : rate * (off > 0 ? 0.95 : 1.05));
+  }
+
+  // Video content box inside the frame, without letterbox bars.
+  box() {
+    const w = this.frame.clientWidth, h = this.frame.clientHeight;
+    const vw = this.video?.videoWidth || w, vh = this.video?.videoHeight || h;
+    const k = Math.min(w / vw, h / vh);
+    return { left: (w - vw * k) / 2, top: (h - vh * k) / 2, width: vw * k, height: vh * k };
+  }
+
+  fit({ x, y, w, h }) {
+    const head = A ? 26 : 0;
+    const f = contain(this, w, h - head);
+    const width = Math.max(f.w, Math.min(w, 240));
+    this.el.style.cssText = `left:${x + (w - width) / 2}px;top:${y + (h - head - f.h) / 2}px;width:${width}px`;
+    this.frame.style.cssText = `width:${f.w}px;height:${f.h}px`;
+    const b = this.box();
+    this.pins.style.cssText = `left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px`;
+  }
+}
+
+function release(v) {
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
+  v.remove();
+}
+
+function setSpeed(v, r) {
+  if (v.playbackRate !== r) v.playbackRate = r;
+}
+
+function contain(pane, w, h) {
+  const canvas = pane.S?.canvas || { width: 9, height: 16 };
+  const k = Math.max(0, Math.min(w / canvas.width, h / canvas.height));
+  return { w: Math.floor(canvas.width * k), h: Math.floor(canvas.height * k) };
+}
+
+function layout() {
+  const w = $("panes").clientWidth, h = $("panes").clientHeight, gap = 14;
+  const row = [0, 1].map((i) => ({ x: (i * (w + gap)) / 2, y: 0, w: (w - gap) / 2, h }));
+  const column = [0, 1].map((i) => ({ x: 0, y: (i * (h + gap)) / 2, w, h: (h - gap) / 2 }));
+  const area = (cells) => panes().reduce((sum, p, i) => { const f = contain(p, cells[i].w, cells[i].h - 26); return sum + f.w * f.h; }, 0);
+  let cells = null;
+  if (A && !solo) cells = area(row) >= area(column) ? row : column;
+  if (cells === row) { // pull narrow panes together so the eye travels less
+    const cw = Math.min(row[0].w, Math.max(240, ...panes().map((p) => contain(p, row[0].w, h - 26).w)));
+    row.forEach((cell, i) => { cell.x = w / 2 + (i ? gap / 2 : -gap / 2 - cw); cell.w = cw; });
+  }
+  panes().forEach((p, i) => {
+    p.el.classList.toggle("off", solo && p !== active);
+    p.fit(cells ? cells[i] : { x: 0, y: 0, w, h });
+  });
+  placeComposer();
+}
+
+/* ---------- targets ---------- */
+function syncUrl() {
+  const p = new URLSearchParams(location.search);
+  p.delete("alt");
+  p.delete("vs");
+  const own = [`alt=${encodeURIComponent(name(B.target))}`, ...(A ? [`vs=${encodeURIComponent(name(A.target))}`] : []), ...(p.size ? [p] : [])];
+  history.replaceState(null, "", location.pathname + "?" + own.join("&").replaceAll("%40", "@"));
+}
+
+// True when a written comment would be lost. An empty composer just closes.
+function draftBlocks(pane) {
+  if (draft?.pane !== pane) return false;
+  if ($("c-text").value.trim() || draft.saving) {
+    toast("save or cancel the comment first");
+    $("c-text").focus();
+    return true;
+  }
+  closeComposer();
+  return false;
+}
+
+function retarget(pane, target) {
+  pane.held = false; // the load below replaces the one closing the draft would start
+  if (draft?.pane === pane) {
+    const text = $("c-text").value;
+    if (text.trim() && !draft.saving) offerText("comment discarded", text);
+    closeComposer();
+  }
+  pane.target = target;
+  pane.retargeting = true;
+  pane.notesToken++;
+  pane.frame.classList.remove("live");
+  if (pane === active) selected = null;
+  diff = null;
+  $("diff").textContent = "comparing";
+  syncUrl();
+  pane.load();
+}
+
+function activate(pane) {
+  if (active === pane) return;
+  active = pane;
+  selected = null;
+  syncAudio();
+  drawAll();
+  if ($("board").classList.contains("open")) toggleBoard(true);
+}
+
+function defaultReference() {
+  if (B.target.alt) return { alt: null, rev: null };
+  // The previous revision that touched main. One that only edited another branch would look identical.
+  const own = log.entries.filter((e) => branch(e.alt) === "main" && e.rev <= (B.target.rev || log.head_rev));
+  return { alt: null, rev: own[1]?.rev || null };
+}
+
+async function openCompare(target) {
+  if (!target) {
+    if (!log.entries.length) await loadLog();
+    if (A || !B.S) return;
+    target = defaultReference();
+  }
+  A = new Pane("A", target);
+  $("panes").prepend(A.el);
+  $("app").classList.add("compare");
+  $("b-compare").classList.add("on");
+  if (B.S) syncUrl();
+  drawAll();
+  A.load();
+}
+
+function closeCompare() {
+  if (draftBlocks(A)) return;
+  A.destroy();
+  A = null;
+  solo = false;
+  diff = null;
+  $("app").classList.remove("compare");
+  $("b-compare").classList.remove("on");
+  syncUrl();
+  activate(B);
+  drawAll();
+  seek(T);
+}
+
+const toggleCompare = () => (A ? closeCompare() : openCompare());
+const swapSides = () => { if (A) { activate(active === A ? B : A); layout(); } };
+const toggleSolo = () => { if (A) { solo = !solo; layout(); } };
+
+async function loadLog() {
+  const data = await api("/api/log?limit=50");
+  if (!data.ok) return;
+  log = { entries: data.entries.filter((e) => !e.error), head_rev: data.head_rev };
+  panes().forEach(drawPicker);
+}
+
+async function loadDiff() {
+  const token = (loadDiff.token = (loadDiff.token || 0) + 1);
+  if (!A?.S || !B.S) return;
+  const data = await api("/api/diff?" + new URLSearchParams({ a: name(A.target), b: name(B.target) }));
+  if (token !== loadDiff.token || !A) return;
+  diff = data.ok ? data : null;
+  const box = $("diff");
+  box.title = data.ok ? "" : [data.error, data.fix].filter(Boolean).join(" · ");
+  if (!data.ok) { box.textContent = "diff unavailable"; return; }
+  const d = data.duration_delta_s;
+  const parts = Object.entries(data.counts).map(([k, v]) => `${k} ${v}`);
+  if (Math.abs(d) >= 0.05) parts.unshift(`${d > 0 ? "+" : ""}${d.toFixed(1)}s`);
+  box.textContent = data.identical ? "identical" : parts.join(" · ") || "changed";
+}
+
+/* ---------- drawing ---------- */
+function drawAll() {
+  layout();
   drawBar();
-  fitFrame();
   drawRibbon();
+  drawNotes();
+  drawStatus();
   tick();
-  return S;
+}
+
+function drawStatus() {
+  const rows = panes().filter((p) => p.message);
+  $("status").replaceChildren(...rows.flatMap((p) => {
+    const text = el("span", p.message.kind, (A ? p.side + " " : "") + p.message.text);
+    return p.message.kind === "busy" ? [el("span", "spin"), text] : [text];
+  }));
+}
+
+function drawPicker(pane) {
+  const option = (value, label) => { const o = el("option", "", label); o.value = value; return o; };
+  const group = (label, options) => { const g = el("optgroup"); g.label = label; g.append(...options); return g; };
+  const revisions = log.entries.filter((e) => e.rev !== log.head_rev).map((e) => {
+    const label = [`r${e.rev}`, e.alt, e.by, e.msg || e.kind].filter(Boolean).join(" · ");
+    return option(name({ alt: e.alt === "main" ? null : e.alt, rev: e.rev }), label);
+  });
+  const current = name(pane.target);
+  const branches = versions.map((v) => option(v, v));
+  if (![...branches, ...revisions].some((o) => o.value === current)) (pane.target.rev ? revisions : branches).unshift(option(current, current));
+  pane.select.replaceChildren(group("Branches", branches), group("Revisions", revisions));
+  pane.select.value = current;
 }
 
 function drawBar() {
+  for (const p of panes()) {
+    drawPicker(p);
+    p.el.classList.toggle("active", p === active);
+    p.speaker.innerHTML = p === active && !muted ? ICON.on : ICON.off;
+    p.speaker.title = p === active ? "Mute (M)" : "Listen to this side (X)";
+  }
+  const S = active.S;
+  if (!S) return;
   $("preset").textContent = S.preset;
-  $("rev").textContent = "r" + S.rev;
+  $("rev").textContent = `r${S.rev}${S.is_current ? "" : " · history"}`;
   $("s-dur").textContent = fmt(S.duration_s);
   $("s-cpm").textContent = Math.round(S.cuts_per_min * 10) / 10;
   const hard = S.findings.filter((f) => f.sev === "hard").length;
-  const adv = S.findings.length - hard;
-  $("s-dry").textContent = S.droughts.length;
-  $("s-hard").textContent = hard;
-  $("s-adv").textContent = adv;
-  $("w-dry").classList.toggle("zero", !S.droughts.length);
-  $("w-hard").classList.toggle("zero", !hard);
-  $("w-adv").classList.toggle("zero", !adv);
-  const box = $("versions");
-  box.innerHTML = "";
-  for (const v of S.versions) {
-    const b = document.createElement("button");
-    b.textContent = v;
-    b.className = (alt || "main") === v ? "on" : "";
-    b.onclick = () => switchVersion(v === "main" ? null : v);
-    box.appendChild(b);
+  for (const [id, n] of [["dry", S.droughts.length], ["hard", hard], ["adv", S.findings.length - hard]]) {
+    $("s-" + id).textContent = n;
+    $("w-" + id).classList.toggle("zero", !n);
   }
-}
-
-function fitFrame() {
-  const stage = $("stage"), frame = $("frame");
-  const pad = 28, w = stage.clientWidth - pad, h = stage.clientHeight - pad;
-  const ar = S ? S.canvas.width / S.canvas.height : 9 / 16;
-  let fw = w, fh = w / ar;
-  if (fh > h) { fh = h; fw = h * ar; }
-  frame.style.width = Math.max(0, Math.floor(fw)) + "px";
-  frame.style.height = Math.max(0, Math.floor(fh)) + "px";
+  $("versions").replaceChildren(...versions.map((v) => {
+    const b = button(v, () => retarget(active, parseTarget(v)));
+    b.className = name(active.target) === v ? "on" : "";
+    return b;
+  }));
 }
 
 /* ---------- ribbon ---------- */
@@ -275,8 +764,13 @@ function tipAttrs(title, lines, fix) {
   return `data-tip="${esc(JSON.stringify({ title, lines, fix }))}"`;
 }
 
+const laneOf = (it) => (it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].includes(it.kind) ? "mot" : "vis");
+
 function drawRibbon() {
-  const D = S.duration_s || 1;
+  const S = active.S;
+  lanes.classList.toggle("blank", !S);
+  if (!S) return;
+  const D = S.duration_s || 1, total = span();
   const { audio, motion, bucket_s } = S.signals;
   function curve(values) {
     if (!values.length) return "";
@@ -287,13 +781,14 @@ function drawRibbon() {
     });
     return `M0,${y(values[0])} ${points.join(" ")} L1000,${y(values.at(-1))}`;
   }
+  $("l-wave").style.width = pct(D);
   $("l-wave").innerHTML = (audio.length || motion.length) ? `
     ${audio.length ? `<path d="${curve(audio)} L1000,16 H0 Z" vector-effect="non-scaling-stroke" fill="rgba(52,211,153,.12)" stroke="rgba(52,211,153,.35)"/>` : ""}
     ${motion.length ? `<path d="${curve(motion)}" vector-effect="non-scaling-stroke" stroke="rgba(56,189,248,.45)"/>` : ""}` : "";
   // ruler
-  const step = [1, 2, 5, 10, 15, 30, 60, 120].find((s) => D / s <= 14) || 300;
+  const step = [1, 2, 5, 10, 15, 30, 60, 120].find((s) => total / s <= 14) || 300;
   let html = "";
-  for (let t = 0; t <= D - step * 0.25; t += step) html += `<div class="tick" style="left:${pct(t)}"><span>${fmt(t).replace(/\.0$/, "")}</span></div>`;
+  for (let t = 0; t <= total - step * 0.25; t += step) html += `<div class="tick" style="left:${pct(t)}"><span>${fmt(t).replace(/\.0$/, "")}</span></div>`;
   $("l-ruler").innerHTML = html;
   // cuts
   html = '<span class="name">cuts</span>';
@@ -304,14 +799,9 @@ function drawRibbon() {
   });
   $("l-cuts").innerHTML = html;
   // tracks
-  const lanes = { vis: [], mot: [], aud: [] };
-  for (const [field, items] of Object.entries(S.tracks)) {
-    for (const it of items) {
-      const lane = it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].includes(it.kind) ? "mot" : "vis";
-      lanes[lane].push(it);
-    }
-  }
-  for (const [lane, items] of Object.entries(lanes)) {
+  const lanesBy = { vis: [], mot: [], aud: [] };
+  for (const it of Object.values(S.tracks).flat()) lanesBy[laneOf(it)].push(it);
+  for (const [lane, items] of Object.entries(lanesBy)) {
     const name = { vis: "vis", mot: "motion", aud: "audio" }[lane];
     // stack overlapping bars into 2 rows
     const ends = [-1, -1];
@@ -344,70 +834,110 @@ function drawRibbon() {
 
 /* ---------- playhead ---------- */
 function seek(t) {
+  const S = active.S || panes().find((p) => p.S)?.S;
   if (!S) return;
-  t = Math.min(Math.max(0, t), Math.max(0, S.duration_s - 1 / S.fps));
-  virtual = t;
-  if (hasVideo()) video.currentTime = t;
+  const last = Math.round(span() * S.fps) - 1;
+  T = (Math.min(Math.max(0, Math.floor(t * S.fps + 1e-4)), last) + 0.5) / S.fps;
+  for (const p of panes()) p.seek(T);
   tick();
 }
 
-function activeAt(t) {
-  const cut = S.shots.find((s) => s.start_s <= t && t < s.end_s) || S.shots[S.shots.length - 1];
-  const items = Object.values(S.tracks).flat().filter((it) => it.start_s <= t && t < it.end_s);
-  return { cut, items };
-}
-
 function tick() {
+  for (const p of panes()) {
+    const ended = !!p.S && T > p.dur;
+    p.el.classList.toggle("ended", ended);
+    drawPins(p);
+  }
+  $("i-play").innerHTML = playing ? ICON.pause : ICON.play;
+  $("head").style.left = pct(T);
+  const S = active.S;
   if (!S) return;
-  const t = now();
-  $("head").style.left = pct(t);
-  $("tc").innerHTML = `${fmt(t)}<i> / ${fmt(S.duration_s)}</i>`;
-  $("fr").textContent = "f" + Math.round(t * S.fps);
-  const { cut, items } = activeAt(t);
+  const frame = frameAt(S, T);
+  $("tc").innerHTML = `${fmt(Math.floor(T * S.fps + 1e-4) / S.fps)}<i> / ${fmt(span())}</i>`;
+  $("fr").textContent = "f" + frame;
+  const cut = S.shots.find((s) => s.start_s <= T && T < s.end_s) || S.shots.at(-1);
   $("cutnow").textContent = cut ? cut.id : "k—";
-  for (const el of document.querySelectorAll(".cut.now")) el.classList.remove("now");
+  for (const node of document.querySelectorAll(".cut.now")) node.classList.remove("now");
   if (cut) document.querySelector(`.cut[data-cut="${CSS.escape(cut.id)}"]`)?.classList.add("now");
-  $("active").innerHTML = items
+  $("active").innerHTML = Object.values(S.tracks).flat()
+    .filter((it) => it.start_s <= T && T < it.end_s)
     .slice(0, 6)
-    .map((it) => {
-      const c = it.lane === "audio" ? "a" : ["zoom", "cam", "layout"].includes(it.kind) ? "z" : "v";
-      return `<span class="badge ${c}" title="${esc(it.label + (it.by ? ` · by ${it.by}` : ""))}">${esc(it.id)}</span>`;
-    })
+    .map((it) => `<span class="badge ${{ aud: "a", mot: "z", vis: "v" }[laneOf(it)]}" title="${esc(it.label + (it.by ? ` · by ${it.by}` : ""))}">${esc(it.id)}</span>`)
     .join("");
-  const playing = hasVideo() && !video.paused;
-  $("i-play").innerHTML = playing ? '<path d="M5 3v10M11 3v10"/>' : '<path d="M5 3l8 5-8 5z" fill="currentColor"/>';
-  $("bigplay").classList.toggle("paused", !playing);
 }
 
-function loop() {
-  if (hasVideo() && !video.paused) tick();
-  requestAnimationFrame(loop);
+// One clock: the active pane, or the longer one once the active pane has ended.
+function drive() {
+  requestAnimationFrame(drive);
+  if (!playing) return;
+  const live = [];
+  for (const p of panes()) {
+    if (!p.video) continue;
+    if (!p.past()) live.push(p);
+    else if (!p.video.paused) { p.video.pause(); p.seek(p.dur); }
+  }
+  const clock = live.includes(active) ? active : live[0];
+  if (!clock) {
+    if (panes().some((p) => p.video)) { stop(); seek(span()); }
+    return;
+  }
+  if (!live.every((p) => p.ready())) {
+    for (const p of live) p.video.pause();
+  } else if (live.some((p) => p.video.paused)) {
+    const off = live.filter((p) => Math.abs(p.video.currentTime - T) > 1 / p.S.fps);
+    for (const p of live) p.video.pause();
+    for (const p of off.length ? off : live) off.length ? p.seek(T) : p.play();
+  } else {
+    T = clock.video.currentTime;
+    setSpeed(clock.video, rate);
+    for (const p of live) if (p !== clock) p.follow(T);
+  }
+  tick();
+}
+
+function stop() {
+  playing = false;
+  for (const p of panes()) p.video?.pause();
+  seek(T);
+}
+
+/* Active side owns the sound. Silence everything first so two sides never overlap. */
+function syncAudio() {
+  for (const p of panes()) if (p.video) p.video.muted = true;
+  if (active.video) active.video.muted = muted;
+}
+function toggleMute() {
+  muted = !muted;
+  syncAudio();
+  drawBar();
+  if (!A) toast(muted ? "muted" : "sound on");
 }
 
 const lanes = $("lanes");
 function scrubAt(ev) {
   const r = lanes.getBoundingClientRect();
-  seek(((ev.clientX - r.left) / r.width) * S.duration_s);
+  seek(((ev.clientX - r.left) / r.width) * span());
 }
 lanes.addEventListener("pointerdown", (ev) => {
-  if (!S) return;
-  const target = ev.target.closest("[data-seek]");
+  if (!active.S) return;
+  stopShuttle();
+  const target = ev.target.closest("[data-seek], [data-note]");
+  if (target?.dataset.note) { selectNote(target.dataset.note); return; }
   if (target) { seek(parseFloat(target.dataset.seek)); return; }
   lanes.setPointerCapture(ev.pointerId);
-  stopShuttle();
   scrubAt(ev);
-  const move = (e) => scrubAt(e);
-  const up = () => { lanes.removeEventListener("pointermove", move); lanes.removeEventListener("pointerup", up); };
-  lanes.addEventListener("pointermove", move);
+  const up = () => { lanes.removeEventListener("pointermove", scrubAt); lanes.removeEventListener("pointerup", up); };
+  lanes.addEventListener("pointermove", scrubAt);
   lanes.addEventListener("pointerup", up);
 });
 
 /* tooltips */
+let tipFor = null;
 document.addEventListener("pointerover", (ev) => {
-  const el = ev.target.closest?.("[data-tip]");
+  tipFor = ev.target.closest?.("[data-tip]");
   const tip = $("tip");
-  if (!el) { tip.style.display = "none"; return; }
-  const d = JSON.parse(el.dataset.tip);
+  if (!tipFor) { tip.style.display = "none"; return; }
+  const d = JSON.parse(tipFor.dataset.tip);
   tip.innerHTML = `<b>${esc(d.title)}</b>` + d.lines.filter(Boolean).map((l) => `<div class="d">${esc(l)}</div>`).join("") + (d.fix ? `<div class="f">${esc(d.fix)}</div>` : "");
   tip.style.display = "block";
 });
@@ -422,16 +952,18 @@ document.addEventListener("pointermove", (ev) => {
 /* ---------- transport ---------- */
 function togglePlay() {
   stopShuttle();
-  if (!hasVideo()) return;
-  video.paused ? video.play() : video.pause();
+  if (playing) { stop(); return; }
+  if (!panes().some((p) => p.video)) return;
+  if (T > span() - 1 / (active.S?.fps || 30)) seek(0);
+  playing = true;
 }
 function step(n) {
   stopShuttle();
-  if (hasVideo()) video.pause();
-  seek(now() + n / S.fps);
+  if (playing) stop();
+  if (active.S) seek(T + n / active.S.fps);
 }
 function setRate(r) {
-  video.playbackRate = r;
+  rate = r;
   $("t-rate").textContent = r + "x";
 }
 function stopShuttle() {
@@ -439,39 +971,307 @@ function stopShuttle() {
   cancelAnimationFrame(rafReverse);
 }
 function shuttleTo(dir) {
-  if (!hasVideo()) return;
+  if (!panes().some((p) => p.video)) return;
   if (dir > 0) {
     if (shuttle < 0) stopShuttle();
     shuttle = Math.min(3, shuttle + 1);
     setRate(RATES[shuttle - 1]);
-    video.play();
+    playing = true;
     return;
   }
-  video.pause();
+  if (playing) stop();
   shuttle = Math.max(-3, Math.min(0, shuttle) - 1);
   cancelAnimationFrame(rafReverse);
-  let last = performance.now();
+  let last = performance.now(), at = T;
   const back = (ts) => {
-    const dt = (ts - last) / 1000;
+    at -= Math.max(0, ts - last) / 1000 * RATES[-shuttle - 1];
     last = ts;
-    seek(now() - dt * RATES[-shuttle - 1]);
-    if (shuttle < 0 && now() > 0) rafReverse = requestAnimationFrame(back);
+    seek(at);
+    if (shuttle < 0 && at > 0) rafReverse = requestAnimationFrame(back);
   };
   rafReverse = requestAnimationFrame(back);
 }
 
 $("t-play").onclick = togglePlay;
-$("bigplay").onclick = togglePlay;
 $("t-back").onclick = () => step(-1);
 $("t-fwd").onclick = () => step(1);
-$("t-rate").onclick = () => setRate(RATES[(RATES.indexOf(video.playbackRate) + 1) % RATES.length]);
-video.addEventListener("play", tick);
-video.addEventListener("pause", tick);
-video.addEventListener("seeked", tick);
+$("t-rate").onclick = () => setRate(RATES[(RATES.indexOf(rate) + 1) % RATES.length]);
+
+/* ---------- comments ---------- */
+const noteFrame = (c) => c.now?.frame ?? c.frame;
+const noteTime = (c) => c.now?.time_s ?? c.time_s;
+const noteTip = (c) => JSON.stringify({ title: `${c.id} · ${c.by}`, lines: [c.text] });
+const noteState = (c) => [c.status, c.now?.stale ? "stale" : "", c.id === selected ? "sel" : ""].join(" ");
+
+const placed = (pane) => !!pane.S && pane.notes.on === snapId(pane.S);
+
+// Always for the picture on screen, never for a target that is still loading.
+async function loadNotes(pane) {
+  const token = ++pane.notesToken;
+  const S = pane.S;
+  if (!S) return;
+  // A live branch shows comments from every revision. History shows its own, projected on that cut.
+  const query = new URLSearchParams({ alt: branch(S.alt), status: "all", limit: 500 });
+  if (!S.is_current) query.set("rev", S.rev);
+  const data = await api("/api/comments?" + query);
+  if (token !== pane.notesToken) return;
+  if (!data.ok) { toast(data.error); return; }
+  // The server projects on the newest cut. While an older one is still on screen, keep the positions it had.
+  if (S.is_current && pane.fp !== S.fp && placed(pane)) {
+    const before = new Map(pane.notes.comments.map((c) => [c.id, c.now]));
+    data.comments = data.comments.map((c) => ({ ...c, now: before.get(c.id) }));
+  }
+  pane.notes = { ...data, on: snapId(S) };
+  if (pane === active) drawNotes();
+  tick();
+}
+
+function drawPins(pane) {
+  const shown = [];
+  if (pane === active && placed(pane) && T <= pane.dur) {
+    const frame = frameAt(pane.S, T);
+    for (const c of pane.notes.comments) {
+      if (c.x == null || c.y == null || (c.status === "resolved" && filter === "open")) continue;
+      const exact = noteFrame(c) === frame;
+      if (exact || Math.abs(noteTime(c) - T) <= PIN_WINDOW_S) shown.push([c, `vpin ${noteState(c)}${exact ? " exact" : ""}`]);
+    }
+  }
+  const mine = draft?.pane === pane ? draft : null;
+  const key = JSON.stringify([shown.map(([c, cls]) => [c.id, c.version, cls]), mine && [mine.x, mine.y]]);
+  if (key === pane.pinKey) return;
+  pane.pinKey = key;
+  const pin = (x, y, label, cls) => {
+    const node = el("button", cls, label);
+    node.style.cssText = `left:${x * 100}%;top:${y * 100}%`;
+    node.onclick = (ev) => ev.stopPropagation();
+    return node;
+  };
+  const nodes = shown.map(([c, cls]) => {
+    const node = pin(c.x, c.y, c.id.slice(1), cls);
+    node.dataset.tip = noteTip(c);
+    node.onclick = (ev) => { ev.stopPropagation(); selectNote(c.id); };
+    return node;
+  });
+  const next = Math.max(0, ...panes().flatMap((p) => p.notes.comments.map((c) => Number(c.id.slice(1))))) + 1;
+  if (mine) nodes.push(pin(mine.x, mine.y, next, "vpin draft"));
+  pane.pins.replaceChildren(...nodes);
+  if (tipFor && !tipFor.isConnected) { tipFor = null; $("tip").style.display = "none"; }
+}
+
+function drawNotes() {
+  const { comments, open_count, resolved_count, truncated, total } = active.notes;
+  $("n-open").textContent = open_count || "";
+  $("f-open").textContent = `open ${open_count}`;
+  $("f-resolved").textContent = `resolved ${resolved_count}`;
+  $("f-open").classList.toggle("on", filter === "open");
+  $("f-resolved").classList.toggle("on", filter === "resolved");
+  $("l-notes").innerHTML = '<span class="name">note</span>' + (placed(active) ? comments : [])
+    .map((c) => `<div class="note ${noteState(c)}" style="left:${pct(noteTime(c))}" data-note="${esc(c.id)}" data-tip="${esc(noteTip(c))}"></div>`).join("");
+  // Rebuilding must not interrupt someone typing a reply.
+  const typing = $("rows").contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA" ? document.activeElement : null;
+  const caret = typing && [typing.dataset.id, typing.selectionStart, typing.selectionEnd];
+  const rows = comments.filter((c) => c.status === filter).sort((a, b) => noteFrame(a) - noteFrame(b));
+  const notice = truncated ? [el("div", "trunc", `showing latest ${comments.length} of ${total}`)] : [];
+  $("rows").replaceChildren(...notice, ...(rows.length ? rows.map(noteRow) : [el("div", "none", filter === "open" ? "Click the video to comment" : "Nothing resolved yet")]));
+  if (!caret) return;
+  const box = $("rows").querySelector(`textarea[data-id="${caret[0]}"]`);
+  box?.focus();
+  box?.setSelectionRange(caret[1], caret[2]);
+}
+
+function noteRow(c) {
+  const row = el("div", `row ${noteState(c)}`);
+  row.dataset.id = c.id;
+  row.onclick = (ev) => { if (ev.target.tagName !== "TEXTAREA" && !getSelection().toString()) selectNote(c.id); };
+  const by = el("div", "by");
+  by.append(el("b", "", c.id), ` · ${fmt(noteTime(c))} · ${c.by}`);
+  if (c.now?.stale) by.append(el("em", "stale", "stale"));
+  if (c.rev !== active.S?.rev) by.append(el("em", "", `r${c.rev}`));
+  const acts = el("div", "acts");
+  const resolved = c.status === "resolved";
+  acts.append(button(resolved ? "Reopen" : "Resolve", () => setStatus(c, resolved ? "open" : "resolved")), button("Delete", () => deleteNote(c)));
+  row.append(by, el("p", "", c.text), acts);
+  const more = c.replies.map((r) => [r.by, r.text]);
+  if (resolved && c.resolution) more.push([`resolved by ${c.resolved_by}`, c.resolution]);
+  for (const [who, text] of more) {
+    const reply = el("div", "reply");
+    reply.append(el("div", "by", who), el("p", "", text));
+    row.append(reply);
+  }
+  if (c.id === selected) {
+    const box = el("textarea");
+    box.rows = 1;
+    box.maxLength = 2000;
+    box.placeholder = "Reply";
+    box.dataset.id = c.id;
+    box.value = replies.get(c.id) || "";
+    box.oninput = () => replies.set(c.id, box.value);
+    box.onkeydown = (ev) => {
+      if (ev.key === "Escape") box.blur();
+      if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing) return;
+      ev.preventDefault();
+      if (box.value.trim() && !box.readOnly) { box.readOnly = true; sendReply(c, box); }
+    };
+    row.append(box);
+  }
+  return row;
+}
+
+async function change(c, path, method, body) {
+  const pane = active;
+  const res = await api(`/api/comments/${c.id}${path}`, method, body);
+  if (!res.ok) toast(res.error);
+  await loadNotes(pane);
+  return res.ok;
+}
+
+async function sendReply(c, box) {
+  const text = box.value;
+  replies.delete(c.id);
+  if (await change(c, "/reply", "POST", { text, by: "human", version: c.version })) {
+    if (c.status === "resolved") setFilter("open"); // a reply reopens the thread
+    return;
+  }
+  replies.set(c.id, text);
+  drawNotes();
+}
+
+const setStatus = (c, status) => change(c, "", "PATCH", { status, by: "human", version: c.version });
+
+async function deleteNote(c) {
+  if (!(await change(c, "", "DELETE", { version: c.version }))) return;
+  toast(`deleted ${c.id}`, { label: "Undo", run: () => setStatus({ ...c, version: c.version + 1 }, "restore") });
+}
+
+function setFilter(value) {
+  filter = value;
+  drawNotes();
+  tick();
+}
+
+function selectNote(id) {
+  const c = active.notes.comments.find((n) => n.id === id);
+  if (!c) return;
+  stopShuttle();
+  if (playing) stop();
+  selected = id;
+  toggleRail(true);
+  setFilter(c.status);
+  seek(noteTime(c));
+  $("rows").querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+function toggleRail(force) {
+  const open = $("work").classList.toggle("rail", force);
+  $("b-rail").classList.toggle("on", open);
+}
+
+/* composer */
+function pinAt(pane, ev) {
+  if (!pane.video || pane.retargeting || ev.target.closest(".veil")) return;
+  const r = pane.pins.getBoundingClientRect();
+  const x = (ev.clientX - r.left) / r.width, y = (ev.clientY - r.top) / r.height;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  if (!pane.S.is_current) { toast(`r${pane.S.rev} is history, comment on the live side`); return; }
+  if (draft?.saving || (draft && draft.pane !== pane && draftBlocks(draft.pane))) return;
+  stopShuttle();
+  if (playing) stop();
+  activate(pane);
+  if (T > pane.dur) seek(pane.dur - 0.5 / pane.S.fps);
+  const { alt, rev, fp, key } = pane.S;
+  draft = { pane, snap: Object.freeze({ alt, rev, fp, key }), x, y, frame: frameAt(pane.S, T), saving: false };
+  $("c-at").textContent = `f${draft.frame} · ${fmt(draft.frame / pane.S.fps)}`;
+  $("c-err").textContent = "";
+  $("composer").hidden = false;
+  placeComposer();
+  drawPins(pane);
+  $("c-text").focus();
+}
+
+function placeComposer() {
+  if (!draft) return;
+  const box = $("composer"), stage = $("stage").getBoundingClientRect(), r = draft.pane.pins.getBoundingClientRect();
+  const x = r.left - stage.left + draft.x * r.width, y = r.top - stage.top + draft.y * r.height;
+  const w = box.offsetWidth, h = box.offsetHeight, side = x + 18 + w + 8 <= stage.width ? x + 18 : x - 18 - w;
+  box.style.left = Math.max(8, Math.min(side, stage.width - w - 8)) + "px";
+  box.style.top = Math.max(8, Math.min(y - 20, stage.height - h - 8)) + "px";
+  box.style.visibility = draft.pane.el.classList.contains("off") ? "hidden" : "";
+}
+
+function closeComposer() {
+  const { pane } = draft;
+  draft = null;
+  $("composer").hidden = true;
+  $("c-text").value = "";
+  $("c-text").readOnly = false;
+  $("c-text").blur();
+  drawPins(pane);
+  if (pane.held) pane.load();
+}
+
+async function saveComment() {
+  const mine = draft, text = $("c-text").value;
+  if (!mine || mine.saving || !text.trim()) return;
+  mine.saving = true; // held until the draft closes, so nothing can save it twice
+  $("c-text").readOnly = true;
+  const { pane, snap, frame, x, y } = mine;
+  const body = { alt: snap.alt, rev: null, fp: snap.fp, frame, x, y, text, by: "human" };
+  let res = await api("/api/comments", "POST", body);
+  // The project moved on while typing: file it against the revision that was clicked.
+  if (res.code === "STALE_TARGET") res = await api("/api/comments", "POST", { ...body, rev: snap.rev });
+  // A target switch may have closed this draft, and another one may be open by now.
+  if (!res.ok) {
+    if (draft !== mine) { offerText(`comment not saved: ${res.error}`, text); return; }
+    mine.saving = false;
+    $("c-text").readOnly = false;
+    $("c-err").textContent = res.error;
+    placeComposer();
+    $("c-text").focus();
+    return;
+  }
+  if (draft === mine) {
+    filter = "open";
+    toggleRail(true);
+  } else toast(`saved ${res.comment.id}`);
+  await loadNotes(pane);
+  if (draft === mine) closeComposer();
+}
+
+$("c-text").onkeydown = (ev) => {
+  if (ev.key === "Escape" && !draft.saving) { ev.stopPropagation(); closeComposer(); }
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); saveComment(); }
+};
+$("f-open").onclick = () => setFilter("open");
+$("f-resolved").onclick = () => setFilter("resolved");
+$("b-rail").onclick = () => toggleRail();
+
+/* previous/next change in compare, previous/next open comment otherwise */
+function jump(dir) {
+  const S = active.S;
+  if (!S) return;
+  const frame = Math.floor(T * S.fps + 1e-4);
+  if (A) {
+    const spans = diff?.changed_spans || [];
+    const own = spans.filter((s) => s.side === "both" || s.side === active.side.toLowerCase());
+    const starts = [...new Set((own.length ? own : spans).map((s) => Math.floor(s.start_s * S.fps + 1e-4)))];
+    const to = dir > 0 ? starts.find((f) => f > frame) : starts.findLast((f) => f < frame);
+    if (to === undefined) toast(`no ${dir > 0 ? "later" : "earlier"} change`);
+    else seek(to / S.fps);
+    return;
+  }
+  const open = active.notes.comments.filter((c) => c.status === "open").sort((a, b) => noteFrame(a) - noteFrame(b));
+  const at = open.findIndex((c) => c.id === selected && noteFrame(c) === frame);
+  const to = at >= 0 ? open[at + dir] : dir > 0 ? open.find((c) => noteFrame(c) >= frame) : open.findLast((c) => noteFrame(c) <= frame);
+  if (to) selectNote(to.id);
+  else toast(`no ${dir > 0 ? "later" : "earlier"} comment`);
+}
+$("d-prev").onclick = () => jump(-1);
+$("d-next").onclick = () => jump(1);
+$("b-compare").onclick = toggleCompare;
 
 /* ---------- notes ---------- */
 async function copyNote() {
-  const note = (alt ? alt + " " : "") + "at " + fmt(now());
+  const note = (name(active.target) === "main" ? "" : name(active.target) + " ") + "at " + fmt(T);
   try {
     await navigator.clipboard.writeText(note);
   } catch {
@@ -492,6 +1292,7 @@ function toggleBoard(force) {
   const open = force ?? !board.classList.contains("open");
   board.classList.toggle("open", open);
   $("b-board").classList.toggle("on", open);
+  const S = active.S;
   if (open && S) {
     const img = $("board-img");
     const url = S.storyboard_url;
@@ -514,100 +1315,44 @@ $("board").onclick = (ev) => { if (ev.target.id === "board") toggleBoard(false);
 
 /* ---------- keys ---------- */
 document.addEventListener("keydown", (ev) => {
-  if (ev.metaKey || ev.ctrlKey || ev.altKey || !S) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
   const k = ev.key.toLowerCase();
+  // Nordic and German layouts type brackets with AltGr or Option.
+  if (ev.metaKey || ((ev.ctrlKey || ev.altKey) && k !== "[" && k !== "]")) return;
   const map = {
-    " ": togglePlay, k: () => { stopShuttle(); if (hasVideo()) video.pause(); setRate(1); },
+    " ": togglePlay, k: () => { stopShuttle(); if (playing) stop(); setRate(1); },
     j: () => shuttleTo(-1), l: () => shuttleTo(1), ",": () => step(-1), ".": () => step(1),
-    n: copyNote, s: () => toggleBoard(), escape: () => toggleBoard(false),
-    arrowleft: () => step(-1), arrowright: () => step(1), home: () => seek(0), end: () => seek(S.duration_s),
+    n: copyNote, s: () => toggleBoard(), escape: () => (draft && !draft.saving ? closeComposer() : toggleBoard(false)),
+    arrowleft: () => step(-1), arrowright: () => step(1), home: () => seek(0), end: () => seek(span()),
+    c: () => toggleRail(), v: toggleCompare, x: swapSides, f: toggleSolo, m: toggleMute, "[": () => jump(-1), "]": () => jump(1),
   };
   if (map[k]) { ev.preventDefault(); map[k](); }
 });
 
-/* ---------- preview ---------- */
-function veil(msg, error, fix) {
-  const v = $("veil");
-  v.classList.toggle("gone", !msg && !error);
-  v.innerHTML = error
-    ? `<div class="err">${esc(error)}</div>${fix ? `<div class="fix">${esc(fix)}</div>` : ""}`
-    : `<div class="spin"></div><div>${esc(msg || "")}</div>`;
-}
-
-async function attachVideo(token) {
-  let url = S.video_url;
-  if (!S.video_ready) {
-    veil(hasVideo() ? "" : "rendering proxy");
-    status(`<span class="spin"></span>r${S.rev}`);
-    let res, data;
-    try {
-      res = await fetch("/api/render" + q(), { method: "POST" });
-      data = await res.json().catch(() => ({}));
-    } catch (err) {
-      if (token === renderToken) status(esc(err.message || "render failed"), true);
-      return;
-    }
-    if (token !== renderToken) return;
-    if (!res.ok || data.ok === false) {
-      status(esc(data.error || "render failed"), true);
-      if (!hasVideo()) veil("", data.error || "render failed", data.fix);
-      return;
-    }
-    url = data.video_url;
-  }
-  if (token !== renderToken) return;
-  status("");
-  if (video.getAttribute("src") === url) { veil(""); return; }
-  const keep = now();
-  const wasPlaying = hasVideo() && !video.paused;
-  video.src = url;
-  video.addEventListener("loadedmetadata", () => {
-    if (token !== renderToken) return;
-    seek(Math.min(keep, S.duration_s));
-    veil("");
-    if (wasPlaying) video.play();
-    tick();
-  }, { once: true });
-  video.addEventListener("error", () => {
-    if (token !== renderToken) return;
-    status("video load failed", true);
-    veil("", "video load failed", "ve render --proxy");
-  }, { once: true });
-}
-
-async function refresh() {
-  const token = ++renderToken;
-  if (!(await loadState(token))) return;
-  await attachVideo(token);
-}
-
-async function switchVersion(v) {
-  alt = v;
-  const p = new URLSearchParams(location.search);
-  p.set("alt", v || "main");
-  history.replaceState(null, "", location.pathname + "?" + p);
-  $("board-img").dataset.url = "";
-  await refresh();
-  if ($("board").classList.contains("open")) toggleBoard(true);
-}
-
 /* ---------- live ---------- */
 function connect() {
   const es = new EventSource("/events");
+  const freshNotes = (generation) => {
+    for (const p of panes()) if (p.S && p.notes.generation !== generation) loadNotes(p);
+  };
   es.onopen = () => $("dot").classList.add("on");
   es.onerror = () => $("dot").classList.remove("on");
-  es.addEventListener("rev", async (ev) => {
-    const payload = JSON.parse(ev.data);
-    if (payload.fp ? payload.fp === fp : payload.rev === rev) return;
-    await refresh();
-    if ($("board").classList.contains("open")) toggleBoard(true);
+  es.addEventListener("comments", (ev) => freshNotes(JSON.parse(ev.data).generation));
+  es.addEventListener("rev", (ev) => {
+    const { fp, comments_generation } = JSON.parse(ev.data);
+    loadLog();
+    for (const p of panes()) if (!p.target.rev && p.fp !== fp) p.load();
+    if (comments_generation !== undefined) freshNotes(comments_generation);
   });
 }
 
-addEventListener("resize", fitFrame);
+const params = new URLSearchParams(location.search);
+B = active = new Pane("B", params.get("alt") ? parseTarget(params.get("alt")) : { alt: undefined, rev: null });
+new ResizeObserver(layout).observe($("panes"));
+B.load();
+if (params.get("vs")) openCompare(parseTarget(params.get("vs")));
 connect();
-loop();
-refresh();
+drive();
 </script>
 </body>
 </html>

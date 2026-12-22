@@ -13,6 +13,20 @@ class Refused(ValueError):
         self.fix = fix
 
 
+def valid_agent(value: str) -> str:
+    if not re.fullmatch(r"[\w.-]+", value):
+        raise Refused("Invalid agent", "ve --help")
+    return value
+
+
+def clean_msg(value: str) -> str:
+    if len(value.strip()) > 240:
+        raise Refused("Message exceeds 240 characters", "Shorten --msg to 240 characters")
+    if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value):
+        raise Refused("Expected a single-line message of at most 240 characters", "ve do --help")
+    return value.strip()
+
+
 def transition(current: ProjectState, event: str) -> ProjectState:
     if current == "empty" and event == "ingest":
         return "ingested"
@@ -146,6 +160,19 @@ class Finding(msgspec.Struct, frozen=True):
     look: str | None = None
 
 
+class CommitInfo(msgspec.Struct, frozen=True, omit_defaults=True):
+    kind: Literal["init", "do", "run", "undo", "undo_by", "merge", "promote"]
+    at: str
+    by: str = ""
+    msg: str = ""
+    alt: str | None = None
+    tool: str = ""
+    ops: tuple[str, ...] = ()
+    merged_from: int | None = None
+    restores: int | None = None
+    removed_by: str = ""
+
+
 class ProjectDoc(msgspec.Struct, frozen=True):
     v: int = 1
     rev: int = 0
@@ -162,6 +189,7 @@ class ProjectDoc(msgspec.Struct, frozen=True):
     assets: dict[str, AssetItem] = {}
     versions: dict[str, VersionPatch] = {}
     accepted: tuple[AcceptedFinding, ...] = ()
+    commit: CommitInfo | None = None
 
 
 PRESETS: dict[Preset, ProjectDoc] = {

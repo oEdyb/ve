@@ -1,9 +1,8 @@
 import argparse
-import re
 from pathlib import Path
 from typing import Never
 
-from .core.schema import PRESETS, Refused
+from .core.schema import PRESETS, Refused, clean_msg, valid_agent
 
 
 class Help(Exception):
@@ -18,12 +17,6 @@ class Parser(argparse.ArgumentParser):
         raise Help(self.format_help())
 
 
-def agent(value: str) -> str:
-    if not re.fullmatch(r"[\w.-]+", value):
-        raise Refused("Invalid agent", "ve --help")
-    return value
-
-
 def parse() -> argparse.Namespace:
     parser = Parser(prog="ve")
     verbs = parser.add_subparsers(dest="verb", required=True)
@@ -34,24 +27,52 @@ def parse() -> argparse.Namespace:
     init.add_argument("--script", type=Path)
     init.add_argument("--clean", action="store_true")
     show = verbs.add_parser("show")
-    show.add_argument("mode", nargs="?", default="status", choices=["map", "status", "words", "cuts", "tracks", "findings", "at", "schema"])
+    show.add_argument(
+        "mode", nargs="?", default="status", choices=["comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"]
+    )
     show.add_argument("target", nargs="?")
     show.add_argument("--span")
-    show.add_argument("--limit", type=int, default=100)
+    show.add_argument("--limit", type=int)
+    show.add_argument("--rev", type=int)
+    comment = verbs.add_parser("comment")
+    modes = comment.add_subparsers(dest="mode", required=True)
+    for mode in ("add", "reply", "resolve", "reopen"):
+        subcommand = modes.add_parser(mode)
+        subcommand.add_argument("target", help="Timeline pin such as f30, 1s or k1" if mode == "add" else "Comment ID such as n1")
+        subcommand.add_argument("--by", default="local", help="Reviewer name (default local)")
+        subcommand.add_argument("-C", "--project", type=Path, default=argparse.SUPPRESS)
+        if mode == "add":
+            subcommand.add_argument("--xy", help="Pin x,y from 0 to 1 measured from top left")
+            subcommand.add_argument("--alt", help="Timeline branch (default main)")
+            subcommand.add_argument("--rev", type=int, help="Pin to this revision (default current)")
+        else:
+            subcommand.add_argument("--if-version", type=int, help="Reject if the comment version has changed")
+        if mode in ("add", "reply"):
+            subcommand.add_argument("text", help="Review message")
+        if mode == "resolve":
+            subcommand.add_argument("text", nargs="?", default="", help="Optional resolution note")
     edit = verbs.add_parser("do")
     edit.add_argument("ops", nargs="*")
-    undo = verbs.add_parser("undo").add_mutually_exclusive_group()
+    log = verbs.add_parser("log")
+    log.add_argument("--limit", type=int, default=20, help="Entries per page (1–200, default 20)")
+    log.add_argument("--before", type=int, help="Only revisions older than N")
+    log.add_argument("--by", help="Filter by author")
+    log.add_argument("--alt", help="Filter by branch, including main")
+    revert = verbs.add_parser("undo")
+    undo = revert.add_mutually_exclusive_group()
     undo.add_argument("--to", type=int)
-    undo.add_argument("--by", type=agent)
+    undo.add_argument("--by")
     tools = verbs.add_parser("tools")
     run = verbs.add_parser("run")
     run.add_argument("name")
     run.add_argument("params", nargs="*")
+    for p in (edit, run, revert):
+        p.add_argument("-m", "--msg", default="")
     for p in (tools, run):
         p.add_argument("--trust-project-tools", action="store_true")
     for p in (run, edit):
         p.add_argument("--dry", action="store_true")
-        p.add_argument("--by", type=agent)
+        p.add_argument("--by")
         p.add_argument("--scope", action="append", default=[])
         p.add_argument("--rev", type=int)
         p.add_argument("--merge", action="store_true")
@@ -83,8 +104,22 @@ def parse() -> argparse.Namespace:
     for sub in verbs.choices.values():
         sub.add_argument("-C", "--project", type=Path, default=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.alt_explicit = getattr(args, "alt", None) is not None
+    if args.alt_explicit and args.alt == "main" and args.verb != "log":
+        args.alt = None
+    if getattr(args, "by", None) is not None:
+        args.by = valid_agent(args.by)
+    if hasattr(args, "msg"):
+        args.msg = clean_msg(args.msg)
+    if args.verb == "show":
+        if args.rev is not None and args.mode != "comments":
+            raise Refused("--rev is only supported with ve show comments", "ve show comments --rev N")
+        if args.span is not None and args.mode == "comments":
+            raise Refused("--span is unsupported with ve show comments", "ve show comments --help")
     if args.verb in ("run", "do"):
         args.by = args.by or ""
         if args.merge and args.rev is None:
             raise Refused("--merge requires --rev", "ve show status")
+    if args.verb == "log" and not 1 <= args.limit <= 200:
+        raise Refused("Expected limit 1..200", "ve log --help")
     return args

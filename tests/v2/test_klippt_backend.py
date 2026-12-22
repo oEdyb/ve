@@ -13,7 +13,7 @@ from vedit import media
 from vedit.v2 import klippt
 from vedit.v2.cli import main
 from vedit.v2.core.scene import compile_scene, klippt_unsupported
-from vedit.v2.core.schema import PRESETS, BackendUnavailable, Canvas, CutItem, Op, Refused, SourceTrack, Tracks
+from vedit.v2.core.schema import PRESETS, BackendUnavailable, Canvas, CommitInfo, CutItem, Op, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.inspect import look_at
 from vedit.v2.render import render
@@ -211,13 +211,13 @@ def test_disconnect_and_connect_retry(worker, tmp_path, monkeypatch):
 def test_cli_backend_exit(worker, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["ve", "render", "--backend", "klippt"])
-    save(tmp_path, replace(timeline().doc, state="edited"))
+    save(tmp_path, replace(timeline().doc, state="edited", rev=1), CommitInfo("init", "2026-01-01T00:00:00Z"))
     assert main() == 0
     assert Path(json.loads(capsys.readouterr().out)["data"]["path"]).read_bytes() == b"gpu"
-    save(tmp_path, replace(j_cut().doc, state="edited"))
+    save(tmp_path, replace(j_cut().doc, state="edited", rev=2), CommitInfo("init", "2026-01-01T00:00:00Z"))
     assert main() == 3
     assert "J/L" in json.loads(capsys.readouterr().out)["error"]
-    save(tmp_path, replace(timeline().doc, state="edited"))
+    save(tmp_path, replace(timeline().doc, state="edited", rev=3), CommitInfo("init", "2026-01-01T00:00:00Z"))
     monkeypatch.setenv("VE_RENDER_BIN", str(tmp_path / "missing"))
     assert main() == 3
     assert "VE_RENDER_BIN" in json.loads(capsys.readouterr().out)["fix"]

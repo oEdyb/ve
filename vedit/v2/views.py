@@ -3,7 +3,8 @@ from pathlib import Path
 
 import msgspec
 
-from . import inspect
+from . import comments, inspect
+from .core.comments import Comment
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS
 from .core.schema import Refused
@@ -23,7 +24,7 @@ def span(t: CompiledTimeline, value: str) -> tuple[float, float]:
 def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]], root: Path) -> dict[str, object]:
     d = t.doc
     lo, hi = span(t, args.span) if args.span else (0, float("inf"))
-    limit = max(0, min(args.limit, 500))
+    limit = max(0, min(100 if args.limit is None else args.limit, 500))
     pins = [
         dict(op=o.name, id=o.id, from_f=a, to_f=b, **({"by": o.by} if o.by else {}))
         for o, a, b in t.pins
@@ -87,6 +88,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             )
         case _:
             return dict(
+                comments_open=comments.open_count(root),
                 sources=dict(list(d.sources.items())[:limit]),
                 sources_total=len(d.sources),
                 preset=d.preset,
@@ -100,7 +102,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             )
 
 
-def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path) -> dict[str, object]:
+def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Comment | None = None) -> dict[str, object]:
     if args.mode == "storyboard":
         return dict(path=str(inspect.storyboard(t, folder)))
     if args.mode == "joins":
@@ -112,6 +114,8 @@ def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path) -> dict[str
     if args.verb == "listen":
         return inspect.listen_at(t, *span(t, target), folder)
     if args.mode == "at":
+        if comment is not None:
+            return inspect.look_comment(t, comment, folder)
         out = inspect.look_at(t, target, folder)
     elif args.mode in ("strip", "join"):
         out = (inspect.look_join if args.mode == "join" else inspect.look_strip)(

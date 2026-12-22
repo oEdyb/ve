@@ -7,7 +7,7 @@ import pytest
 
 from vedit.v2 import cli, play
 from vedit.v2.core.ops import apply_ops, parse_op
-from vedit.v2.core.schema import AssetItem, CutItem, Op, ProjectDoc, SourceTrack
+from vedit.v2.core.schema import AssetItem, CommitInfo, CutItem, Op, ProjectDoc, SourceTrack
 from vedit.v2.store import load, save
 from vedit.v2.tools.registry import Result, ToolSpec
 
@@ -15,7 +15,11 @@ from vedit.v2.tools.registry import Result, ToolSpec
 @pytest.fixture
 def ve(tmp_path, monkeypatch, capsys):
     doc = ProjectDoc(state="ingested", sources={"c0": SourceTrack("c0", "screen", "test.mp4", duration_s=10)})
-    save(tmp_path, apply_ops(doc, [parse_op("keep c0@0s-c0@3s"), parse_op("keep c0@3s-c0@6s")])[0])
+    save(
+        tmp_path,
+        apply_ops(doc, [parse_op("keep c0@0s-c0@3s"), parse_op("keep c0@3s-c0@6s")])[0],
+        CommitInfo("init", "2026-01-01T00:00:00Z"),
+    )
 
     def invoke(*args, error=None):
         before = load(tmp_path)

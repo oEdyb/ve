@@ -7,6 +7,8 @@ from PIL import Image, ImageDraw
 
 from vedit import media
 
+from .core.comments import Comment, position
+from .core.schema import Refused
 from .core.timeline import CompiledTimeline, resolve
 from .ingest import read_words
 from .render import render
@@ -157,3 +159,27 @@ def look_join(t: CompiledTimeline, target: str, folder: Path) -> Path:
         result.paste(wave_image, (0, strip.height))
     result.save(path)
     return path
+
+
+def look_comment(t: CompiledTimeline, c: Comment, folder: Path) -> dict[str, object]:
+    f, _, _, stale = position(c, t)
+    if not 0 <= f < t.frames:
+        raise Refused("Comment frame outside current edit", f"ve show comments {c.id}")
+    out = look_at(t, f, folder)
+    if c.x is not None and c.y is not None:
+        with Image.open(out) as image:
+            draw = ImageDraw.Draw(image)
+            x, y = round(c.x * image.width), round(c.y * image.height)
+            for radius, color, width in ((14, "#00121a", 7), (12, "#00ffff", 3)):
+                draw.ellipse((x - radius, y - radius, x + radius, y + radius), outline=color, width=width)
+            draw.text(
+                (max(2, min(image.width - 32, x + 16)), max(2, min(image.height - 16, y - 7))),
+                c.id,
+                fill="#00ffff",
+                stroke_width=2,
+                stroke_fill="#00121a",
+                font_size=14,
+            )
+            out = folder / f"at-{c.id}.png"
+            image.save(out)
+    return dict(path=str(out), comment=c.id, frame=f, x=c.x, y=c.y, stale=stale)

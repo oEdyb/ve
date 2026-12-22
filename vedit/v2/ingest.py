@@ -5,10 +5,10 @@ import msgspec
 from msgspec.structs import replace
 
 from .cache import Cache
-from .core.schema import PRESETS, CutItem, Preset, ProjectDoc, Refused, SourceTrack, transition
+from .core.schema import PRESETS, CommitInfo, CutItem, Preset, ProjectDoc, Refused, SourceTrack, transition
 from .core.timeline import WordTiming
 from .probe import track
-from .store import atomic, save
+from .store import atomic, now_utc, save
 
 
 class Audio(msgspec.Struct):
@@ -56,13 +56,16 @@ class Handoff(msgspec.Struct):
     transcript: dict[str, object] = {}
 
 
-def _finish(root: Path, preset: Preset, sources: dict[str, SourceTrack], cuts: list[CutItem]) -> ProjectDoc:
+def _finish(root: Path, preset: Preset, sources: dict[str, SourceTrack], cuts: list[CutItem], script: list[str] | None) -> ProjectDoc:
     doc = replace(PRESETS[preset], state=transition("empty", "ingest"), rev=1, next_id=len(cuts) + 1, sources=sources, cuts=tuple(cuts))
-    save(root, doc)
-    return doc
+    if script is not None:
+        doc = replace(doc, over={**doc.over, "script": script})
+    # Reject malformed handoff transcripts before publishing the first revision.
+    read_words(doc)
+    return save(root, doc, CommitInfo("init", now_utc()))
 
 
-def ingest_media(paths: Sequence[Path], project_dir: Path, preset: Preset) -> ProjectDoc:
+def ingest_media(paths: Sequence[Path], project_dir: Path, preset: Preset, script: list[str] | None = None) -> ProjectDoc:
     cache = Cache(project_dir)
     sources: dict[str, SourceTrack] = {}
     cuts: list[CutItem] = []
@@ -71,10 +74,12 @@ def ingest_media(paths: Sequence[Path], project_dir: Path, preset: Preset) -> Pr
         src = track(cache, path, key, "screen", fps=PRESETS[preset].canvas.fps_num)
         sources[key] = src
         cuts.append(CutItem(f"k{i + 1}", key, f"{key}@0s", f"{key}@{src.duration_s:.9f}s"))
-    return _finish(project_dir, preset, sources, cuts)
+    return _finish(project_dir, preset, sources, cuts, script)
 
 
-def ingest_handoff(handoff_path: Path, project_dir: Path, preset: Preset, clean: bool = False) -> ProjectDoc:
+def ingest_handoff(
+    handoff_path: Path, project_dir: Path, preset: Preset, clean: bool = False, script: list[str] | None = None
+) -> ProjectDoc:
     h = msgspec.json.decode(handoff_path.read_bytes(), type=Handoff)
     if h.kind != "klippt-source-handoff" or h.version != 4:
         raise Refused("Unsupported handoff", "ve init --help")
@@ -129,7 +134,7 @@ def ingest_handoff(handoff_path: Path, project_dir: Path, preset: Preset, clean:
                 b = a + p.timelineEndFrame / rate - cursor
         cuts.append(CutItem(f"k{i + 1}", key, f"{key}@{a:.9f}s", f"{key}@{b:.9f}s", dialogue_offset_s=a - cursor if dialogue else None))
         cursor += b - a
-    return _finish(project_dir, preset, sources, cuts)
+    return _finish(project_dir, preset, sources, cuts, script)
 
 
 class Word(msgspec.Struct):

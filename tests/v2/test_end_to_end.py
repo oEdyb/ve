@@ -8,6 +8,7 @@ from PIL import Image
 
 from vedit import media
 from vedit.v2.cli import main
+from vedit.v2.core.schema import CommitInfo
 from vedit.v2.probe import grid, probe
 from vedit.v2.store import load
 
@@ -348,7 +349,7 @@ def test_animated_plate(cli, tmp_path):
     from vedit.v2.store import save
 
     cli("init", video("src.mp4"))
-    save(tmp_path, replace(load(tmp_path), canvas=Canvas(320, 180, 30)))
+    save(tmp_path, replace(load(tmp_path), rev=2, canvas=Canvas(320, 180, 30)), CommitInfo("init", "2026-01-01T00:00:00Z"))
     Path("a.html").write_text("""<style>body{margin:0}</style><canvas width="160" height="180"></canvas><script>
     const gl=document.querySelector('canvas').getContext('webgl',{preserveDrawingBuffer:true});
     window.__veFrame=i=>gl.clearColor(i<2?1:0,0,i<2?0:1,1);

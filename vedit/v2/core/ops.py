@@ -43,6 +43,12 @@ def source_name(pin: str) -> str:
     raise Refused("Source time requires a source prefix", 'use e.g. ve do "keep s0@0s s0@4s"')
 
 
+def op_label(args: tuple[str, ...]) -> str:
+    flags = set(options(args))
+    rest = [a for a in args[1:] if a.split("=", 1)[0] not in flags]
+    return " ".join(rest)[:48]
+
+
 def options(args: tuple[str, ...]) -> dict[str, str]:
     return dict(
         a.split("=", 1)
@@ -164,6 +170,8 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False) -> Proj
     if name in ("merge", "promote"):
         raise Refused("Use a standalone branch operation", HELP)
     if name == "version":
+        if key == "main":
+            raise Refused("Reserved version name: main", "ve do --help")
         return replace(doc, versions={key: VersionPatch(), **doc.versions})
     if name == "accept":
         return replace(doc, accepted=tuple(dict.fromkeys((*doc.accepted, AcceptedFinding(*a)))))

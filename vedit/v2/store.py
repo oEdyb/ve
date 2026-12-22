@@ -1,14 +1,17 @@
 import fcntl
 import os
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import msgspec
 from msgspec.structs import replace
 
-from .core.schema import ProjectDoc, Refused
+from .core.diff import diff_docs
+from .core.schema import CommitInfo, ProjectDoc, ProjectState, Refused
 
 
 def atomic(path: Path, data: object) -> None:
@@ -31,13 +34,97 @@ def load(root: Path, rev: int | None = None) -> ProjectDoc:
     return msgspec.json.decode(path.read_bytes(), type=ProjectDoc)
 
 
-def save(root: Path, doc: ProjectDoc) -> None:
-    atomic(root / f".ve/history/r{doc.rev}.json", doc)
+def now_utc() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def save(root: Path, doc: ProjectDoc, commit: CommitInfo) -> ProjectDoc:
+    doc = replace(doc, commit=commit)
+    path = root / f".ve/history/r{doc.rev}.json"
+    head_rev = head_header(root).rev if (root / "ve.json").exists() else 0
+    # History is written first. Only the published head makes it immutable.
+    if doc.rev <= head_rev and path.exists():
+        if path.read_bytes() != msgspec.json.encode(doc):
+            raise Refused(f"History r{doc.rev} already exists", "Restore ve.json from .ve/history/ or use a fresh project directory")
+    else:
+        atomic(path, doc)
     atomic(root / "ve.json", doc)
+    return doc
 
 
-def undo(root: Path, to: int | None = None) -> ProjectDoc:
-    current = load(root)
+class _Header(msgspec.Struct):
+    rev: int
+    parent_rev: int | None = None
+    state: ProjectState = "empty"
+    commit: CommitInfo | None = None
+
+
+def head_header(root: Path) -> _Header:
+    path = root / "ve.json"
+    if not path.exists():
+        raise Refused(f"No {path}", "ve init --help")
+    return msgspec.json.decode(path.read_bytes(), type=_Header)
+
+
+def history(root: Path, limit: int = 20, before: int | None = None, by: str | None = None, alt: str | None = None) -> dict[str, object]:
+    head = head_header(root)
+    limit = max(1, min(200, limit))
+    folder = root / ".ve/history"
+    revs = sorted(
+        (
+            int(p.stem[1:])
+            for p in folder.glob("r*.json")
+            if re.fullmatch(r"r[1-9][0-9]*", p.stem) and int(p.stem[1:]) <= head.rev and p.is_file()
+        ),
+        reverse=True,
+    )
+    entries: list[dict[str, object]] = []
+    total = 0
+    # Reuse the predecessor on contiguous pages. A filtered gap still needs the actual chronological parent.
+    previous: ProjectDoc | None = None
+    for i, rev in enumerate(revs):
+        if before is not None and rev >= before:
+            continue
+        parent = revs[i + 1] if i + 1 < len(revs) else None
+        entry: dict[str, object] = dict(rev=rev, parent_rev=parent)
+        try:
+            cached = previous if previous and previous.rev == rev else None
+            raw = b"" if cached else (folder / f"r{rev}.json").read_bytes()
+            header = cached or msgspec.json.decode(raw, type=_Header)
+            if header.rev != rev:
+                raise ValueError
+            info = header.commit
+            if by is not None and (not info or info.by != by):
+                continue
+            if alt is not None and (info.alt if info and info.alt else "main") != alt:
+                continue
+            if total < limit:
+                entry["state"] = header.state
+                if info:
+                    entry.update(msgspec.to_builtins(info))
+                else:
+                    entry["kind"] = "legacy"
+                current = cached or msgspec.json.decode(raw, type=ProjectDoc)
+                previous = load(root, parent) if parent else None
+                if previous and previous.rev != parent:
+                    previous = None
+                    raise ValueError
+                entry["changes"] = diff_docs(previous, current, info.alt if info else None)
+        except (OSError, ValueError, KeyError, IndexError):
+            entry.update(error=f"Cannot compare history r{rev}", fix="ve show status")
+        total += 1
+        if total <= limit:
+            entries.append(entry)
+    truncated = total > limit
+    return dict(entries=entries, head_rev=head.rev, total=total, truncated=truncated, next_before=entries[-1]["rev"] if truncated else None)
+
+
+def undo(root: Path, to: int | None = None, msg: str = "", by: str = "") -> ProjectDoc:
+    restored, commit = prepare_undo(root, load(root), to, msg, by)
+    return save(root, restored, commit)
+
+
+def prepare_undo(root: Path, current: ProjectDoc, to: int | None, msg: str, by: str = "") -> tuple[ProjectDoc, CommitInfo]:
     target = (current.rev - 1 if current.parent_rev is None else current.parent_rev) if to is None else to
     if target < 1 or target >= current.rev:
         raise Refused("Expected earlier revision", "ve show status")
@@ -51,8 +138,7 @@ def undo(root: Path, to: int | None = None) -> ProjectDoc:
         next_id=max(doc.next_id, current.next_id),
         counters={**doc.counters, **counters},
     )
-    save(root, restored)
-    return restored
+    return restored, CommitInfo("undo", now_utc(), by=by, msg=msg or f"undo to r{target}", restores=target)
 
 
 @contextmanager

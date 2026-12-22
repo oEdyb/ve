@@ -1,0 +1,184 @@
+import hashlib
+import json
+import os
+import sys
+
+import msgspec
+import pytest
+from msgspec.structs import replace
+from test_play import request
+
+from vedit.v2 import play, play_cache
+from vedit.v2.cli import main
+from vedit.v2.core.schema import AssetItem, Op, VersionPatch
+from vedit.v2.store import load
+
+JSON = {"Content-Type": "application/json"}
+
+
+def fake_render(t, out, *, proxy):
+    assert proxy and out.parent.parent.name == "tmp"
+    out.write_bytes(str(t.frames).encode())
+    return out
+
+
+def test_branch_keys(project, monkeypatch):
+    monkeypatch.setattr(play, "render", fake_render)
+    doc = load(project)
+    versions = {"hook": VersionPatch((Op("drop", ("k2",)),)), "hook-alt": VersionPatch()}
+    doc = replace(doc, versions=versions)
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    main_path = play.ensure_preview(project)[0]
+    assert play.ensure_preview(project, "hook-alt")[0] == main_path
+    versions["hook-alt"] = VersionPatch((Op("drop", ("k1",)),))
+    (project / "ve.json").write_bytes(msgspec.json.encode(replace(doc, rev=4)))
+    assert play.stage_state(project)["video_ready"]
+    assert play.ensure_preview(project)[0] == main_path
+    paths = {main_path, *(play.ensure_preview(project, name)[0] for name in ("hook-alt", "hook"))}
+    assert len(paths) == 3 and all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("order", [(2, 3), (3, 2)])
+def test_comparison_order(project, monkeypatch, order):
+    monkeypatch.setattr(play, "render", fake_render)
+    # The fixture's r3 edits only alt. Give main a distinct cut for the two-file case.
+    assert play_cache.render_key(load(project, 2)) == play_cache.render_key(load(project, 3))
+    doc = load(project, 3)
+    (project / ".ve/history/r3.json").write_bytes(msgspec.json.encode(replace(doc, cuts=doc.cuts[:1])))
+    paths = [play.ensure_preview(project, rev=rev)[0] for rev in order]
+    assert {path.read_bytes() for path in paths} == {b"300", b"309"}
+
+
+def test_group_lru_and_gc(project, monkeypatch):
+    head = play_cache.render_key(load(project), root=project)
+    keys = [head, *(f"{i:012x}" for i in range(1, 9))]
+    folder = project / ".ve/play"
+    folder.mkdir()
+    for i, key in enumerate(keys):
+        for board in (False, True):
+            path = play_cache.artifact(project, key, storyboard=board)
+            path.write_bytes(b"x")
+            os.utime(path, (i + 1, i + 1))
+    play_cache.touch(play_cache.artifact(project, head, storyboard=True))
+    assert play_cache.prune(project) == [f"play/preview-{keys[1]}.mp4", f"play/storyboard-{keys[1]}.jpg"]
+    assert len(list(folder.iterdir())) == 16
+    os.utime(play_cache.artifact(project, head, storyboard=True), (1, 1))
+    play_cache.artifact(project, keys[1]).write_bytes(b"x")
+    for budget, count in (("1", 8), ("0", 1)):
+        monkeypatch.setattr(sys, "argv", ["ve", "cache", "gc", "--max-gb", budget])
+        assert main() == 0
+        assert len(list(folder.glob("*.mp4"))) == count
+        assert play_cache.artifact(project, head).exists()
+    assert len(list(folder.iterdir())) == 2
+
+
+def test_failed_publication(tmp_path):
+    target = play_cache.artifact(tmp_path, "123456abcdef")
+    with pytest.raises(RuntimeError), play_cache.publish(tmp_path, target) as out:
+        out.write_bytes(b"partial")
+        assert not target.exists()
+        raise RuntimeError
+    assert not target.exists() and not out.parent.exists()
+
+
+def test_history(server):
+    status, _, body = request(server, "GET", "/api/state?rev=1")
+    state = json.loads(body)
+    assert status == 200 and state["rev"] == 1 and not state["is_current"]
+    status, _, body = request(server, "POST", f"/api/render?rev=1&fp={state['fp']}", JSON)
+    assert status == 200 and json.loads(body)["key"] == state["key"]
+    assert request(server, "GET", f"/media/preview.mp4?key={state['key']}")[0] == 200
+    assert request(server, "GET", "/media/preview.mp4?rev=1")[0] == 200
+    for query, code, error in (("rev=999", 404, "NOT_FOUND"), ("rev=1&fp=000000000000", 409, "STALE_TARGET")):
+        status, _, body = request(server, "POST", "/api/render?" + query, JSON)
+        assert status == code and json.loads(body)["code"] == error
+    for query in ("rev=0", "rev=-1", "rev=r1", "rev=", "fp=no"):
+        assert request(server, "POST", "/api/render?" + query, JSON)[0] == 400
+    assert request(server, "GET", "/media/preview.mp4?key=../ve.json")[0] == 400
+
+
+def test_assets(server, project):
+    doc = load(project, 1)
+    asset = AssetItem("image.png", "png", hashlib.sha256(b"original").hexdigest())
+    tracks = replace(doc.tracks, overlays=(Op("place", ("0s", "plate")),))
+    (project / ".ve/history/r1.json").write_bytes(msgspec.json.encode(replace(doc, assets={"plate": asset}, tracks=tracks)))
+    for code in ("MISSING_ASSET", "ASSET_CHANGED"):
+        for method, route in (("GET", "state"), ("POST", "render")):
+            status, _, body = request(server, method, f"/api/{route}?rev=1", JSON)
+            assert status == 409 and json.loads(body)["code"] == code
+        (project / "image.png").write_bytes(b"modified")
+
+
+def test_diff(server):
+    status, _, body = request(server, "GET", "/api/diff?a=main@r1&b=main")
+    data = json.loads(body)
+    assert status == 200 and not data["identical"]
+    assert data["duration_delta_s"] == pytest.approx(0.3)
+    assert data["counts"] == {"cuts": "+1", "texts": "+1"}
+    assert {"start_s": 10, "end_s": 10.3, "kind": "cut", "side": "b"} in data["changed_spans"]
+    assert json.loads(request(server, "GET", "/api/diff?a=main@r2&b=main")[2])["identical"]
+    assert json.loads(request(server, "GET", "/api/diff?a=alt@r3&b=alt")[2])["identical"]
+
+
+def test_write_guard(server):
+    for method in ("POST", "PATCH", "DELETE"):
+        for headers in ({"Origin": "https://evil.example"}, {"Host": "localhost:1"}):
+            assert request(server, method, "/api/render", JSON | headers)[0] == 403
+        assert request(server, method, "/api/render")[0] == 415
+
+
+def test_stream_survives_eviction(server, project, monkeypatch):
+    path = play_cache.artifact(project, "abcdef123456")
+    path.parent.mkdir()
+    path.write_bytes(b"0123456789")
+    stream = play.Handler._file
+
+    def evict_then_stream(handler, handle, size, kind):
+        play_cache.prune(project, max_bytes=0)
+        assert not path.exists()
+        stream(handler, handle, size, kind)
+
+    monkeypatch.setattr(play.Handler, "_file", evict_then_stream)
+    status, _, body = request(server, "GET", "/media/preview.mp4?key=abcdef123456", {"Range": "bytes=3-5"})
+    assert status == 206 and body == b"345"
+
+
+def test_temp_cleanup(tmp_path):
+    target = play_cache.artifact(tmp_path, "123456abcdef")
+    with play_cache.publish(tmp_path, target) as out:
+        empty = out.parent.parent / "empty"
+        empty.mkdir()
+        old = out.parent.parent / "old"
+        old.mkdir()
+        (old / "partial").touch()
+        os.utime(old, (1, 1))
+        assert play_cache.prune(tmp_path) == ["play/tmp/empty", "play/tmp/old"]
+        out.write_bytes(b"ready")
+    assert target.read_bytes() == b"ready"
+
+
+def test_automatic_matte_and_source(server, project):
+    doc = load(project, 1)
+    asset = AssetItem("alpha.mov", "alpha", hashlib.sha256(b"original").hexdigest(), span="0-300")
+    tracks = replace(doc.tracks, texts=(Op("text", ("0s", "hello", "depth=behind", "dur=1s")),))
+    (project / ".ve/history/r1.json").write_bytes(msgspec.json.encode(replace(doc, assets={"mask": asset}, tracks=tracks)))
+    (project / "alpha.mov").write_bytes(b"modified")
+    for name in ("alpha.mov", "a.mp4"):
+        if name == "a.mp4":
+            (project / name).write_bytes(b"modified")
+        status, _, body = request(server, "GET", "/api/state?rev=1")
+        assert status == 409 and json.loads(body)["code"] == "ASSET_CHANGED"
+        assert name in json.loads(body)["error"]
+
+
+def test_external_stamps(project):
+    doc = load(project)
+    tracks = replace(doc.tracks, overlays=(Op("place", ("0s", "image.png")),))
+    source = replace(doc.sources["c0"], words_path="words.json")
+    doc = replace(doc, tracks=tracks, sources={"c0": source}, assets={"sound": AssetItem("fx.wav", "audio", "")})
+    for name in ("image.png", "words.json", "fx.wav"):
+        path = project / name
+        path.write_bytes(b"first")
+        before = play_cache.render_key(doc, root=project)
+        path.write_bytes(b"second")
+        assert play_cache.render_key(doc, root=project) != before

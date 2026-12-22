@@ -2,6 +2,7 @@ import contextlib
 import shlex
 import sys
 from argparse import Namespace
+from collections import Counter
 from fractions import Fraction
 from pathlib import Path
 
@@ -9,20 +10,22 @@ import msgspec
 from msgspec.structs import replace
 
 from vedit import media
-from vedit.v2.core.schema import Conflict, HardCheck, Op
+from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
+from . import comments, inspect, play_cache
 from .arguments import Help, parse
 from .cache import Cache
+from .core.comments import ID, Comment, find_comment
 from .core.ops import apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
 from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_words
-from .play import serve
 from .probe import grid, probe
 from .render import render
-from .store import atomic, load, locked, save, undo
+from .snapshot import comment_snapshot
+from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, discover
 from .views import inspect_view, show
 
@@ -51,16 +54,13 @@ def initialize(args: Namespace) -> dict[str, object]:
     path = paths[0]
     if path.is_dir():
         path = path / "handoff.json"
-    script = args.script.read_text() if args.script else None
+    script = args.script.read_text().splitlines() if args.script else None
     if path.name == "handoff.json":
         if len(paths) != 1:
             raise Refused("Expected one handoff", "ve init handoff.json")
-        doc = ingest_handoff(path, root, args.preset, args.clean)
+        doc = ingest_handoff(path, root, args.preset, args.clean, script)
     else:
-        doc = ingest_media(paths, root, args.preset)
-    if script is not None:
-        doc = replace(doc, over={**doc.over, "script": script.splitlines()})
-        save(root, doc)
+        doc = ingest_media(paths, root, args.preset, script)
     return success(doc, dict(project=str(root)))
 
 
@@ -105,16 +105,39 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
         updated = doc
     elif alt:
         updated = replace(
-            doc, rev=updated.rev, parent_rev=None, state=updated.state, versions={**doc.versions, alt: VersionPatch(doc.versions[alt].ops + ops)}
+            doc,
+            rev=updated.rev,
+            parent_rev=None,
+            state=updated.state,
+            versions={**doc.versions, alt: VersionPatch(doc.versions[alt].ops + ops)},
         )
-    if any(doc.assets.get(k) != v for k, v in result.assets.items()):
+    asset_count = sum(doc.assets.get(k) != v for k, v in result.assets.items())
+    if asset_count:
         updated = replace(
             updated, assets={**doc.assets, **result.assets}, state=transition(doc.state, "edit"), rev=doc.rev + 1, parent_rev=None
         )
     data.update(changes=changes[:100], changes_total=len(changes))
     response = preview(doc, updated, data, args, issues)
     if updated != doc and not args.dry:
-        save(root, updated)
+        counts = Counter(changes)
+        if asset_count:
+            counts["assets"] = asset_count
+        summary = tuple(name if n == 1 else f"{name} ×{n}" for name, n in counts.most_common(16))
+        kind = "run" if args.verb == "run" else "merge" if ops[0].name == "merge" else "promote" if ops[0].name == "promote" else "do"
+        save(
+            root,
+            updated,
+            CommitInfo(
+                kind,
+                now_utc(),
+                by=args.by,
+                msg=args.msg,
+                alt=alt,
+                tool=getattr(args, "name", ""),
+                ops=summary,
+                merged_from=args.rev if args.rev != doc.rev else None,
+            ),
+        )
     return response
 
 
@@ -162,6 +185,57 @@ def dispatch(args: Namespace) -> dict[str, object]:
         return execute(args, root)
 
 
+def _select_comment(root: Path, args: Namespace, cid: str) -> Comment:
+    c = find_comment(comments.load_book(root), cid, deleted=args.verb == "show")
+    if args.alt_explicit and args.alt != c.alt:
+        raise Refused(f"{cid} belongs to {c.alt or 'main'}", f"ve show comments {cid}")
+    args.alt = c.alt
+    return c
+
+
+def _comments(root: Path, args: Namespace) -> dict[str, object]:
+    alt = snap = t = words = None
+    data: dict[str, object]
+    target = args.target or "open"
+    cid = None if target in ("open", "resolved", "all") else target
+    if args.verb == "show" and cid:
+        _select_comment(root, args, cid)
+    if args.verb == "show" or args.mode == "add":
+        alt = args.alt
+        snap, t, words = comment_snapshot(root, alt, args.rev, offline=args.verb == "show")
+    doc = snap.doc if snap else load(root)
+    if args.verb == "show":
+        data = comments.list_comments(
+            root,
+            t,
+            words,
+            "all" if cid else target,
+            alt,
+            args.rev,
+            cid,
+            20 if args.limit is None else args.limit,
+            all_alts=not args.alt_explicit and cid is None,
+        )
+    else:
+        if args.mode == "add":
+            assert snap is not None and t is not None and words is not None
+            x = y = None
+            try:
+                if args.xy is not None:
+                    x, y = map(float, args.xy.split(","))
+            except ValueError as e:
+                raise Refused("Invalid coordinates", "Use --xy 0.62,0.31") from e
+            book, c = comments.create_comment(root, t, words, snap.fp, inspect.frame(t, args.target), args.text, args.by, alt, x, y)
+        elif args.mode == "reply":
+            book, c = comments.mutate_reply(root, args.target, args.text, args.by, args.if_version)
+        elif args.mode == "resolve":
+            book, c = comments.mutate_resolve(root, args.target, args.by, args.text, args.if_version)
+        else:
+            book, c = comments.mutate_reopen(root, args.target, args.if_version)
+        data = dict(generation=book.generation, comment=comments.response_comment(c, t, words))
+    return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
+
+
 def execute(args: Namespace, root: Path) -> dict[str, object]:
     verb = args.verb
     if verb == "init":
@@ -178,6 +252,12 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             ),
             extra=tuple(issues),
         )
+    if verb == "comment" or (verb == "show" and args.mode == "comments"):
+        return _comments(root, args)
+    if verb == "log":
+        head = head_header(root)
+        page = history(root, args.limit, args.before, args.by, args.alt)
+        return dict(ok=True, rev=page["head_rev"], state=head.state, data=page, findings=[], findings_total=0, next="ve show status")
     doc = load(root)
     if verb in ("do", "run") and args.rev is not None and args.rev != doc.rev:
         if not args.merge:
@@ -192,26 +272,24 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             if not ops:
                 raise Refused(f"No track ops by {args.by}", "ve show tracks")
             updated, _ = apply_ops(doc, ops)
-            save(root, updated)
-            return success(updated, dict(by=args.by, removed=len(ops)))
-        return success(undo(root, args.to), dict(undone=doc.rev))
+            response = success(updated, dict(by=args.by, removed=len(ops)))
+            save(root, updated, CommitInfo("undo_by", now_utc(), removed_by=args.by, msg=args.msg or f"undo ops by {args.by}"))
+            return response
+        restored, commit = prepare_undo(root, doc, args.to, args.msg)
+        response = success(restored, dict(undone=doc.rev))
+        save(root, restored, commit)
+        return response
     if verb == "run":
         return run_tool(root, doc, args)
     if verb == "cache":
         cache = Cache(root)
         data: dict[str, object] = dict(cache.status())
         if args.mode == "gc":
-            import hashlib
             import shutil
 
-            removed = cache.evict_lru(int(args.max_gb * 1e9))
-            fp = hashlib.sha256((root / "ve.json").read_bytes()).hexdigest()[:12]
-            play_dir = root / ".ve/play"
-            if play_dir.is_dir():
-                for child in sorted(play_dir.iterdir()):
-                    if fp not in child.name:
-                        shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
-                        removed.append(f"play/{child.name}")
+            budget = max(0, int(args.max_gb * 1e9))
+            removed = cache.evict_lru(budget)
+            removed.extend(play_cache.prune(root, keep_keys={play_cache.render_key(doc, root=root)}, max_groups=8, max_bytes=budget))
             inspect_dir = root / ".ve/inspect"
             if inspect_dir.is_dir():
                 for child in sorted(inspect_dir.iterdir()):
@@ -222,12 +300,17 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             invalid = cache.verify()
             data.update(invalid=invalid[:100], invalid_total=len(invalid))
         return success(doc, data)
+    comment = None
+    if verb == "look" and args.mode == "at" and ID.fullmatch(args.target or ""):
+        comment = _select_comment(root, args, args.target)
     words = read_words(doc)
     t = compile_timeline(doc, words, args.alt)
     if verb == "show":
-        return success(doc, show(t, args, words, root), args.alt)
+        data = show(t, args, words, root)
+        extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()
+        return success(doc, data, args.alt, extra)
     if verb in ("look", "listen"):
-        return success(doc, inspect_view(t, args, root / ".ve/inspect"), args.alt)
+        return success(doc, inspect_view(t, args, root / ".ve/inspect", comment), args.alt)
     if any(f.sev == "hard" for f in t.findings):
         raise HardCheck("Hard findings", "ve show findings")
     if verb == "check":
@@ -289,6 +372,8 @@ def main() -> int:
     try:
         args = parse()
         if args.verb == "play":
+            from .play import serve
+
             serve(args.project.resolve(), args.port, args.alt)
             return 0
         with contextlib.redirect_stdout(sys.stderr):

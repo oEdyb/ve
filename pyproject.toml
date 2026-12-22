@@ -67,8 +67,11 @@ layers = [
     "vedit.v2.render",
     "vedit.v2.tools.builtin.cursor_zoom | vedit.v2.tools._animation",
     "vedit.v2.tools.registry | vedit.v2.tools._cdp",
+    "vedit.v2.comments",
+    "vedit.v2.snapshot",
     "vedit.v2.ingest | vedit.v2.signals | vedit.v2.layers | vedit.v2.klippt",
     "vedit.v2.probe",
+    "vedit.v2.play_cache",
     "vedit.v2.cache | vedit.v2.store",
     "vedit.v2.core | vedit.media",
     "vedit.gpu",
@@ -79,6 +82,6 @@ name = "pure core does no io"
 type = "forbidden"
 source_modules = ["vedit.v2.core"]
 forbidden_modules = [
-    "subprocess", "numpy", "vedit.media", "vedit.gpu",
-    "vedit.v2.store", "vedit.v2.cache", "vedit.v2.klippt", "vedit.v2.signals", "vedit.v2.probe",
+    "vedit.v2.comments", "subprocess", "numpy", "vedit.media", "vedit.gpu",
+    "vedit.v2.store", "vedit.v2.cache", "vedit.v2.play_cache", "vedit.v2.klippt", "vedit.v2.signals", "vedit.v2.probe",
 ]

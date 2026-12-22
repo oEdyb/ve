@@ -1,39 +1,12 @@
 import http.client
 import json
-import sys
-import threading
 from io import BytesIO
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from vedit import media
-from vedit.v2.cli import main
-from vedit.v2.play import create_server, ensure_preview, stage_state
-
-
-@pytest.fixture
-def project(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-
-    def ve(*args):
-        monkeypatch.setattr(sys, "argv", ["ve", *map(str, args)])
-        assert main() == 0
-        return json.loads(capsys.readouterr().out)
-
-    media.run(
-        [
-            "ffmpeg", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=10",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
-            "-c:v", "libx264", "-shortest", "a.mp4",
-        ]
-    )  # fmt: skip
-    ve("init", "a.mp4", "--preset", "short")
-    ve("do", "text 0s Hello dur=1s", "keep c0@1s c0@1.3s", "version alt")
-    ve("do", "drop k2", "--alt", "alt")
-    return tmp_path
+from vedit.v2.play import ensure_preview, stage_state
 
 
 def test_stage_state(project):
@@ -54,41 +27,33 @@ def test_stage_state(project):
     assert finding["sev"] == "advisory" and finding["at"] == "k2" and finding["time_s"] == pytest.approx(10.0)
     assert s["video_ready"] is False and s["video_url"] is None
     fp = s["fp"]
-    assert len(fp) == 12
-    assert s["storyboard_url"] == f"/media/storyboard.jpg?fp={fp}&rev=3&alt=main"
+    key = s["key"]
+    assert len(fp) == len(key) == 12
+    assert s["is_current"] and (s["fps_num"], s["fps_den"]) == (30, 1)
+    assert s["storyboard_url"] == f"/media/storyboard.jpg?key={key}&rev=3&alt=main"
 
     alt = stage_state(project, "alt")
     assert [x["id"] for x in alt["shots"]] == ["k1"] and alt["findings"] == []
-    assert alt["storyboard_url"] == f"/media/storyboard.jpg?fp={fp}&rev=3&alt=alt"
+    key = alt["key"]
+    assert alt["storyboard_url"] == f"/media/storyboard.jpg?key={key}&rev=3&alt=alt"
 
 
-def test_preview_cached_by_fingerprint(project):
+def test_preview_cached_by_content(project):
     path, rev, fp = ensure_preview(project)
-    assert rev == 3 and path == project / f".ve/play/preview-main-{fp}.mp4" and path.stat().st_size > 1000
+    key = stage_state(project)["key"]
+    assert rev == 3 and path == project / f".ve/play/preview-{key}.mp4" and path.stat().st_size > 1000
     assert ensure_preview(project) == (path, 3, fp)
     s = stage_state(project)
-    assert s["video_ready"] is True and s["video_url"] == f"/media/preview.mp4?fp={fp}&rev=3&alt=main"
+    assert s["video_ready"] is True and s["video_url"] == f"/media/preview.mp4?key={key}&rev=3&alt=main"
     assert stage_state(project, "alt")["video_ready"] is False
-    # Advancing ve.json prunes the previous preview mp4 for the same branch.
+    # Keep the previous comparison and discard legacy names.
     stale = project / ".ve/play/preview-main-000000000000.mp4"
     stale.write_bytes(b"old")
     doc = json.loads((project / "ve.json").read_text())
     doc["over"]["bump"] = 1
     (project / "ve.json").write_text(json.dumps(doc))
     path2, _, fp2 = ensure_preview(project)
-    assert fp2 != fp and path2.is_file() and not path.exists() and not stale.exists()
-
-
-@pytest.fixture
-def server(project):
-    srv = create_server(project, 0)
-    thread = threading.Thread(target=srv.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
-    thread.start()
-    yield srv
-    srv.shutdown()
-    srv.server_close()
-    thread.join(5)
-    assert not thread.is_alive()
+    assert fp2 != fp and path2.is_file() and path2 != path and path.exists() and not stale.exists()
 
 
 def request(srv, method, path, headers=None):
@@ -113,13 +78,14 @@ def test_server(server, project: Path):
     assert request(server, "GET", "/api/state?alt=nope")[0] == 409
 
     assert request(server, "GET", "/media/preview.mp4")[0] == 404
-    status, _, body = request(server, "POST", "/api/render")
+    status, _, body = request(server, "POST", "/api/render", {"Content-Type": "application/json"})
     rendered = json.loads(body)
-    fp = rendered["fp"]
-    assert status == 200 and rendered["video_url"] == f"/media/preview.mp4?fp={fp}&rev=3&alt=main"
+    key = rendered["key"]
+    assert rendered["fp"] == state["fp"]
+    assert status == 200 and rendered["video_url"] == f"/media/preview.mp4?key={key}&rev=3&alt=main"
 
-    size = (project / f".ve/play/preview-main-{fp}.mp4").stat().st_size
-    status, headers, body = request(server, "GET", f"/media/preview.mp4?fp={fp}&rev=3&alt=main", {"Range": "bytes=0-99"})
+    size = (project / f".ve/play/preview-{key}.mp4").stat().st_size
+    status, headers, body = request(server, "GET", f"/media/preview.mp4?key={key}&rev=3&alt=main", {"Range": "bytes=0-99"})
     assert status == 206 and headers["Content-Range"] == f"bytes 0-99/{size}" and len(body) == 100
     assert body[4:8] == b"ftyp"
     status, headers, body = request(server, "GET", "/media/preview.mp4", {"Range": "bytes=-10"})

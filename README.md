@@ -14,7 +14,9 @@ Only **3 Python runtime dependencies** (`msgspec`, `numpy`, `pillow`) plus `ffmp
   - **Provenance & selective rollback (`--by <agent>`, `ve undo --by <agent>`):** Tag every edit with its author, inspect it in `ve show tracks` and `ve play` tooltips, or roll back one agent's track edits in a single atomic revision.
 - **Audio & visual signals (`ve show map`):** Cached voice-energy RMS and visual-motion curves surface visual droughts, `emphasis_flat` moments, `visual_spikes`, and `silence_dips`.
 - **Reactive HTML/WebGL plates (`ve run html`):** Renders static or animated HTML/Canvas/WebGL overlays via headless Chrome CDP with `window.__veContext` and `window.__veSignal(t)` (`audio`, `motion`, `words`, `cuts`), plus optional subject cutout compositing (`depth=behind`).
-- **Live director stage (`ve play`):** Zero-build browser UI with SSE live reload, proxy preview caching (auto-pruned per branch), timeline ribbon, audio/motion sparkline, storyboard drawer, and branch switcher.
+- **Live director stage (`ve play`):** Zero-build browser UI with SSE live reload, content-keyed proxy cache (8-group LRU), click-to-pin frame comments (`note` lane + collapsible rail), side-by-side A/B Compare (`V` compare, `F` blink mode, `X` audio flip, synced playback), timeline ribbon, audio/motion sparkline, storyboard drawer, and branch/revision picker.
+- **Pinned review comments (`ve show comments`, `ve comment`, `ve look at n1`):** Click any frame in `ve play` (or run `ve comment add`) to drop a spatial/temporal note in `.ve/comments.json` that follows the footage across trims without triggering re-renders or merge conflicts. `ve look at n1` renders the frame with a crosshair ring at the pin.
+- **Revision log (`ve log`, `--msg`):** Attach optional `--msg` / `-m` notes on `ve do`, `ve run`, and `ve undo`, and inspect immutable chronological history with compact per-track diffs via `ve log [--by AGENT] [--alt NAME]`.
 - **Technical verification (`ve check --final`):** Verifies frame-exact CFR output, resolution, frame rate, audio loudness (LUFS) and true peak (dBFS), and zero hard findings.
 - **DaVinci Resolve handoff (`ve export otio`):** Exports clean OpenTimelineIO `.otio` timelines with speed ramps, J/L cuts, dialogue/system audio tracks, and markers.
 
@@ -49,10 +51,13 @@ ve show cuts
 ve look storyboard
 
 # 3. Edit declaratively (every command returns structured JSON)
-ve do "edge k1 end c0@12.5s" "text 0s 'Ship faster' dur=2.5s" "zoom k1 1.15 ease=snappy"
+ve do "edge k1 end c0@12.5s" "text 0s 'Ship faster' dur=2.5s" "zoom k1 1.15 ease=snappy" --msg "Tighten opening"
 
-# 4. Watch live in the browser while editing
+# 4. Watch live, pin frame comments, and A/B compare branches/revs in the browser
 ve play
+ve show comments
+ve look at n1
+ve log
 
 # 5. Render and verify
 ve render --final
