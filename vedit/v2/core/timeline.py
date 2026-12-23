@@ -3,7 +3,7 @@ from fractions import Fraction
 
 import msgspec
 
-from .ops import FIELDS, fades, options, split_range, versioned
+from .ops import CUT_ID, FIELDS, duration, fades, options, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
 from .schema import Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
@@ -82,6 +82,28 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
     raise Refused(f"Unresolved {pin}", "ve show cuts")
 
 
+def _mute_tail(t: CompiledTimeline, pin: str) -> tuple[int, int] | None:
+    """Air writes the cut's exact end pin. Keep both edges on that cut's native grid."""
+    if parse_pin(pin).kind != "range":
+        return None
+    start, end = split_range(pin)
+    if parse_pin(start).kind != "source" or parse_pin(end).kind != "source":
+        return None
+    for cut in t.doc.cuts:
+        if cut.end != end or not start.startswith(cut.source + "@"):
+            continue
+        shot = next((s for s in t.shots if s.id == cut.id), None)
+        if shot is None:
+            continue
+        src = t.doc.sources[cut.source]
+        rate = Fraction(t.doc.canvas.fps_num, t.doc.canvas.fps_den)
+        native = Fraction(src.fps_num, src.fps_den) or rate
+        delta = round(seconds(start, cut.source, {}, float(native)) * native) - round(shot.start_s * native)
+        if delta >= 0:
+            return shot.start_frame + round(delta * rate / native / Fraction(str(shot.speed))), shot.end_frame
+    return None
+
+
 def compile_timeline(
     doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_audio: frozenset[str] = frozenset()
 ) -> CompiledTimeline:
@@ -157,19 +179,29 @@ def compile_timeline(
             opts = options(op.args)
             target = op.args[0]
             shot = next((s for s in shots if s.id == target), None)
+            if op.name == "mute" and not shot and not opts.keys() & {"dur", "to"} and not CUT_ID.fullmatch(target) and not span_pin(target):
+                raise Refused("Mute needs a span, dur= or to=", "ve show schema")
             try:
                 if shot:
                     lo, hi = shot.start_frame, shot.end_frame
+                elif op.name == "mute" and (tail := _mute_tail(t, target)):
+                    lo, hi = tail
                 else:
                     lo = resolve(t, target, words)
-                    if parse_pin(target).kind in ("range", "word", "line") and not target.endswith(("<", ">")):
+                    if span_pin(target):
                         hi = resolve(t, target, words, True)
+                    elif op.name == "audio-fx" and "ramp" in opts:
+                        hi = min(at, lo + max(1, round(min(duration(opts["ramp"]), at / t.fps) * t.fps)))
                     else:
-                        hi = at if op.name in ("layout", "audio-fx") else min(at, lo + round((2.5 if op.name == "hook" else 2) * t.fps))
+                        hi = (
+                            at
+                            if op.name in ("layout", "audio-fx", "duck")
+                            else min(at, lo + round((2.5 if op.name == "hook" else 2) * t.fps))
+                        )
                 if "to" in opts:
                     hi = resolve(t, opts["to"], words, True)
                 if "dur" in opts:
-                    hi = min(at, lo + round(float(opts["dur"][:-1]) * t.fps))
+                    hi = min(at, lo + round(min(duration(opts["dur"]), at / t.fps) * t.fps))
                 if not 0 <= lo < hi <= at:
                     raise ValueError
                 if op.name in ("music", "sfx") and sum(fades(opts)) > (hi - lo) / t.fps + 1e-9:

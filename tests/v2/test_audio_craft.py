@@ -1,0 +1,259 @@
+"""Audio craft acceptance spec.
+
+Air extends picture and system together, replacing only the new voice tail.
+Mutes preserve nonzero ambience. Track gains follow a cosine in dB. Duck
+detects edited voice and attenuates only system. Preview uses the master clock.
+"""
+
+import json
+import sys
+import wave
+
+import numpy as np
+import pytest
+from msgspec.structs import replace
+
+from vedit import media
+from vedit.v2.cli import main
+from vedit.v2.core.ops import WordTiming, apply_ops, parse_op, track
+from vedit.v2.core.scene import klippt_unsupported
+from vedit.v2.core.schema import Canvas, Conflict, ProjectDoc, Refused, SourceTrack, VersionPatch
+from vedit.v2.core.swarm import check_scope, collide, integrate
+from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.play import stage_state
+from vedit.v2.render import render
+from vedit.v2.store import load
+
+SR = 48000
+
+
+def edit(doc, *lines, words=None):
+    return apply_ops(doc, [parse_op(line) for line in lines], words=words)[0]
+
+
+def take(root, *, stereo=True, floor=0.003, pause=1.0, system=False, loud=0.2):
+    t = np.arange(4 * SR) / SR
+    voice = np.sin(2 * np.pi * 400 * t) * np.where(t < 4 - pause, loud, floor)
+    sources = {}
+    for name, signal in [("c0", voice), ("game", 0.1 * np.sin(2 * np.pi * 1000 * t))]:
+        if name == "game" and not system:
+            continue
+        path = root / f"{name}.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setparams((2 if stereo else 1, 2, SR, 0, "NONE", ""))
+            w.writeframes((np.repeat(signal, 2 if stereo else 1) * 32767).astype("<i2").tobytes())
+        sources[name] = SourceTrack(name, "microphone" if name == "c0" else "system", str(path), duration_s=4, audio=True, group="a")
+    return edit(ProjectDoc(state="ingested", sources=sources, canvas=Canvas(128, 72)), "keep c0@0s c0@4s")
+
+
+def pcm(doc, root, start=0, end=None):
+    t = compile_timeline(doc, {})
+    out = render(t, root / "out.wav", backend="ffmpeg", start=start, end=end, project_dir=root)
+    with wave.open(str(out), "rb") as w:
+        assert w.getnframes() == ((end or t.frames) - start) * 1600
+        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").reshape(-1, 2).astype(float) / 32768
+
+
+def level(x):
+    return 10 * np.log10(np.mean(x * x))
+
+
+def tone(x, hz, at, length=0.02):
+    window = x[round(at * SR) : round((at + length) * SR), 0]
+    return 20 * np.log10(2 * abs(np.mean(window * np.exp(2j * np.pi * hz * np.arange(len(window)) / SR))) + 1e-10)
+
+
+@pytest.mark.parametrize(("floor", "pause"), [(0.003, 1), (0.025, 1), (0.003, 0.22), (0.003, 0.11)])
+def test_mute(tmp_path, floor, pause):
+    doc = take(tmp_path, floor=floor, pause=pause)
+    original = (tmp_path / "c0.wav").read_bytes()
+    doc = edit(doc, "mute 1s dur=500ms", "mute 1.4s to=1.6s")
+    x = pcm(doc, tmp_path)
+    assert level(x[SR : round(1.6 * SR)]) == pytest.approx(20 * np.log10(floor / np.sqrt(2)), abs=0.6)
+    assert np.max(abs(np.diff(x[:, 0]))) < 0.012
+    assert np.array_equal(pcm(doc, tmp_path, 27, 54), x[43200:86400])
+    assert (tmp_path / "c0.wav").read_bytes() == original
+    assert len(list((tmp_path / ".ve/cache").glob("room-*.f32"))) == 1
+
+
+@pytest.mark.parametrize("loud", [0, 1.0])
+def test_no_room(tmp_path, loud):
+    with pytest.raises(Refused, match="room tone"):
+        pcm(edit(take(tmp_path, pause=0, loud=loud), "mute k1"), tmp_path)
+
+
+@pytest.mark.parametrize("target", ["microphone", "system", "all"])
+def test_gain(tmp_path, target):
+    doc = take(tmp_path, system=True)
+    opt = "" if target == "all" else f" track={target}"
+    x = pcm(edit(doc, "audio-fx k1 gain=-12dB" + opt), tmp_path)
+    assert tone(x, 400, 0.5) == pytest.approx(-14 - (0 if target == "system" else 12), abs=0.05)
+    assert tone(x, 1000, 0.5) == pytest.approx(-20 - (0 if target == "microphone" else 12), abs=0.05)
+
+
+@pytest.mark.parametrize("stereo", [True, False])
+def test_ramp(tmp_path, stereo):
+    doc = edit(take(tmp_path, stereo=stereo), "audio-fx 0.5s gain=-12dB track=microphone ramp=1s")
+    assert compile_timeline(doc, {}).pins[0][1:] == (15, 45)
+    x = pcm(doc, tmp_path)
+    for t in (0, 0.25, 0.5, 0.75, 1):
+        assert tone(x, 400, 0.5 + t, 0.01) - tone(x, 400, 0.2) == pytest.approx(-12 * np.cos(np.pi / 2 * (min(1, t + 0.005))), abs=0.04)
+    assert np.array_equal(pcm(doc, tmp_path, 22, 55), x[35200:88000])
+
+
+@pytest.mark.parametrize("stereo", [True, False])
+def test_duck(tmp_path, stereo):
+    doc = take(tmp_path, stereo=stereo, system=True)
+    base = pcm(doc, tmp_path)
+    ducked = edit(doc, "duck 0s depth=-10dB release=350ms dur=9999s", "mute 1s-2s")
+    x = pcm(ducked, tmp_path)
+    assert tone(x, 400, 0.8) == pytest.approx(tone(base, 400, 0.8), abs=0.02)
+
+    def gain(at):
+        return tone(x, 1000, at) - tone(base, 1000, at)
+
+    assert gain(0.8) == pytest.approx(-10, abs=0.05)
+    assert -10 < gain(1.05) < gain(1.35) < gain(1.8) < 0
+    assert gain(2.8) == pytest.approx(-10, abs=0.05)
+    assert gain(3.9) > -1
+    assert np.max(abs(pcm(ducked, tmp_path, 97, 116) - x[155200:185600])) <= 1 / 32768
+
+
+def test_air(tmp_path):
+    doc = edit(take(tmp_path, system=True), "edge k1 end c0@1s", "air k1 350ms soft=15ms")
+    t = compile_timeline(doc, {})
+    assert t.pins[0][1:] == (30, t.frames)
+    assert doc.cuts[0].end == "c0@1.35s"
+    x = pcm(doc, tmp_path)
+    assert tone(x, 400, 1.1) < -49
+    assert tone(x, 1000, 1.1) == pytest.approx(-20, abs=0.02)
+    with pytest.raises(Refused, match="available"):
+        edit(doc, "air k1 3s")
+    words = {"c0": [WordTiming(0, 1)]}
+    doc = edit(doc, "remove afx1", "edge k1 end c0.0", "pace k1 speed=2", "air k1 0.5s", words=words)
+    assert doc.cuts[0].end == "c0@2s"
+    assert compile_timeline(doc, words).pins[0][1:] == (15, 30)
+
+
+def test_swarm(tmp_path):
+    base = take(tmp_path)
+    lines = ("audio-fx k1 gain=-5 track=microphone", "audio-fx k1 gain=-7 track=system", "mute k1", "duck k1")
+    doc = edit(base, *lines)
+    t = compile_timeline(doc, {})
+    check_scope(["audio"], tuple(map(parse_op, lines)), compile_timeline(base, {}), t, {})
+    for i, pin in enumerate(t.pins):
+        collide([pin], t.pins[i + 1 :])
+    with pytest.raises(Conflict):
+        collide(t.pins, t.pins)
+    branches = {f"v{i}": VersionPatch((parse_op(line),)) for i, line in enumerate(lines)}
+    merged, _ = integrate(replace(base, versions=branches), parse_op("merge v0 v1 v2 v3"), {})
+    assert merged.tracks == doc.tracks
+    doc = edit(doc, "audio-fx k1 gain=-4 track=system ramp=200ms", "skip k1 c0@1s c0@2s")
+    assert [track(x) for x in doc.tracks.audio_fx if x.args[0] == "k2"] == ["microphone"]
+    assert all("to=k2" in x.args for x in doc.tracks.audio_fx if x.name in ("mute", "duck"))
+    reasons = " ".join(klippt_unsupported(compile_timeline(doc, {})))
+    assert all(word in reasons for word in ("mute", "duck", "track", "ramp"))
+    alt = replace(merged, versions={"alt": VersionPatch(tuple(map(parse_op, ("skip k1 c0@1s c0@2s", "remove afx2:alt:k1"))))})
+    promoted, _ = integrate(alt, parse_op("promote alt"), {})
+    assert [x.id for x in promoted.tracks.audio_fx if x.args[0] == "k2"] == ["afx1:k2"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "mute 0s",
+        "mute c0.1>",
+        "mute k1 soft=-2ms",
+        "mute k1 track=x",
+        "duck k1 depth=0",
+        "duck k1 threshold=1",
+        "duck k1 release=nan",
+        "duck k1 attack=0ms",
+        "audio-fx k1 gain=1 ramp=0s",
+        "air k1 infs",
+    ],
+)
+def test_invalid(line):
+    with pytest.raises(Refused):
+        parse_op(line)
+
+
+def test_cli_air(project, monkeypatch, capsys):
+    def ve(*args):
+        monkeypatch.setattr(sys, "argv", ["ve", *args])
+        status = main()
+        data = json.loads(capsys.readouterr().out)
+        assert status == 0, data
+        return data["data"]
+
+    schema = ve("show", "schema")
+    assert {"mute", "air", "duck", "audio-fx"} <= set(schema["operations"])
+    ve("do", "edge k1 end c0@2s")
+    before = load(project)
+    assert ve("do", "air k1 0.5s", "--scope", "cuts")["created"] == ["afx1"]
+    assert "mute" in str(ve("show", "tracks"))
+    assert stage_state(project)["tracks"]["audio_fx"][0]["kind"] == "mute"
+    ve("undo")
+    after = load(project)
+    assert (after.cuts, after.tracks) == (before.cuts, before.tracks)
+
+
+def test_air_reused_source_and_native_grid(tmp_path):
+    base = take(tmp_path)
+    src = replace(base.sources["c0"], fps_num=24)
+    base = replace(base, sources={"c0": src})
+    edited = edit(base, "keep c0@0.5s c0@1s", "air k2 350ms")
+    t = compile_timeline(edited, {})
+    # 12 original source frames + 8 new ones, mapped from 24 to 30 fps.
+    assert t.frames == 145
+    assert t.pins[0][1:] == (135, 145)
+    alt = replace(base, versions={"v": VersionPatch(tuple(map(parse_op, ("edge k1 end c0@1s", "air k1 350ms", "remove v:afx1"))))})
+    promoted, _ = integrate(alt, parse_op("promote v"), {})
+    assert promoted.cuts[0].end == "c0@1.35s" and not promoted.tracks.audio_fx
+    with pytest.raises(Refused, match="alternate version"):
+        apply_ops(edit(base, "edge k1 end c0.0"), [parse_op("air k1 1s")], "v:", words={"c0": [WordTiming(0, 1)]})
+
+
+def test_gain_after_splice_and_duck_after_gain(tmp_path):
+    doc = take(tmp_path, system=True)
+    fx = edit(doc, "mute 1s-1.5s", "audio-fx k1 gain=-24dB track=microphone", "duck 0s")
+    x = pcm(fx, tmp_path)
+    assert tone(x, 400, 1.2) == pytest.approx(-50.46 - 24, abs=0.3)
+    assert tone(x, 1000, 0.8) == pytest.approx(-20, abs=0.02)
+    fx = edit(doc, "duck 0s depth=-6dB", "duck 0.5s depth=-15dB", "music 0s " + doc.sources["game"].path + " gain=-20dB")
+    x = pcm(fx, tmp_path)
+    assert tone(x, 1000, 0.9) == pytest.approx(20 * np.log10(0.1 * 10 ** (-15 / 20) + 0.01), abs=0.04)
+
+
+def test_word_line_point_and_range(tmp_path):
+    words = {"c0": [WordTiming(0.5, 1), WordTiming(1.2, 1.6)]}
+    doc = edit(take(tmp_path), "mute c0.0", "mute L1", "mute c0.0>-c0.1<", "duck c0.1>", "mute c0.0< dur=0.5s soft=0ms")
+    assert [p[1:] for p in compile_timeline(doc, words).pins] == [(15, 30), (15, 48), (30, 36), (48, 120), (15, 30)]
+
+
+def test_air_picture_continues(tmp_path):
+    doc = take(tmp_path, system=True)
+    path = tmp_path / "screen.mkv"
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=128x72:r=30:d=4,drawbox=color=white:t=fill:enable='gte(t,1)'",
+            "-c:v",
+            "ffv1",
+            path,
+        ]
+    )
+    screen = SourceTrack("screen0", "screen", str(path), duration_s=4, width=128, height=72, group="a", fps_num=30)
+    doc = replace(doc, sources={**doc.sources, screen.id: screen})
+    doc = edit(doc, "drop k1", "keep screen0@0s screen0@1s", "air k2 0.5s", "duck 0s")
+    out = render(compile_timeline(doc, {}), tmp_path / "master.mp4", backend="ffmpeg", project_dir=tmp_path)
+    raw = media.run(["ffmpeg", "-v", "error", "-i", out, "-vf", "scale=2:2,format=gray", "-f", "rawvideo", "-"]).stdout
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 4)
+    assert len(frames) == 45
+    assert frames[29].max() < 10
+    assert frames[30:].min() > 245

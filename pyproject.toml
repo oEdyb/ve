@@ -69,7 +69,7 @@ layers = [
     "vedit.v2.tools.registry | vedit.v2.tools._cdp",
     "vedit.v2.comments",
     "vedit.v2.snapshot",
-    "vedit.v2.ingest | vedit.v2.signals | vedit.v2.layers | vedit.v2.klippt",
+    "vedit.v2.audio_craft | vedit.v2.ingest | vedit.v2.signals | vedit.v2.layers | vedit.v2.klippt",
     "vedit.v2.probe",
     "vedit.v2.play_cache",
     "vedit.v2.cache | vedit.v2.store",

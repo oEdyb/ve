@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import msgspec
 from msgspec.structs import replace
 
-from .schema import RANGE, AcceptedFinding, CutItem, Op, ProjectDoc, Refused, VersionPatch, parse_pin, transition
+from .schema import RANGE, AcceptedFinding, CutItem, Op, ProjectDoc, Refused, SourceTrack, VersionPatch, parse_pin, transition
 
 LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
 FIELDS = {
@@ -19,12 +19,26 @@ FIELDS = {
     "sfx": "sfx",
     "music": "music",
     "audio-fx": "audio_fx",
+    "mute": "audio_fx",
+    "duck": "audio_fx",
 }
-PREFIX = dict(zip(FIELDS.values(), ("ov", "l", "z", "cam", "t", "t", "sfx", "music", "afx"), strict=True))
+PREFIX = {
+    "overlays": "ov",
+    "layouts": "l",
+    "zooms": "z",
+    "cam_modes": "cam",
+    "texts": "t",
+    "sfx": "sfx",
+    "music": "music",
+    "audio_fx": "afx",
+}
 ARITY = {
     "words": (2, 2),
     "keep": (1, 2),
     "skip": (3, 3),
+    "air": (2, 2),
+    "mute": (1, 1),
+    "duck": (1, 1),
     "drop": (1, 1),
     "edge": (3, 3),
     "pace": (1, 1),
@@ -35,6 +49,7 @@ ARITY = {
     "promote": (1, 1),
     "merge": (1, 50),
 }
+CUT_ID = re.compile(r"(?:[\w-]+:)?k\d+")
 HELP = "ve show schema"
 
 
@@ -74,6 +89,12 @@ def options(args: tuple[str, ...]) -> dict[str, str]:
                 "matte=",
                 "zoom=",
                 "mirror=",
+                "soft=",
+                "track=",
+                "attack=",
+                "release=",
+                "threshold=",
+                "ramp=",
             )
         )
         or a.startswith("gain=")
@@ -97,6 +118,28 @@ def zoom_ease(op: Op) -> str:
     return options(op.args).get("ease", "snappy")
 
 
+def duration(value: str, *, zero: bool = False) -> float:
+    if not re.fullmatch(r"(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)m?s", value):
+        raise Refused("Expected duration in s or ms", HELP)
+    n = float(value.removesuffix("s").removesuffix("m")) / (1000 if value.endswith("ms") else 1)
+    if not math.isfinite(n) or (not zero and n == 0):
+        raise Refused("Invalid duration", HELP)
+    return n
+
+
+def span_pin(pin: str) -> bool:
+    kind = parse_pin(pin).kind
+    return kind in ("range", "line") or (kind == "word" and not pin.endswith(("<", ">")))
+
+
+def track(op: Op) -> str:
+    return options(op.args).get("track", "microphone" if op.name == "mute" else "all")
+
+
+def matches_track(src: SourceTrack, target: str) -> bool:
+    return target == "all" or target == ("system" if src.role == "system" else "microphone")
+
+
 def gain_db(op: Op) -> float:
     return float(op.args[1][5:].removesuffix("dB"))
 
@@ -117,6 +160,14 @@ def parse_op(line: str) -> Op:
         raise Refused(f"Unknown operation {line}", HELP)
     name, *args = parts
     flags = ("speed=", "lead=", "trail=") if name in ("keep", "pace", "edge") else ("dur=", "to=") if name in FIELDS else ()
+    if name in ("air", "mute"):
+        flags += ("soft=",)
+    if name in ("mute", "audio-fx"):
+        flags += ("track=",)
+    if name == "audio-fx":
+        flags += ("ramp=",)
+    if name == "duck":
+        flags += ("attack=", "release=", "threshold=", "depth=")
     if name == "keep":
         flags += ("after=", "before=")
     if name in ("music", "sfx"):
@@ -145,7 +196,7 @@ def parse_op(line: str) -> Op:
         try:
             parse_pin(args[0])
         except Refused:
-            if not re.fullmatch(r"(?:[\w-]+:)?k\d+", args[0]):
+            if not CUT_ID.fullmatch(args[0]):
                 args.insert(0, "0s")
     lo, hi = ARITY.get(name, (2, 100 if name in ("text", "hook") else 2))
     if not lo <= len(args) <= hi or len(opts) != len(params) or ("dur" in opts and "to" in opts) or (name == "pace" and not params):
@@ -155,8 +206,12 @@ def parse_op(line: str) -> Op:
             raise Refused(f"Unknown layout {args[1]}", HELP)
         if args[1] in ("screen", "split") and opts.keys() & {"zoom", "fx", "fy", "mirror"}:
             raise Refused("Camera framing requires camera, full or inset", HELP)
-    if name in FIELDS and not re.fullmatch(r"(?:[\w-]+:)?k\d+", args[0]):
+    if name in FIELDS and not CUT_ID.fullmatch(args[0]):
         parse_pin(args[0])
+        if name == "mute" and not opts.keys() & {"dur", "to"} and not span_pin(args[0]):
+            raise Refused("Mute needs a span, dur= or to=", HELP)
+    if name == "air":
+        duration(args[1])
     if name == "keep":
         if len(args) == 1:
             if parse_pin(args[0]).kind != "range":
@@ -175,6 +230,18 @@ def parse_op(line: str) -> Op:
     try:
         for k, v in opts.items():
             if k in ("before", "after"):
+                continue
+            if k in ("soft", "attack", "release", "ramp") or (k == "dur" and name in ("audio-fx", "mute", "duck")):
+                duration(v, zero=k == "soft")
+                continue
+            if k == "track":
+                if v not in ("microphone", "system", "all"):
+                    raise ValueError
+                continue
+            if name == "duck" and k in ("depth", "threshold"):
+                db = float(v.removesuffix("dB"))
+                if not math.isfinite(db) or db > 0 or (k == "depth" and db == 0):
+                    raise ValueError
                 continue
             if k in ("depth", "matte"):
                 if not v or (k == "depth" and v not in ("front", "behind")):
@@ -201,7 +268,7 @@ def parse_op(line: str) -> Op:
                     raise ValueError
                 continue
             if k == "to":
-                if not re.fullmatch(r"(?:[\w-]+:)?k\d+", v):
+                if not CUT_ID.fullmatch(v):
                     parse_pin(v)
                 continue
             if k == "fade":
@@ -285,7 +352,7 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
                 return replace(doc, tracks=replace(doc.tracks, **{field: tuple(i for i in entries if i.id != key)}))
         raise Refused("Unknown track item", "ve show tracks")
     if name in FIELDS:
-        if re.fullmatch(r"(?:[\w-]+:)?k\d+", key) and not any(c.id == key for c in doc.cuts):
+        if CUT_ID.fullmatch(key) and not any(c.id == key for c in doc.cuts):
             raise Refused("Unknown cut", "ve show cuts")
         field = FIELDS[name]
         items: tuple[Op, ...] = getattr(doc.tracks, field)
@@ -295,15 +362,19 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         num = doc.counters.get(prefix, 1)
         item_id = f"{prefix}{num}"
         if name == "audio-fx":
-            old = next((i for i in items if i.args[0] == key), None)
+            old = next((i for i in items if i.name == name and i.args[0] == key and track(i) == track(op)), None)
             if old and old.id.startswith(ns):
                 item_id = old.id
-            items = tuple(i for i in items if i.args[0] != key)
+            items = tuple(i for i in items if i != old)
         return replace(
             doc, counters={**doc.counters, prefix: num + 1}, tracks=replace(doc.tracks, **{field: (*items, replace(op, id=item_id))})
         )
     cuts = list(doc.cuts)
-    timing = {dict(speed="speed", lead="audio_lead_s", trail="audio_trail_s")[k]: float(v.removesuffix("s")) for k, v in options(a).items()}
+    timing = {
+        dict(speed="speed", lead="audio_lead_s", trail="audio_trail_s")[k]: float(v.removesuffix("s"))
+        for k, v in options(a).items()
+        if k in ("lead", "trail", "speed")
+    }
 
     def next_cut_number() -> int:
         num = doc.counters.get(ns + "k", 1) if ns else doc.next_id
@@ -334,6 +405,29 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         raise Refused("Unknown cut", "ve show cuts")
     cut = cuts.pop(index)
     cut = replace(cut, by=op.by or cut.by)
+    if name == "air":
+        src = doc.sources[cut.source]
+        fps = src.fps_num / src.fps_den or doc.canvas.fps
+        if ns and parse_pin(cut.end).kind in ("word", "line"):
+            raise Refused("Air on an alternate version needs a source-time end", "Set the cut end with edge first")
+        try:
+            old_end = seconds(cut.end, cut.source, words or {}, fps, end=True)
+        except (KeyError, IndexError) as exc:
+            raise Refused("Unresolved air end", "ve show words") from exc
+        new_end = old_end + duration(a[1]) * cut.speed
+        limit = src.offset_s + src.duration_s
+        if new_end > limit + 0.5 / fps:
+            raise Refused(f"Air exceeds source end ({max(0, limit - old_end) / cut.speed:.3f}s available)", "Shorten air")
+
+        def pin(t: float) -> str:
+            return f"{cut.source}@" + f"{t:.6f}".rstrip("0").rstrip(".") + "s"
+
+        end_pin = pin(new_end)
+        if round(new_end * fps) <= round(old_end * fps):
+            raise Refused("Air adds no source frames", "Lengthen air")
+        cuts.insert(index, replace(cut, end=end_pin))
+        mute = Op("mute", (f"{pin(old_end)}-{end_pin}", *a[2:]), by=op.by)
+        return _apply(replace(doc, cuts=tuple(cuts)), mute, ns, replaying=True)
     if name == "skip":
         src = doc.sources[cut.source]
         fps = src.fps_num / src.fps_den or doc.canvas.fps
@@ -364,9 +458,9 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
                 if opts.get("to") == key:
                     args = tuple(f"to={right.id}" if x == f"to={key}" else x for x in args)
                 elif args[0] == key and not opts.keys() & {"dur", "to"}:
-                    if item.name in ("text", "place", "zoom", "layout", "cam"):
+                    if item.name in ("text", "place", "zoom", "layout", "cam", "mute", "duck"):
                         args = (*args, f"to={right.id}")
-                    elif item.name == "audio-fx":
+                    elif item.name == "audio-fx" and "ramp" not in opts:
                         # A split must never consume a branch-local track counter.
                         lane.append(item)
                         lane.append(replace(item, id=f"{item.id}:{right.id}", args=(right.id, *args[1:])))
@@ -436,8 +530,12 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc) -> ProjectDoc:
             if op.name == "skip":
                 for fx in branch.tracks.audio_fx:
                     if fx.args[0] == right:
-                        ids[fx.id] = next(item.id for item in main.tracks.audio_fx if item.args[0] == ids[right])
-        elif op.name in FIELDS:
-            field = FIELDS[op.name]
+                        ids[fx.id] = next(
+                            item.id
+                            for item in main.tracks.audio_fx
+                            if item.args[0] == ids[right] and item.name == fx.name and track(item) == track(fx)
+                        )
+        elif op.name in FIELDS or op.name == "air":
+            field = FIELDS["mute" if op.name == "air" else op.name]
             ids[getattr(branch.tracks, field)[-1].id] = getattr(main.tracks, field)[-1].id
     return main

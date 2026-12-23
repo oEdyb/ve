@@ -1,0 +1,179 @@
+"""FFmpeg analysis and sample-domain room tone and sidechain processing."""
+
+import hashlib
+import math
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+import numpy.typing as npt
+
+from vedit import media
+
+from .cache import Cache
+from .core.audio import RATE, AudioSpan
+from .core.ops import duration, options
+from .core.schema import Op, Refused, SourceTrack
+
+HOP = RATE // 100
+FF = ["ffmpeg", "-v", "error"]
+PCM = ["-f", "f32le", "-ar", str(RATE), "-ac", "2"]
+FloatArray = npt.NDArray[np.float32]
+Effect = tuple[Op, int, int]
+
+
+def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
+    path = Path(src.media)
+    st = path.stat()
+    key = hashlib.sha256(f"room-v1:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    dest = (cache.root if cache else folder) / f"room-{key}.f32"
+    if not dest.exists() or (cache and not cache.reusable(key, dest)):
+        # FFmpeg streams the take. Only one scalar per 10 ms crosses into Python.
+        log = folder / f"{uuid4()}.txt"
+        filters = (
+            "aresample=48000,aformat=sample_fmts=flt:channel_layouts=mono,asetnsamples=n=480:p=1,"
+            "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file={log.name}"
+        )
+        media.run(
+            [*FF, "-i", path.resolve(), "-map", "0:a:0", "-af", filters, "-f", "null", "-"],
+            cwd=folder,
+            timeout=7200,
+            nice=True,
+        )
+        with log.open() as stream:
+            levels = np.fromiter((float(line.partition("=")[2]) for line in stream if line.startswith("lavfi.")), dtype=np.float32)
+        tmp = dest.with_suffix(f".{uuid4()}.tmp")
+        levels.tofile(tmp)
+        tmp.replace(dest)
+    if cache:
+        cache.register(key, "room", dest)
+    return np.fromfile(dest, dtype=np.float32)
+
+
+def patch(levels: FloatArray, need: int, start: float, end: float) -> tuple[int, int]:
+    """Sliding maxima in linear time using block prefix and suffix maxima."""
+    length = math.ceil(need / HOP)
+    for width in dict.fromkeys((max(10, length), 50, 15, 10)):
+        if width > len(levels):
+            continue
+        valid = np.where(levels > -100, levels, np.inf)
+        blocks = np.pad(valid, (0, -len(valid) % width), constant_values=np.inf).reshape(-1, width)
+        prefix = np.maximum.accumulate(blocks, axis=1).ravel()
+        suffix = np.maximum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1].ravel()
+        count = len(valid) - width + 1
+        peak = np.maximum(suffix[:count], prefix[width - 1 : len(valid)])
+        quiet = np.flatnonzero(peak < -47)
+        if quiet.size:
+            outside = quiet[(quiet + width <= start) | (quiet >= end)]
+            if outside.size:
+                quiet = outside
+        else:
+            best = float(peak.min())
+            if best >= -25:
+                continue
+            quiet = np.flatnonzero(peak == best)
+        index = int(quiet[np.argmin(np.abs(quiet - start))])
+        return index * HOP, width * HOP
+    raise Refused("No non-silent room tone in this take", "Use a take with at least 100ms of quiet ambience")
+
+
+def fade(n: int) -> FloatArray:
+    return np.sin(np.linspace(0, np.pi / 2, n, dtype=np.float32))
+
+
+def room(src: SourceTrack, levels: FloatArray, need: int, start: float, end: float) -> FloatArray:
+    offset, size = patch(levels, need, start, end)
+    raw = media.run(
+        [*FF, "-ss", str(offset / RATE), "-i", src.media, "-map", "0:a:0", "-t", str(size / RATE), *PCM, "-"], timeout=7200
+    ).stdout
+    sound = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+    if len(sound) >= need:
+        return sound[:need]
+    if not len(sound):
+        raise Refused("Empty room tone", "Check source audio")
+    overlap = min(RATE // 50, len(sound) // 2)
+    result = np.empty((need, 2), dtype=np.float32)
+    result[: len(sound)] = sound
+    gain = fade(overlap)[:, None]
+    pos = len(sound)
+    while pos < need:
+        result[pos - overlap : pos] = result[pos - overlap : pos] * np.sqrt(1 - gain**2) + sound[:overlap] * gain
+        n = min(len(sound) - overlap, need - pos)
+        result[pos : pos + n] = sound[overlap : overlap + n]
+        pos += n
+    return result
+
+
+def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Effect], folder: Path, cache: Cache | None) -> Path:
+    src = span.src
+    levels = envelope(src, folder, cache)
+    path = folder / f"{uuid4()}.pcm"
+    seek = (lo - span.origin) * span.shot.speed / RATE
+    media.run([*FF, "-ss", str(seek), "-i", src.media, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path], timeout=7200, nice=True)
+    audio = np.memmap(path, dtype="<f4", mode="r+", shape=(hi - lo, 2))
+    # Merge touching holds, then take the maximum of intersecting soft edges.
+    regions: list[tuple[int, int, int, int]] = []
+    for op, a, b in mutes:
+        d = round(min(duration(options(op.args).get("soft", "12ms"), zero=True), (hi - lo) / RATE) * RATE)
+        a, b = max(lo, a), min(hi, b)
+        regions.append((max(lo, a - d), a, b, min(hi, b + d)))
+    regions.sort(reverse=True)
+    while regions:
+        group = [regions.pop()]
+        left, _, _, right = group[0]
+        while regions and regions[-1][0] <= right:
+            group.append(regions.pop())
+            right = max(right, group[-1][3])
+        mask = np.zeros(right - left, dtype=np.float32)
+        for lower, a, b, upper in group:
+            mask[a - left : b - left] = 1
+            for i, j, g in ((lower, a, fade(a - lower)), (b, upper, fade(upper - b)[::-1])):
+                section = mask[i - left : j - left]
+                np.maximum(section, g, out=section)
+        scale = span.shot.speed / HOP
+        tone = room(src, levels, right - left, (left - span.origin) * scale, (right - span.origin) * scale)
+        voice = audio[left - lo : right - lo]
+        gain = mask[:, None]
+        voice[:] = voice * np.sqrt(1 - gain**2) + tone * gain
+    audio.flush()
+    return path
+
+
+def duck_gain(voice: Path, folder: Path, first: int, last: int, ducks: list[Effect]) -> Path:
+    """One control sample per ms, with 10 ms RMS blocks anchored to program zero."""
+    pcm = np.memmap(voice, dtype="<f4", mode="r").reshape(-1, 2)
+    n = math.ceil((last - first) / 48)
+    rms = np.empty(math.ceil(n / 10), dtype=np.float32)
+    for pos in range(0, len(pcm), RATE * 10):
+        block = pcm[pos : pos + RATE * 10]
+        square = np.mean(block**2, axis=1)
+        means = np.mean(np.pad(square, (0, -len(square) % HOP)).reshape(-1, HOP), axis=1)
+        rms[pos // HOP : pos // HOP + len(means)] = np.sqrt(means)
+    target = np.ones(n, dtype=np.float32)
+    attack = np.zeros(n, dtype=np.float32)
+    release = np.zeros(n, dtype=np.float32)
+    control_rms = np.repeat(rms, 10)
+    for op, a, b in ducks:
+        opts = options(op.args)
+        window = slice(max(0, math.ceil((a - first) / 48)), min(n, math.ceil((b - first) / 48)))
+        floor = 10 ** (float(opts.get("depth", "-10").removesuffix("dB")) / 20)
+        threshold = 10 ** (float(opts.get("threshold", "-35").removesuffix("dB")) / 20)
+        active = (control_rms[window] > threshold) & (target[window] > floor)
+        target[window][active] = floor
+        attack[window][active] = math.exp(-0.001 / duration(opts.get("attack", "30ms")))
+        release[window][active] = math.exp(-0.001 / duration(opts.get("release", "350ms")))
+    value = 1.0
+    decay = 0.0
+    for i in range(n):
+        goal = float(target[i])
+        if goal < 1:
+            decay = float(release[i])
+        value = goal + (value - goal) * (float(attack[i]) if goal < value else decay)
+        target[i] = value
+    path = folder / "gain.wav"
+    media.run(
+        [*FF, "-f", "f32le", "-ar", "1000", "-ac", "1", "-i", "-", "-c:a", "pcm_f32le", path],
+        stdin=np.pad(target, (0, 32), mode="edge").tobytes(),
+    )
+    return path

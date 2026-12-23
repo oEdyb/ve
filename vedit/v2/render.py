@@ -12,9 +12,10 @@ from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt
+from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
 from .cache import Cache
-from .core.audio import RATE, audio_plan, sample_at
-from .core.ops import focus, gain_db, options, zoom_follow
+from .core.audio import RATE, AudioSpan, audio_plan, sample_at
+from .core.ops import duration, focus, gain_db, matches_track, options, track, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot
@@ -123,7 +124,7 @@ def render(
     else:
         for encoder in _encoders(codec) if not (still or audio_only) else [""]:
             try:
-                _span(t, out, start, stop, proxy, encoder, video_filter)
+                _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir)
                 break
             except media.ToolFailed:
                 if not encoder.endswith("_nvenc"):
@@ -141,7 +142,7 @@ def _size(t: CompiledTimeline, proxy: bool) -> tuple[int, int]:
     return (max(2, c.width // 4 * 2), max(2, c.height // 4 * 2)) if proxy else (c.width, c.height)
 
 
-AddInput = Callable[[SourceTrack, float, float], int]
+AddInput = Callable[[SourceTrack | Path, float, float], int]
 
 
 def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str, filters: list[str], add: AddInput) -> None:
@@ -190,24 +191,48 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
     filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=0,settb=expr=1/({rate}),setpts=N[video]")
 
 
-def _audio_master(t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput) -> int:
-    c = t.doc.canvas
-    first = sample_at(start, c.fps_num, c.fps_den)
-    last = sample_at(stop, c.fps_num, c.fps_den)
-    samples = last - first
-    filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={samples}[silence]")
+def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
+    opts = options(op.args)
+    gain = gain_db(op)
+    whole = op.args[0] == shot.id and not opts.keys() & {"dur", "to"}
+    if whole and "ramp" not in opts:
+        return f"volume={gain}dB"
+    start = (a - lo) / RATE
+    end = (b - lo) / RATE
+    if "ramp" not in opts:
+        return f"volume={gain}dB:enable='gte(t,{start})*lt(t,{end})'"
+    ramp = duration(opts["ramp"])
+    end = min(end, start + ramp)
+    # enable evaluates per packet. Admit the boundary packet, then gate each
+    # sample inside aeval so a pin between packet boundaries is still exact.
+    db = f"{gain}*cos(PI/2*(t-({start}))/{ramp})"
+    factor = f"if(gte(t,{start})*lt(t,{end}),pow(10,({db})/20),1)"
+    return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='gte(t,{start - 1024 / RATE})*lt(t,{end})'"
+
+
+def _bus(
+    spans: list[AudioSpan],
+    effects: list[Effect],
+    first: int,
+    last: int,
+    filters: list[str],
+    add: AddInput,
+    folder: Path,
+    cache: Cache | None,
+    label: str,
+) -> None:
+    cut_ids = {s.shot.id for s in spans}
+    filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
-    for span in audio_plan(t):
+    for span in spans:
         shot, src = span.shot, span.src
         window = span.window(first, last)
         if window is None:
             continue
         lo, hi, left, right = window
-        begin = lo / RATE
         length = (hi - lo) * shot.speed / RATE
-        idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
+        chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
         tempo = shot.speed
-        chain: list[str] = []
         while tempo < 0.5:
             chain.append("atempo=0.5")
             tempo *= 2
@@ -216,15 +241,26 @@ def _audio_master(t: CompiledTimeline, start: float, stop: float, filters: list[
             tempo /= 2
         if tempo != 1:
             chain.append(f"atempo={tempo}")
-        for op, pin_start, pin_end in t.pins:
-            if op.name != "audio-fx":
-                continue
-            gain = gain_db(op)
-            if op.args[0] == shot.id and not options(op.args[2:]):
-                chain.append(f"volume={gain}dB")
-            elif not any(s.id == op.args[0] and s.id != shot.id for s in t.shots):
-                chain.append(f"volume={gain}dB:enable='gte(t,{pin_start / t.fps - begin})*lt(t,{pin_end / t.fps - begin})'")
         chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
+        active: list[Effect] = []
+        for op, a, b in effects:
+            if op.name == "duck" or not matches_track(src, track(op)):
+                continue
+            # A cut gain belongs to its own handles, including system blends.
+            if op.name == "audio-fx" and op.args[0] in cut_ids and op.args[0] != shot.id and not options(op.args).keys() & {"dur", "to"}:
+                continue
+            if a < hi and b > lo:
+                active.append((op, a, b))
+        mutes = [x for x in active if x[0].name == "mute"]
+        if mutes:
+            path = splice(span, lo, hi, chain, mutes, folder, cache)
+            idx = add(path, 0, (hi - lo) / RATE)
+            chain = ["asetpts=N/SR/TB"]
+        else:
+            idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
+        for op, a, b in active:
+            if op.name == "audio-fx":
+                chain.append(_gain_filter(op, a, b, lo, shot))
         for kind, size, offset, blend in (
             ("in", span.fade_in, 0, span.incoming),
             ("out", span.fade_out, hi - lo - span.fade_out, span.outgoing),
@@ -232,19 +268,79 @@ def _audio_master(t: CompiledTimeline, start: float, stop: float, filters: list[
             if size:
                 chain.append(f"afade=t={kind}:ss={offset}:ns={size}" + (":curve=qsin" if blend else ""))
         chain.extend([f"atrim=start_sample={left - lo}:end_sample={right - lo}", "asetpts=N/SR/TB", f"adelay={left - first}S:all=1"])
-        label = f"[m{idx}]"
-        filters.append(
-            f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,atrim=duration={length},"
-            + ",".join(chain)
-            + label
-        )
-        labels.append(label)
-    filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[audio]")
+        filters.append(f"[{idx}:a]" + ",".join(chain) + f"[m{idx}]")
+        labels.append(f"[m{idx}]")
+    filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[{label}]")
+
+
+def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: float) -> None:
+    if isinstance(src, Path) and src.suffix == ".pcm":
+        args.extend(PCM)
+    args.extend(["-ss", str(max(0, at)), "-t", str(length + 0.2), "-i", src if isinstance(src, Path) else src.media])
+
+
+def _audio_master(
+    t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None
+) -> int:
+    c = t.doc.canvas
+
+    def sample(f: float) -> int:
+        return sample_at(f, c.fps_num, c.fps_den)
+
+    first, last = sample(start), sample(stop)
+    samples = last - first
+    spans = list(audio_plan(t))
+    effects = [(op, sample(a), sample(b)) for op, a, b in t.pins if op.name in ("audio-fx", "mute", "duck")]
+    ducks = [x for x in effects if x[0].name == "duck" and x[1] < last and x[2] > first]
+    system = [s for s in spans if s.src.role == "system"]
+    voices = [s for s in spans if s.src.role != "system"]
+    if not ducks or not system or not voices:
+        _bus(spans, effects, first, last, filters, add, folder, cache, "audio")
+        return samples
+
+    release = max(duration(options(op.args).get("release", "350ms")) for op, _, _ in ducks)
+    begin = max(0, first - round(min(first / RATE, max(1.0, 3 * release)) * RATE)) // HOP * HOP
+    finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
+    voice = folder / "voice.pcm"
+    inputs: list[str | Path] = []
+    graph: list[str] = []
+
+    def add_voice(src: SourceTrack | Path, at: float, length: float) -> int:
+        idx = inputs.count("-i")
+        _input(inputs, src, at, length)
+        return idx
+
+    _bus(voices, effects, begin, finish, graph, add_voice, folder, cache, "voice")
+    script = folder / "voice.filters"
+    script.write_text(";\n".join(graph))
+    media.run([*FF, *inputs, "-/filter_complex", script, "-map", "[voice]", *PCM, voice], timeout=7200, nice=True)
+    gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[0].name == "duck" and x[1] < finish and x[2] > begin])
+    _bus(system, effects, first, last, filters, add, folder, cache, "system")
+    vi = add(voice, 0, (finish - begin) / RATE)
+    gi = add(gain, 0, (finish - begin) / RATE)
+    trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
+    filters.extend(
+        [
+            f"[{vi}:a]{trim}[voice]",
+            f"[{gi}:a]aresample=48000,pan=stereo|c0=c0|c1=c0,aformat=channel_layouts=stereo,{trim}[duckgain]",
+            "[system][duckgain]amultiply[sys_ducked]",
+            "[voice][sys_ducked]amix=inputs=2:duration=first:normalize=0[audio]",
+        ]
+    )
     return samples
 
 
 def _span(
-    t: CompiledTimeline, out: Path, start: float, stop: float, proxy: bool, encoder: str, video_filter: str = "", *, chunk: bool = False
+    t: CompiledTimeline,
+    out: Path,
+    start: float,
+    stop: float,
+    proxy: bool,
+    encoder: str,
+    video_filter: str = "",
+    *,
+    chunk: bool = False,
+    project_dir: Path | None = None,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -255,21 +351,23 @@ def _span(
     filters: list[str] = []
     count = 0
 
-    def add(src: SourceTrack, at: float, duration: float) -> int:
+    def add(src: SourceTrack | Path, at: float, duration: float) -> int:
         nonlocal count
-        args.extend(["-ss", str(max(0, at)), "-t", str(duration + 0.2), "-i", src.media])
+        _input(args, src, at, duration)
         count += 1
         return count - 1
 
     v, audio = not audio_only, not still and not chunk
     if v:
         _video_span(t, start, stop, w, h, rate, filters, add)
-    samples = _audio_master(t, start, stop, filters, add) if audio else 0
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
     with TemporaryDirectory() as folder:
+        root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
+        cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
+            samples = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else 0
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
                 filters.append(f"{label}settb=expr=1/({rate}),setpts=N" + ("," + video_filter if video_filter else "") + "[out]")
@@ -313,6 +411,8 @@ def _span(
                     raise media.ToolFailed("Invalid chunk frame grid")
             tmp.replace(out)
         finally:
+            if cache:
+                cache.db.close()
             graph.unlink(missing_ok=True)
             tmp.unlink(missing_ok=True)
 
@@ -465,7 +565,7 @@ def _chunked(
             else:
                 raise media.ToolFailed("No video encoder available")
             master = folder / "master.wav"
-            _span(t, master, shots[0].start_frame, shots[-1].end_frame, proxy, "")
+            _span(t, master, shots[0].start_frame, shots[-1].end_frame, proxy, "", project_dir=root)
             _mux(t, out, listing, master)
             return dict(total=len(shots), rendered=rendered, reused=len(shots) - rendered)
     finally:

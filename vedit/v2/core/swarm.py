@@ -5,12 +5,12 @@ from itertools import product
 
 from msgspec.structs import replace
 
-from .ops import FIELDS, HELP, options, replay, versioned
+from .ops import FIELDS, HELP, options, replay, track, versioned
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
 from .timeline import CompiledTimeline, WordTiming, compile_timeline, resolve
 
-CUTS = {"skip", "keep", "drop", "edge", "pace", "move"}
-LANES = {"cuts": CUTS, "audio": {"sfx", "music", "audio-fx"}}
+CUTS = {"air", "skip", "keep", "drop", "edge", "pace", "move"}
+LANES = {"cuts": CUTS, "audio": {"sfx", "music", "audio-fx", "mute", "duck"}}
 LANES["visuals"] = FIELDS.keys() - LANES["audio"]
 Words = dict[str, list[WordTiming]]
 Pin = tuple[Op, int, int]
@@ -130,6 +130,8 @@ def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
         field = FIELDS[x.name]
         if field != FIELDS[y.name]:
             continue
+        if field == "audio_fx" and (x.name != y.name or {track(x), track(y)} == {"microphone", "system"}):
+            continue
         if x.name == "audio-fx" and x.args[0] == y.args[0]:
             raise Conflict(f"audio-fx target {x.args[0]} ({x.id}, {y.id})", TRACKS)
         if max(a, c) < min(b, d):
@@ -180,7 +182,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
         for name in names:
             patch = doc.versions[name].ops
             branch_removed: set[str] = set()
-            branch_afx: set[str] = set()
+            branch_afx: set[tuple[str, str]] = set()
             for item in patch:
                 if item.name not in FIELDS and item.name != "remove":
                     raise Conflict(f"{name} contains {item.name}", HELP)
@@ -191,7 +193,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
                     removed.add(key)
                     branch_removed.add(key)
                 elif item.name == "audio-fx":
-                    branch_afx.add(item.args[0])
+                    branch_afx.add((item.args[0], track(item)))
             try:
                 branch = versioned(doc, name)
             except Refused as e:
@@ -200,7 +202,9 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
             if len(added) != sum(k.startswith(name + ":") for k in items(branch)):
                 raise Conflict(f"Unresolved track in {name}", TRACKS)
             remaining = [
-                p for p in existing if p[0].id not in branch_removed and not (p[0].name == "audio-fx" and p[0].args[0] in branch_afx)
+                p
+                for p in existing
+                if p[0].id not in branch_removed and not (p[0].name == "audio-fx" and (p[0].args[0], track(p[0])) in branch_afx)
             ]
             collide(added, remaining)
             collide(added, previous)

@@ -113,7 +113,10 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
         updated, changes = integrate(doc, ops[0], read_words(doc))
     else:
         updated, changes = apply_ops(
-            head, ops, alt + ":" if alt else "", words={**read_words(head), **attached} if any(o.name == "skip" for o in ops) else None
+            head,
+            ops,
+            alt + ":" if alt else "",
+            words={**read_words(head), **attached} if any(o.name in ("skip", "air") for o in ops) else None,
         )
     if args.scope:
         words = read_words(head)
