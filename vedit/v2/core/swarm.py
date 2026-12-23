@@ -9,7 +9,7 @@ from .ops import FIELDS, HELP, options, replay, versioned
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
 from .timeline import CompiledTimeline, WordTiming, compile_timeline, resolve
 
-CUTS = {"keep", "drop", "edge", "pace", "move"}
+CUTS = {"skip", "keep", "drop", "edge", "pace", "move"}
 LANES = {"cuts": CUTS, "audio": {"sfx", "music", "audio-fx"}}
 LANES["visuals"] = FIELDS.keys() - LANES["audio"]
 Words = dict[str, list[WordTiming]]
@@ -150,7 +150,7 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
     current = compile_timeline(head, words)
     cut_ids = {c.id for c in head.cuts}
     for op in ops:
-        if op.name in CUTS | {"promote", "merge"}:
+        if op.name in CUTS | {"words", "promote", "merge"}:
             raise Conflict(f"Cannot rebase {op.name}", HELP)
         if op.name == "remove":
             if op.args[0] in changed:
@@ -200,9 +200,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
             if len(added) != sum(k.startswith(name + ":") for k in items(branch)):
                 raise Conflict(f"Unresolved track in {name}", TRACKS)
             remaining = [
-                p
-                for p in existing
-                if p[0].id not in branch_removed and not (p[0].name == "audio-fx" and p[0].args[0] in branch_afx)
+                p for p in existing if p[0].id not in branch_removed and not (p[0].name == "audio-fx" and p[0].args[0] in branch_afx)
             ]
             collide(added, remaining)
             collide(added, previous)

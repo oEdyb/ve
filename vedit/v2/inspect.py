@@ -1,15 +1,24 @@
+import hashlib
+import io
 import math
+import re
 import wave
+from bisect import bisect_left
+from contextlib import ExitStack
 from pathlib import Path
+from subprocess import TimeoutExpired  # noqa: TID251 - media.run timeout
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from vedit import media
 
+from .core.audio import RATE
 from .core.comments import Comment, position
 from .core.schema import Refused
-from .core.timeline import CompiledTimeline, resolve
+from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, resolve
+from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
 from .render import render
 from .store import atomic
@@ -88,37 +97,152 @@ def look_wave(project: CompiledTimeline, start_s: float, end_s: float, out_dir: 
     return out
 
 
-def listen_joins(project: CompiledTimeline, out_dir: Path, pad_s: float = 0.75) -> list[dict[str, object]]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    index: list[dict[str, object]] = []
-    with wave.open(str(out_dir / "joins-reel.wav"), "wb") as reel:
-        reel.setparams((2, 2, 48000, 0, "NONE", ""))
-        for left, right in zip(project.shots, project.shots[1:], strict=False):
-            at = right.start_frame / project.fps
-            path = audio_slice(project, max(0, at - pad_s), at + pad_s, out_dir)
-            with wave.open(str(path), "rb") as wav:
-                if index:
-                    reel.writeframes(bytes(48000 * 4 // 5))
-                index.append(
-                    dict(
-                        join=f"j{len(index) + 1}",
-                        left=left.id,
-                        right=right.id,
-                        at_s=at,
-                        dur_s=wav.getnframes() / 48000,
-                        clip_wav=str(path),
-                        reel_start_s=reel.tell() / 48000,
-                    )
-                )
-                reel.writeframes(wav.readframes(wav.getnframes()))
-    atomic(out_dir / "joins.json", index)
-    return index
+def _packet_audio(source: Path, start: float, duration: float, dest: Path) -> str:
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            str(start),
+            "-i",
+            source,
+            "-t",
+            str(duration),
+            "-vn",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            dest,
+        ]
+    )
+    return str(dest)
+
+
+def _raw_side(t: CompiledTimeline, shot: Shot, edge: float, side: str, dest: Path) -> dict[str, object]:
+    priority = {"microphone": 0, "dialogue": 1}
+    src = min(audio_sources(t, shot), key=lambda s: priority.get(s.role, 2), default=None)
+    path = None
+    cut = offset = None
+    if src:
+        cut = max(0.0, min(src.duration_s, edge - src.offset_s))
+        start = max(0.0, cut - 3)
+        end = min(src.duration_s, cut + (7 if side == "left" else 2))
+        offset = cut - start
+        if end > start:
+            path = _packet_audio(Path(src.media), start, end - start, dest)
+    return {
+        f"{side}_raw_wav": path,
+        f"{side}_edge_s": cut,
+        f"{side}_cut_at_s": offset,
+        f"{side}_track": src.id if src else None,
+    }
+
+
+def _context(words: list[WordTiming], start: float, end: float, outgoing: bool, opposite: float | None) -> tuple[str, str]:
+    def midpoint(word: WordTiming) -> float:
+        return (word.start_s + word.end_s) / 2
+
+    def phrase(items: list[WordTiming]) -> str:
+        return " ".join(w.text[:80] for w in items)
+
+    a = bisect_left(words, start, key=midpoint)
+    b = bisect_left(words, end, key=midpoint)
+    # For chronological cuts in one take, only the gap was discarded.
+    limit = bisect_left(words, opposite, key=midpoint) if opposite is not None else None
+    if outgoing:
+        stop = min(b + 10, limit) if limit is not None else b + 10
+        return phrase(words[max(a, b - 6) : b]), phrase(words[b:stop])
+    return phrase(words[max(limit or 0, a - 6) : a]), phrase(words[a : min(b, a + 6)])
+
+
+def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -> dict[str, object]:
+    numbers = range(1, len(t.shots))
+    if target is not None:
+        match = re.fullmatch(r"j?([0-9]{1,10})", target)
+        if not match or (number := int(match[1])) not in numbers:
+            raise Refused(f"Unknown join {target[:40]}", "ve show cuts")
+        numbers = range(number, number + 1)
+        folder /= f"j{number}"
+
+    folder.mkdir(parents=True, exist_ok=True)
+    words = read_words(t.doc)
+    rows: list[dict[str, object]] = []
+    duration = t.frames / t.fps
+    reel_path = folder / "joins-reel.wav"
+    with TemporaryDirectory(dir=folder) as tmp, ExitStack() as stack:
+        master = Path(tmp) / "master.wav"
+        reel = wav = None
+        if target is None:
+            reel = stack.enter_context(wave.open(str(reel_path), "wb"))
+            reel.setparams((2, 2, RATE, 0, "NONE", ""))
+            if numbers:
+                render(t, master, backend="ffmpeg")
+                wav = stack.enter_context(wave.open(str(master), "rb"))
+
+        for i in numbers:
+            left, right = t.shots[i - 1 : i + 1]
+            name = f"j{i}"
+            at = right.start_frame / t.fps
+            start, end = max(0.0, at - 3), min(duration, at + 2)
+            if target is not None:
+                render(t, master, backend="ffmpeg", start=start * t.fps, end=end * t.fps)
+            clip = _packet_audio(master, start if wav else 0, end - start, folder / f"{name}.wav")
+
+            # Convert J/L boundaries to source time before selecting tracks and words.
+            left_edge = left.end_s + (left.audio_end_s - at) * left.speed
+            right_edge = right.start_s + (right.audio_start_s - at) * right.speed
+            same_take = left.source == right.source and left_edge <= right_edge
+            kept_left, after = _context(
+                words.get(left.source, []),
+                left.source_at(left.audio_start_s * t.fps, t.fps),
+                left_edge,
+                True,
+                right_edge if same_take else None,
+            )
+            before, kept_right = _context(
+                words.get(right.source, []),
+                right_edge,
+                right.end_s + (right.audio_end_s - right.end_frame / t.fps) * right.speed,
+                False,
+                left_edge if same_take else None,
+            )
+            row: dict[str, object] = dict(
+                join=name,
+                left=left.id,
+                right=right.id,
+                at_s=at,
+                clip_wav=clip,
+                cut_at_s=at - start,
+                audio_cut_at_s=right.audio_start_s - start,
+                clip_dur_s=end - start,
+                words=dict(kept_left=kept_left, cut_after=after, cut_before=before, kept_right=kept_right),
+            )
+            row.update(_raw_side(t, left, left_edge, "left", folder / f"{name}-left.wav"))
+            row.update(_raw_side(t, right, right_edge, "right", folder / f"{name}-right.wav"))
+            if reel and wav:
+                if rows:
+                    reel.writeframes(bytes(RATE * 4 // 5))
+                first = max(0, round((at - 0.75) * RATE))
+                last = min(wav.getnframes(), round((at + 0.75) * RATE))
+                wav.setpos(first)
+                row.update(dur_s=(last - first) / RATE, reel_start_s=reel.tell() / RATE)
+                reel.writeframes(wav.readframes(last - first))
+            rows.append(row)
+
+    index = folder / "index.json"
+    atomic(index, rows)
+    result: dict[str, object] = dict(joins=rows[:100], total=len(rows), truncated=len(rows) > 100, index=str(index))
+    if target is None:
+        result["reel"] = str(reel_path)
+    return result
 
 
 def storyboard(t: CompiledTimeline, folder: Path) -> Path:
-    from tempfile import TemporaryDirectory
-
-    from .core.schema import Refused
 
     if not t.shots:
         raise Refused("Empty storyboard", "ve show cuts")
@@ -183,3 +307,65 @@ def look_comment(t: CompiledTimeline, c: Comment, folder: Path) -> dict[str, obj
             out = folder / f"at-{c.id}.png"
             image.save(out)
     return dict(path=str(out), comment=c.id, frame=f, x=c.x, y=c.y, stale=stale)
+
+
+def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, object]:
+    if re.fullmatch(r"j\d+", target):
+        gaps = target_gaps(t, unused_gaps(t, 0)[0], target)
+        if not gaps:
+            raise Refused(f"No unused footage at {target}", "ve show unused --min 0s")
+        g = gaps[0]
+        key, a, b = g.source, g.start_s, g.end_s
+    else:
+        key, a, b = source_range(t, target)
+    src = t.doc.sources[key]
+    if not src.width or b <= a:
+        raise Refused("Expected a video source", "ve show status")
+    fps = src.fps_num / src.fps_den or t.fps
+    count = max(1, min(48, max(6, int(b - a)), math.ceil((b - a) * fps)))
+    step = (b - a) / count
+    width, height = 256, 144
+    sheet = Image.new("RGB", (min(6, count) * width, math.ceil(count / 6) * height))
+    draw = ImageDraw.Draw(sheet)
+    shots = [s for s in t.shots if s.source == key]
+    digest = hashlib.sha256(f"{src.sha256}:{src.media}:{key}:{a}:{b}:{shots}".encode()).hexdigest()[:16]
+    path = folder / f"source-{digest}.jpg"
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        seek = max(0, math.floor((a + i * step - src.offset_s) * fps + 1e-7) / fps)
+        stamp = src.offset_s + seek
+        try:
+            raw = media.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{seek:.9f}",
+                    "-i",
+                    src.media,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ]
+            ).stdout
+            x, y = i % 6 * width, i // 6 * height
+            with Image.open(io.BytesIO(raw)) as tile:
+                sheet.paste(tile, (x + (width - tile.width) // 2, y + (height - tile.height) // 2))
+        except (media.ToolFailed, OSError, TimeoutExpired) as exc:
+            raise Refused(f"Cannot extract {key}@{stamp:.2f}s", "ve check") from exc
+        draw.rectangle((x + 5, y + height - 23, x + 150, y + height - 5), fill="black")
+        draw.text((x + 9, y + height - 21), f"{key}@{stamp:.3f}s", fill="white")
+        kept = next((s.id for s in shots if s.start_s <= stamp < s.end_s), None)
+        if kept:
+            draw.rectangle((x, y, x + width - 1, y + height - 1), outline="cyan", width=4)
+            draw.rectangle((x, y, x + max(40, 7 * len(kept) + 10), y + 20), fill="cyan")
+            draw.text((x + 5, y + 3), kept, fill="black")
+    sheet.save(path, quality=94, subsampling=0)
+    return {"path": str(path), "source": key, "from": a, "to": b, "step_s": step, "tiles": count}

@@ -38,13 +38,42 @@ def _decode(path: Path, kind: str) -> list[float]:
     return [0.0, *np.abs(np.diff(frames, axis=0)).mean(axis=1).tolist()]
 
 
+def _signal_key(sha: str, kind: str) -> str:
+    return "signals-" + hashlib.sha256(f"{sha}:{kind}:4v2".encode()).hexdigest()[:16]
+
+
+def cached_loud_peaks(
+    root: Path, src: SourceTrack, start_s: float, end_s: float, limit: int = 3, *, tracks: tuple[SourceTrack, ...] = ()
+) -> list[dict[str, object]]:
+    candidates = [s for s in tracks if src.group and s.group == src.group and s.role in ("dialogue", "microphone")]
+    for track in [*candidates, src]:
+        if not track.sha256:
+            continue
+        file = root / ".ve/cache" / (_signal_key(track.sha256, "audio") + ".json")
+        try:
+            values = msgspec.json.decode(file.read_bytes(), type=list[float])
+        except (OSError, msgspec.DecodeError):
+            continue
+        lo = max(0, math.ceil((start_s - track.offset_s) * 4))
+        hi = min(len(values), math.ceil((end_s - track.offset_s) * 4))
+        chosen: list[int] = []
+        for i in sorted(range(lo, hi), key=values.__getitem__, reverse=True):
+            if values[i] > 0 and all(abs(i - j) >= 4 for j in chosen):
+                chosen.append(i)
+                if len(chosen) >= limit:
+                    break
+        if chosen:
+            return [dict(pin=f"{src.id}@{track.offset_s + i / 4:.2f}s", track=track.id, level=round(values[i], 5)) for i in chosen]
+    return []
+
+
 def _curve(cache: Cache, root: Path, src: SourceTrack, kind: str) -> list[float] | None:
     path = root / src.media
     if not path.is_file():
         return None
     try:
         sha = src.sha256 or cache.file_fingerprint(path)
-        key = "signals-" + hashlib.sha256(f"{sha}:{kind}:4v2".encode()).hexdigest()[:16]
+        key = _signal_key(sha, kind)
         file = cache.root / f"{key}.json"
         try:
             return msgspec.json.decode(file.read_bytes(), type=list[float] | None)

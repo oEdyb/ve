@@ -148,12 +148,15 @@ class Transcript(msgspec.Struct):
     words: list[Word]
 
 
+def read_transcript(path: Path) -> list[WordTiming]:
+    try:
+        entries = msgspec.json.decode(path.read_bytes(), type=Transcript).words
+        if any(not 0 <= w.startSec <= w.endSec < float("inf") for w in entries):
+            raise ValueError
+        return [WordTiming(w.startSec, w.endSec, w.text, w.line) for w in entries]
+    except (OSError, ValueError, msgspec.DecodeError) as exc:
+        raise Refused(f"Invalid words file {path}", "Provide JSON with words containing startSec, endSec and text") from exc
+
+
 def read_words(doc: ProjectDoc) -> dict[str, list[WordTiming]]:
-    return {
-        key: [
-            WordTiming(w.startSec, w.endSec, w.text, w.line)
-            for w in msgspec.json.decode(Path(s.words_path).read_bytes(), type=Transcript).words
-        ]
-        for key, s in doc.sources.items()
-        if s.words_path
-    }
+    return {key: read_transcript(Path(s.words_path)) for key, s in doc.sources.items() if s.words_path}

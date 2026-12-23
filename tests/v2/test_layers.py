@@ -1,3 +1,5 @@
+import wave
+from array import array
 from pathlib import Path
 
 import pytest
@@ -168,3 +170,120 @@ def test_behind_front_order_stale_and_moving_matte(doc, tmp_path):
     assert part.getpixel((140, 100))[2] > 220
     assert part.getpixel((40, 100))[0] > 220
     assert part.getpixel((220, 100))[0] > 220
+
+
+def test_inset_keeps_screen_and_mirrors_camera(doc, tmp_path):
+    path = tmp_path / "cam.mkv"
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+        + ["color=red:s=320x180:d=1:r=30,drawbox=x=0:y=0:w=160:h=180:c=lime:t=fill", "-c:v", "ffv1", path]
+    )
+    screen = replace(doc.sources["c0"], group="c0")
+    cam = SourceTrack("c0.camera", "camera", str(path), duration_s=1, width=320, height=180, group="c0")
+    doc = replace(doc, sources={"c0": screen, "c0.camera": cam})
+    for name, x0, y0 in (("inset", 262, 142), ("inset-br", 262, 142), ("inset-bl", 8, 142), ("inset-tr", 262, 8), ("inset-tl", 8, 8)):
+        im = still(replace(doc, tracks=Tracks(layouts=(parse_op(f"layout k1 {name}"),))), tmp_path / f"{name}.png", start=20)
+        left, right = im.getpixel((x0 + 25, y0 + 25)), im.getpixel((x0 + 65, y0 + 25))
+        assert left[0] > 200 and left[1] < 60  # red was on the right
+        assert right[1] > 200 and right[0] < 60
+        assert im.getpixel((x0, y0))[2] > 150  # rounded corner shows the screen
+        assert im.getpixel((180, 150))[2] > 220
+    im = still(replace(doc, tracks=Tracks(layouts=(parse_op("layout k1 camera mirror=on"),))), tmp_path / "full.png", start=20)
+    assert im.getpixel((60, 90))[0] > 200 and im.getpixel((300, 90))[1] > 200
+
+
+def test_layout_zoom_crops_the_mirrored_camera(doc, tmp_path):
+    path = tmp_path / "cam.mkv"
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+        + ["color=red:s=320x180:d=1:r=30,drawbox=x=0:y=0:w=160:h=180:c=lime:t=fill", "-c:v", "ffv1", path]
+    )
+    screen = replace(doc.sources["c0"], group="c0")
+    cam = SourceTrack("c0.camera", "camera", str(path), duration_s=1, width=320, height=180, group="c0")
+    doc = replace(doc, sources={"c0": screen, "c0.camera": cam})
+    # Mirrored: red left, lime right. Zoom 2 at fx 0.25 shows only the red half, fx 0.75 only the lime half.
+    for name, spot in (("inset", (308, 168)), ("camera mirror=on", (180, 100))):
+        for fx, on, off in ((0.25, 0, 1), (0.75, 1, 0)):
+            tracks = Tracks(layouts=(parse_op(f"layout k1 {name} zoom=2 fx={fx}"),))
+            im = still(replace(doc, tracks=tracks), tmp_path / f"{name}{fx}.png", start=20)
+            for x in (spot[0] - 20, spot[0] + 20):
+                assert im.getpixel((x, spot[1]))[on] > 200 and im.getpixel((x, spot[1]))[off] < 60
+    with pytest.raises(Refused):
+        parse_op("layout k1 inset zoom=0.5")
+
+
+def test_system_sound_blends_over_cuts_and_speech_does_not(doc, tmp_path):
+    path = tmp_path / "tone.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=2", "-f", "lavfi", "-i", "sine=1330:d=2"]
+              + ["-filter_complex", "[0][1]concat=n=2:v=0:a=1", path])  # fmt: skip
+
+    def level(role: str, second: str, at: float) -> float:
+        sources = {"c0": replace(doc.sources["c0"], group="c0", duration_s=4)}
+        sources["c0." + role] = SourceTrack("c0." + role, role, str(path), duration_s=4, group="c0", audio=True)
+        cuts = (CutItem("k1", "c0", "0s", "1s"), CutItem("k2", "c0", second, second.replace("1s", "2s").replace("3s", "4s")))
+        wav = render(compile_timeline(replace(doc, sources=sources, cuts=cuts), {}), tmp_path / f"{role}{second}.wav", backend="ffmpeg")
+        with wave.open(str(wav)) as f:
+            f.setpos(round((at - 0.004) * 48000))
+            x = array("h", f.readframes(384))
+        return (sum(v * v for v in x) / len(x)) ** 0.5
+
+    steady = level("system", "3s", 0.5)
+    assert level("system", "3s", 1) == pytest.approx(steady, rel=0.15)  # two tones overlap at equal power
+    assert level("system", "1s", 1) < steady * 1.1  # uncut sound gets no bump
+    assert level("microphone", "3s", 1) < steady * 0.6  # speech keeps its short fade
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "insett",
+        "camera-mirror",
+        "screen zoom=2",
+        "split fx=0",
+        "split mirror=off",
+        "inset zoom=2s",
+        "camera zoom=nan",
+        "camera mirror=yes",
+        "inset fy=1.1",
+        "full fx=-1",
+    ],
+)
+def test_bad_layout(spec):
+    with pytest.raises(Refused):
+        parse_op(f"layout k1 {spec}")
+
+
+@pytest.mark.parametrize("height", [120, 240])
+def test_direct_camera_fit(doc, tmp_path, height):
+    from vedit.v2.core.scene import klippt_unsupported
+
+    path = tmp_path / "cam.mkv"
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=red:s=120x{height}:d=1:r=30,drawbox=x=0:y=0:w=60:h=ih:c=lime:t=fill",
+            "-c:v",
+            "ffv1",
+            path,
+        ]
+    )
+    cam = SourceTrack("cam", "camera", str(path), duration_s=1, width=120, height=height, group="a")
+    screen = replace(doc.sources["c0"], group="a")
+
+    def framed(spec, camera=cam):
+        return replace(doc, sources={"c0": screen, "cam": camera}, tracks=Tracks(layouts=(parse_op("layout k1 " + spec),)))
+
+    inset = framed("inset mirror=off")
+    im = still(inset, tmp_path / "proxy.png", proxy=True)
+    assert im.getpixel((135, 84))[1] > 200 and im.getpixel((171, 84))[0] > 200
+    assert any("inset" in r for r in klippt_unsupported(compile_timeline(inset, {})))
+    assert any("crop" in r for r in klippt_unsupported(compile_timeline(framed("full zoom=2"), {})))
+    with pytest.raises(Refused, match="crop"):
+        compile_timeline(framed("full zoom=61"), {})
+    for missing in (replace(inset, sources={"c0": screen}), framed("inset", replace(cam, height=0))):
+        assert still(missing, tmp_path / "missing.png").getpixel((308, 168))[2] > 220

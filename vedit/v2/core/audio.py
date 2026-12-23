@@ -1,0 +1,79 @@
+"""Plan absolute 48 kHz envelopes before selecting a preview range."""
+
+from fractions import Fraction
+
+import msgspec
+
+from .schema import SourceTrack
+from .timeline import CompiledTimeline, Shot, audio_sources
+
+RATE = 48000
+SYSTEM_BLEND_S = 0.5
+
+
+def sample_at(frame: float, fps_num: int, fps_den: int) -> int:
+    return round(Fraction(frame) * RATE * fps_den / fps_num)
+
+
+class SystemBlend(msgspec.Struct, frozen=True):
+    join: int
+    half: int
+
+
+class AudioSpan(msgspec.Struct, frozen=True):
+    shot: Shot
+    src: SourceTrack
+    origin: int
+    start: int
+    end: int
+    fade_in: int
+    fade_out: int
+    incoming: SystemBlend | None = None
+    outgoing: SystemBlend | None = None
+
+    def window(self, first: int, last: int) -> tuple[int, int, int, int] | None:
+        """Full envelope bounds and visible bounds, all on the same sample clock."""
+        lo = self.incoming.join - self.incoming.half if self.incoming else self.start
+        hi = self.outgoing.join + self.outgoing.half if self.outgoing else self.end
+        left, right = max(first, lo), min(last, hi)
+        return (lo, hi, left, right) if left < right else None
+
+    @property
+    def duration(self) -> int:
+        return self.end - self.start
+
+
+def audio_plan(t: CompiledTimeline) -> tuple[AudioSpan, ...]:
+    c = t.doc.canvas
+    spans: list[AudioSpan] = []
+    previous: list[int] = []
+    for shot in t.shots:
+        current: list[int] = []
+        anchor = sample_at(shot.start_frame, c.fps_num, c.fps_den)
+        for src in audio_sources(t, shot):
+            origin = anchor + round((src.offset_s - shot.start_s) * RATE / shot.speed)
+            start = max(origin, round(shot.audio_start_s * RATE))
+            end = min(origin + round(src.duration_s * RATE / shot.speed), round(shot.audio_end_s * RATE))
+            if end <= start:
+                continue
+            fade = min(RATE // 100, (end - start) // 4)
+            if src.role == "system":
+                current.append(len(spans))
+            spans.append(AudioSpan(shot, src, origin, start, end, fade, fade))
+        for i, j in zip(previous, current, strict=False):
+            a, b = spans[i], spans[j]
+            if a.end != b.start:
+                continue
+            delta = (a.shot.end_s - a.src.offset_s) - (b.shot.start_s - b.src.offset_s)
+            continuous = a.src.media == b.src.media and a.shot.speed == b.shot.speed and abs(delta) < 0.01
+            post = a.origin + round(a.src.duration_s * RATE / a.shot.speed) - a.end
+            half = min(round(SYSTEM_BLEND_S * RATE) // 2, a.duration // 8, b.duration // 8, post, b.start - b.origin)
+            if continuous:
+                spans[i] = msgspec.structs.replace(a, fade_out=0)
+                spans[j] = msgspec.structs.replace(b, fade_in=0)
+            elif half:
+                blend = SystemBlend(a.end, half)
+                spans[i] = msgspec.structs.replace(a, outgoing=blend, fade_out=2 * half)
+                spans[j] = msgspec.structs.replace(b, incoming=blend, fade_in=2 * half)
+        previous = current
+    return tuple(spans)

@@ -2,11 +2,12 @@
 
 from math import ceil
 
+from .audio import audio_plan
 from .ops import focus, gain_db, options, text_content, zoom_ease, zoom_follow
 from .schema import BackendUnavailable
 from .timeline import CompiledTimeline, audio_sources, audio_window
 
-LAYOUTS = {"split": "vertical-stack", "screen": "no-webcam"}
+KLIPPT_LAYOUTS = {"split": "vertical-stack", "screen": "no-webcam"}
 FALLBACK = "use --backend auto or --backend ffmpeg"
 
 
@@ -22,12 +23,21 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
     if t.doc.tracks.overlays or any(op.name == "place" for op, _, _ in t.pins):
         reasons.append("place overlays are unavailable on Linux")
     cuts = {s.id for s in t.shots}
+    if any(op.name in ("music", "sfx") and options(op.args).keys() & {"cue", "fade", "gain"} for op, _, _ in t.pins):
+        reasons.append("music or sfx processing requires FFmpeg")
     if any(op.name in ("text", "hook") and options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
         reasons.append("behind text/hook")
-    if any(op.name == "audio-fx" and (op.args[0] not in cuts or options(op.args)) for op, _, _ in t.pins):
+    if any(op.name == "audio-fx" and (op.args[0] not in cuts or options(op.args[2:])) for op, _, _ in t.pins):
         reasons.append("audio-fx gain")
     layout = _layout(t)
-    if layout not in LAYOUTS or any(op.name == "layout" and (lo or hi != t.frames) for op, lo, hi in t.pins):
+    layouts = [op for op, _, _ in t.pins if op.name == "layout"]
+    if layout.startswith("inset") or any(op.args[1].startswith("inset") for op in layouts):
+        reasons.append("webcam inset requires FFmpeg")
+    if any(float(options(op.args).get("zoom", "1")) > 1 or options(op.args).get("mirror") == "on" for op in layouts):
+        reasons.append("webcam crop or mirror requires FFmpeg")
+    if any(span.outgoing for span in audio_plan(t)):
+        reasons.append("system audio blend requires FFmpeg")
+    if layout not in KLIPPT_LAYOUTS or any(op.name == "layout" and (lo or hi != t.frames) for op, lo, hi in t.pins):
         reasons.append("unsupported or changing layout")
     if any(op.name == "cam" and op.args[1] not in ("camera", "full", "fullscreen", "emphasis") for op, _, _ in t.pins):
         reasons.append("unsupported cam mode")

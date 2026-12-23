@@ -17,7 +17,7 @@ from msgspec.structs import replace
 from .core.ops import versioned
 from .core.schema import ProjectDoc
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 KEY = re.compile("[0-9a-f]{12}")
 
 

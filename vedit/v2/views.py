@@ -1,3 +1,5 @@
+import math
+import re
 from argparse import Namespace
 from pathlib import Path
 
@@ -6,10 +8,11 @@ import msgspec
 from . import comments, inspect
 from .core.comments import Comment
 from .core.map import timeline_map
-from .core.ops import ARITY, FIELDS
+from .core.ops import ARITY, FIELDS, LAYOUTS
 from .core.schema import Refused
 from .core.timeline import CompiledTimeline, WordTiming
-from .signals import analyze_timeline
+from .core.unused import filter_duration, search_unused, target_gaps, unused_gaps
+from .signals import analyze_timeline, cached_loud_peaks
 
 
 def span(t: CompiledTimeline, value: str) -> tuple[float, float]:
@@ -23,6 +26,21 @@ def span(t: CompiledTimeline, value: str) -> tuple[float, float]:
 
 def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]], root: Path) -> dict[str, object]:
     d = t.doc
+    if args.mode == "unused":
+        minimum = "2s" if args.min is None else args.min
+        if not re.fullmatch(r"\d+(?:\.\d+)?s?", minimum) or not math.isfinite(float(minimum.removesuffix("s"))):
+            raise Refused("Invalid minimum duration", "ve show unused --min 2s")
+        limit = 20 if args.limit is None else args.limit
+        if not 1 <= limit <= 200:
+            raise Refused("Expected limit 1..200", "ve show unused --help")
+        gaps = target_gaps(t, unused_gaps(t, 0)[0], args.target)
+        eligible, below = filter_duration(gaps, float(minimum.removesuffix("s")))
+        detail = len(eligible) == 1 and bool(args.target and ("@" in args.target or args.target.startswith("j")))
+        rows = search_unused(eligible, words, args.search, phrases=detail, limit=limit)
+        for row in rows[:limit]:
+            row["peaks"] = cached_loud_peaks(root, d.sources[row["source"]], row["start_s"], row["end_s"], tracks=tuple(d.sources.values()))
+        total_s = sum(r["end_s"] - r["start_s"] for r in rows)
+        return dict(gaps=rows[:limit], total=len(rows), total_s=round(total_s, 6), below_min=below, truncated=len(rows) > limit)
     lo, hi = span(t, args.span) if args.span else (0, float("inf"))
     limit = max(0, min(100 if args.limit is None else args.limit, 500))
     pins = [
@@ -36,8 +54,18 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             return timeline_map(t, limit, analyze_timeline(t, root))
         case "schema":
             return dict(
+                layouts=LAYOUTS,
+                framing="layout PIN NAME zoom=2 fx=0.5 fy=0.5 mirror=on|off frames the webcam (mirror defaults on for insets). The zoom op frames the screen.",
                 operations=list(ARITY) + list(FIELDS),
+                keep="keep START END [after=kN | before=kN]",
+                skip="skip CUT LAST_KEPT NEXT_KEPT retains both endpoint words and removes the middle.",
                 examples=[
+                    "words c0 words.json",
+                    "keep c0@3s c0@5s after=k1",
+                    "skip k1 c0@2s c0@3s",
+                    "skip k1 c0.2> c0.5<",
+                    "music k1 song.wav to=k2 cue=22.65s fade=2.5s,1.5s gain=-31dB",
+                    "sfx 0s hit.wav dur=1s cue=0s fade=0.1s gain=-6",
                     "keep c0@1s c0@2s speed=1.5",
                     "edge k1 end c0@f30",
                     "drop k1",
@@ -103,11 +131,12 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
 
 
 def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Comment | None = None) -> dict[str, object]:
+    if args.mode == "source":
+        return inspect.look_source(t, args.target or "", folder)
     if args.mode == "storyboard":
         return dict(path=str(inspect.storyboard(t, folder)))
     if args.mode == "joins":
-        joins = inspect.listen_joins(t, folder)
-        return dict(joins=joins[:100], total=len(joins), truncated=len(joins) > 100, reel=str(folder / "joins-reel.wav"))
+        return inspect.listen_joins(t, folder / "joins", args.target)
     target = args.target
     if not target:
         raise Refused("Missing target", "ve look at 1s")

@@ -3,15 +3,10 @@ from fractions import Fraction
 
 import msgspec
 
-from .ops import FIELDS, options, split_range, versioned
+from .ops import FIELDS, fades, options, split_range, versioned
+from .ops import WordTiming as WordTiming
+from .ops import seconds as seconds
 from .schema import Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
-
-
-class WordTiming(msgspec.Struct, frozen=True):
-    start_s: float
-    end_s: float
-    text: str = ""
-    line: int = 1
 
 
 class Shot(msgspec.Struct, frozen=True):
@@ -62,30 +57,10 @@ class CompiledTimeline(msgspec.Struct, frozen=True):
         return tracks
 
 
-def seconds(pin: str, source: str, words: dict[str, list[WordTiming]], fps: float, end: bool = False) -> float:
-    kind = parse_pin(pin).kind
-    if kind == "frame":
-        return int(pin[1:]) / fps
-    if kind == "time":
-        return float(pin[:-1])
-    if kind == "source":
-        name, t = pin.split("@")
-        if name not in (source, "screen"):
-            raise KeyError(name)
-        return seconds(t, source, words, fps, end)
-    if kind == "range":
-        return seconds(split_range(pin)[int(end)], source, words, fps, end)
-    if kind == "line":
-        line = [w for w in words[source] if w.line == int(pin[1:])]
-        return line[-1].end_s if end else line[0].start_s
-    name, num = pin.rstrip("<>").split(".")
-    if name != source:
-        raise KeyError(name)
-    w = words[name][int(num)]
-    return w.end_s if pin.endswith(">") or (end and not pin.endswith("<")) else w.start_s
-
-
 def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], end: bool = False) -> int:
+    for shot in t.shots:
+        if shot.id == pin:
+            return shot.end_frame if end else shot.start_frame
     if parse_pin(pin).kind in ("time", "frame"):
         return round(seconds(pin, "", words, t.fps) * t.fps)
     if parse_pin(pin).kind == "range":
@@ -107,7 +82,9 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
     raise Refused(f"Unresolved {pin}", "ve show cuts")
 
 
-def compile_timeline(doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None) -> CompiledTimeline:
+def compile_timeline(
+    doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_audio: frozenset[str] = frozenset()
+) -> CompiledTimeline:
     doc = versioned(doc, version)
     shots: list[Shot] = []
     findings: list[Finding] = []
@@ -166,6 +143,9 @@ def compile_timeline(doc: ProjectDoc, words: dict[str, list[WordTiming]], versio
             shots[i] = msgspec.structs.replace(prev, audio_end_s=min(prev.audio_end_s, nxt.audio_start_s))
         elif has_trail:
             shots[i + 1] = msgspec.structs.replace(nxt, audio_start_s=max(nxt.audio_start_s, prev.audio_end_s))
+    for shot in shots:
+        if round(shot.audio_end_s * 48000) <= round(shot.audio_start_s * 48000):
+            raise Refused(f"{shot.id}: empty audio window", "Check lead and trail on adjacent cuts")
     t = CompiledTimeline(doc, tuple(shots), (), ())
     for field in sorted(set(FIELDS.values())):
         ops: tuple[Op, ...] = getattr(doc.tracks, field)
@@ -174,6 +154,7 @@ def compile_timeline(doc: ProjectDoc, words: dict[str, list[WordTiming]], versio
                 asset = doc.assets.get(op.args[1])
                 if (asset.path if asset else op.args[1]).lower().endswith((".html", ".htm")):
                     findings.append(Finding("HTML_UNRASTERIZED", "hard", op.id, "Rasterize HTML first", "ve run html --help"))
+            opts = options(op.args)
             target = op.args[0]
             shot = next((s for s in shots if s.id == target), None)
             try:
@@ -185,16 +166,30 @@ def compile_timeline(doc: ProjectDoc, words: dict[str, list[WordTiming]], versio
                         hi = resolve(t, target, words, True)
                     else:
                         hi = at if op.name in ("layout", "audio-fx") else min(at, lo + round((2.5 if op.name == "hook" else 2) * t.fps))
-                opts = options(op.args)
                 if "to" in opts:
                     hi = resolve(t, opts["to"], words, True)
                 if "dur" in opts:
                     hi = min(at, lo + round(float(opts["dur"][:-1]) * t.fps))
                 if not 0 <= lo < hi <= at:
                     raise ValueError
-                pins.append((op, lo, hi))
-            except ValueError:
+                if op.name in ("music", "sfx") and sum(fades(opts)) > (hi - lo) / t.fps + 1e-9:
+                    raise Refused("Fades exceed track duration", "Shorten fade= or extend the track")
+            except ValueError as exc:
+                if op.name in ("music", "sfx") and op.id not in new_audio:
+                    reason = str(exc) or "Invalid track span"
+                    findings.append(Finding("PIN_DRIFT", "hard", op.id, reason, f've do "remove {op.id}"'))
+                    continue
+                if "to" in opts or op.name in ("music", "sfx"):
+                    if isinstance(exc, Refused):
+                        raise
+                    raise Refused("Invalid track span", "ve show cuts") from exc
                 findings.append(Finding("PIN_DRIFT", "hard", target, "Unresolved track target", "ve show tracks"))
+                continue
+            if op.name == "layout" and "zoom" in opts:
+                cameras = (src for s in shots if s.start_frame < hi and s.end_frame > lo for src in t.tracks(s) if src.role == "camera")
+                if any(src.width and src.height and min(src.width, src.height) < 2 * float(opts["zoom"]) for src in cameras):
+                    raise Refused("Webcam crop smaller than two pixels", "Reduce layout zoom")
+            pins.append((op, lo, hi))
     return CompiledTimeline(
         doc,
         t.shots,

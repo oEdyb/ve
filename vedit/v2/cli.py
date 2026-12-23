@@ -20,8 +20,8 @@ from .core.ops import apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
 from .core.swarm import check_merge, check_scope, integrate, items
-from .core.timeline import compile_timeline
-from .ingest import ingest_handoff, ingest_media, read_words
+from .core.timeline import WordTiming, compile_timeline
+from .ingest import ingest_handoff, ingest_media, read_transcript, read_words
 from .probe import grid, probe
 from .render import render
 from .snapshot import comment_snapshot
@@ -30,8 +30,11 @@ from .tools.registry import Result, ToolCtx, discover
 from .views import inspect_view, show
 
 
-def success(doc: ProjectDoc, data: object, version: str | None = None, extra: tuple[Finding, ...] = ()) -> dict[str, object]:
-    t = compile_timeline(doc, read_words(doc), version)
+def success(
+    doc: ProjectDoc, data: object, version: str | None = None, extra: tuple[Finding, ...] = (), *, new_audio: frozenset[str] = frozenset()
+) -> dict[str, object]:
+    current = versioned(doc, version)
+    t = compile_timeline(current, read_words(current), new_audio=new_audio)
     missing = [
         Finding("MISSING_SOURCE", "hard", s.id, s.media, "ve show status") for s in doc.sources.values() if not Path(s.media).is_file()
     ]
@@ -78,8 +81,17 @@ def edit(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
 
 def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: tuple[Finding, ...] = ()) -> dict[str, object]:
     alt: str | None = getattr(args, "alt", None)
-    ops = tuple(replace(o, by=args.by or o.by) for o in result.ops)
-    words = read_words(doc)
+
+    attached: dict[str, list[WordTiming]] = {}
+
+    def prepare(o: Op) -> Op:
+        if o.name == "words":
+            path = (root / o.args[1]).resolve()
+            attached[o.args[0]] = read_transcript(path)
+            o = replace(o, args=(o.args[0], str(path)))
+        return replace(o, by=args.by or o.by)
+
+    ops = tuple(map(prepare, result.ops))
     data = result.data.copy()
     if args.rev is not None and args.rev != doc.rev:
         try:
@@ -87,7 +99,7 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             base = versioned(load(root, args.rev), alt)
         except Refused as e:
             raise Conflict(f"Unavailable revision {args.rev}", "ve show status") from e
-        check_merge(base, head, ops, result.assets, words)
+        check_merge(base, head, ops, result.assets, read_words(head))
         data["merged_from"] = args.rev
     else:
         head = versioned(doc, alt)
@@ -96,11 +108,19 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             raise Refused("Out of scope: branch operation", "ve do --help")
         if alt or len(ops) != 1:
             raise Refused("Use a standalone branch operation on main", "ve do --help")
-        updated, changes = integrate(doc, ops[0], words)
+        updated, changes = integrate(doc, ops[0], read_words(doc))
     else:
-        updated, changes = apply_ops(head, ops, alt + ":" if alt else "")
+        updated, changes = apply_ops(
+            head, ops, alt + ":" if alt else "", words={**read_words(head), **attached} if any(o.name == "skip" for o in ops) else None
+        )
     if args.scope:
+        words = read_words(head)
         check_scope(args.scope, ops, compile_timeline(head, words), compile_timeline(updated, words), words, result.assets)
+    existing = {c.id for c in head.cuts} | items(head).keys()
+    created = [key for key in [*(c.id for c in updated.cuts), *items(updated)] if key not in existing]
+    data["created"] = created[:100]
+    if len(created) > 100:
+        data["created_total"] = len(created)
     if alt and not changes:
         updated = doc
     elif alt:
@@ -117,7 +137,8 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             updated, assets={**doc.assets, **result.assets}, state=transition(doc.state, "edit"), rev=doc.rev + 1, parent_rev=None
         )
     data.update(changes=changes[:100], changes_total=len(changes))
-    response = preview(doc, updated, data, args, issues)
+    new_audio: frozenset[str] = frozenset(created) if any(o.name in ("music", "sfx") for o in ops) else frozenset()
+    response = preview(doc, updated, data, args, issues, new_audio=new_audio)
     if updated != doc and not args.dry:
         counts = Counter(changes)
         if asset_count:
@@ -142,12 +163,18 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
 
 
 def preview(
-    doc: ProjectDoc, updated: ProjectDoc, data: dict[str, object], args: Namespace, extra: tuple[Finding, ...] = ()
+    doc: ProjectDoc,
+    updated: ProjectDoc,
+    data: dict[str, object],
+    args: Namespace,
+    extra: tuple[Finding, ...] = (),
+    *,
+    new_audio: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     data["dry"] = args.dry
     if args.dry:
         data["would_rev"] = updated.rev
-    result = success(updated, data, getattr(args, "alt", None), extra)
+    result = success(updated, data, getattr(args, "alt", None), extra, new_audio=new_audio)
     if args.dry:
         result.update(rev=doc.rev, state=doc.state)
     return result
@@ -169,7 +196,7 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
             raise Refused(f"Missing required parameter {key}", "ve tools")
     result = tool.run(ToolCtx(root, args.dry, doc, compile_timeline(doc, read_words(doc))), params)
     if not isinstance(result, Result):
-        return preview(doc, doc, dict(result=result), args, tuple(issues))
+        return preview(doc, doc, dict(result=result, created=[]), args, tuple(issues))
     ops = tuple(replace(parse_op(shlex.join([o.name, *o.args])), by=o.by) for o in result.ops)
     return write(root, doc, args, Result(result.data, ops, result.assets), tuple(issues))
 
@@ -303,8 +330,9 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     comment = None
     if verb == "look" and args.mode == "at" and ID.fullmatch(args.target or ""):
         comment = _select_comment(root, args, args.target)
-    words = read_words(doc)
-    t = compile_timeline(doc, words, args.alt)
+    current = versioned(doc, args.alt)
+    words = read_words(current)
+    t = compile_timeline(current, words)
     if verb == "show":
         data = show(t, args, words, root)
         extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()
@@ -358,13 +386,22 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     )
     if out.suffix.lower() != (".otio" if otio else ".mp4"):
         raise Refused("Unexpected output extension", "ve render --help")
+    result: dict[str, object] = dict(path=str(out))
     if otio:
         atomic(out, to_otio(t, t.findings))
     else:
-        render(t, out, getattr(args, "proxy", False), getattr(args, "codec", "h264"), getattr(args, "backend", "auto"))
+        render(
+            t,
+            out,
+            getattr(args, "proxy", False),
+            getattr(args, "codec", "h264"),
+            getattr(args, "backend", "auto"),
+            project_dir=root,
+            on_chunks=lambda counts: result.update(chunks=counts),
+        )
         if verb == "render":
             atomic(root / ".ve/last_render.json", dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy))
-    return success(doc, dict(path=str(out)), args.alt)
+    return success(doc, result, args.alt)
 
 
 def main() -> int:

@@ -3,10 +3,12 @@ import re
 import shlex
 from collections.abc import Sequence
 
+import msgspec
 from msgspec.structs import replace
 
 from .schema import RANGE, AcceptedFinding, CutItem, Op, ProjectDoc, Refused, VersionPatch, parse_pin, transition
 
+LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
 FIELDS = {
     "place": "overlays",
     "layout": "layouts",
@@ -20,7 +22,9 @@ FIELDS = {
 }
 PREFIX = dict(zip(FIELDS.values(), ("ov", "l", "z", "cam", "t", "t", "sfx", "music", "afx"), strict=True))
 ARITY = {
+    "words": (2, 2),
     "keep": (1, 2),
+    "skip": (3, 3),
     "drop": (1, 1),
     "edge": (3, 3),
     "pace": (1, 1),
@@ -53,7 +57,26 @@ def options(args: tuple[str, ...]) -> dict[str, str]:
     return dict(
         a.split("=", 1)
         for a in args
-        if a.startswith(("dur=", "to=", "lead=", "trail=", "speed=", "fx=", "fy=", "follow=", "ease=", "depth=", "matte="))
+        if a.startswith(
+            (
+                "cue=",
+                "fade=",
+                "dur=",
+                "to=",
+                "lead=",
+                "trail=",
+                "speed=",
+                "fx=",
+                "fy=",
+                "follow=",
+                "ease=",
+                "depth=",
+                "matte=",
+                "zoom=",
+                "mirror=",
+            )
+        )
+        or a.startswith("gain=")
     )
 
 
@@ -78,6 +101,13 @@ def gain_db(op: Op) -> float:
     return float(op.args[1][5:].removesuffix("dB"))
 
 
+def fades(opts: dict[str, str]) -> tuple[float, float]:
+    values = opts.get("fade", "0s").split(",")
+    if len(values) > 2 or any(parse_pin(x).kind != "time" or not math.isfinite(float(x[:-1])) for x in values):
+        raise Refused("Invalid fade", HELP)
+    return float(values[0][:-1]), float(values[-1][:-1])
+
+
 def parse_op(line: str) -> Op:
     try:
         parts = shlex.split(line)
@@ -87,13 +117,26 @@ def parse_op(line: str) -> Op:
         raise Refused(f"Unknown operation {line}", HELP)
     name, *args = parts
     flags = ("speed=", "lead=", "trail=") if name in ("keep", "pace", "edge") else ("dur=", "to=") if name in FIELDS else ()
+    if name == "keep":
+        flags += ("after=", "before=")
+    if name in ("music", "sfx"):
+        flags += ("gain=", "cue=", "fade=")
     if name == "zoom":
         flags += ("fx=", "fy=", "follow=", "ease=")
     if name in ("text", "place", "hook"):
         flags += ("depth=", "matte=")
+    if name == "layout":
+        flags += ("zoom=", "fx=", "fy=", "mirror=")
     params = [x for x in args if x.startswith(flags)]
     args = [x for x in args if not x.startswith(flags)]
     opts = options(tuple(params))
+    if name == "keep":
+        for x in params:
+            if x.startswith(("after=", "before=")):
+                side, anchor = x.split("=", 1)
+                opts[side] = anchor
+        if "after" in opts and "before" in opts:
+            raise Refused("Choose either before= or after=", HELP)
     if name == "keep" and len(args) == 3:
         source_name(args[1])
         if args[0] == source_name(args[1]):
@@ -107,6 +150,11 @@ def parse_op(line: str) -> Op:
     lo, hi = ARITY.get(name, (2, 100 if name in ("text", "hook") else 2))
     if not lo <= len(args) <= hi or len(opts) != len(params) or ("dur" in opts and "to" in opts) or (name == "pace" and not params):
         raise Refused(f"Wrong arguments for {name}", HELP)
+    if name == "layout":
+        if args[1] not in LAYOUTS:
+            raise Refused(f"Unknown layout {args[1]}", HELP)
+        if args[1] in ("screen", "split") and opts.keys() & {"zoom", "fx", "fy", "mirror"}:
+            raise Refused("Camera framing requires camera, full or inset", HELP)
     if name in FIELDS and not re.fullmatch(r"(?:[\w-]+:)?k\d+", args[0]):
         parse_pin(args[0])
     if name == "keep":
@@ -117,14 +165,27 @@ def parse_op(line: str) -> Op:
             args = list(split_range(args[0]))
         if source_name(args[0]) != source_name(args[1]):
             raise Refused("Mixed source clocks", HELP)
+    if name == "skip":
+        source_name(args[1])
+        source_name(args[2])
     if name == "edge":
         source_name(args[2])
     if name in ("version", "promote", "merge") and not all(re.fullmatch(r"[\w-]+", arg) for arg in args):
         raise Refused("Invalid version", HELP)
     try:
         for k, v in opts.items():
+            if k in ("before", "after"):
+                continue
             if k in ("depth", "matte"):
                 if not v or (k == "depth" and v not in ("front", "behind")):
+                    raise ValueError
+                continue
+            if k == "mirror":
+                if v not in ("on", "off"):
+                    raise ValueError
+                continue
+            if k == "zoom":
+                if not math.isfinite(float(v)) or float(v) < 1:
                     raise ValueError
                 continue
             if k == "follow":
@@ -140,9 +201,17 @@ def parse_op(line: str) -> Op:
                     raise ValueError
                 continue
             if k == "to":
-                parse_pin(v)
+                if not re.fullmatch(r"(?:[\w-]+:)?k\d+", v):
+                    parse_pin(v)
                 continue
-            if k == "dur" and parse_pin(v).kind != "time":
+            if k == "fade":
+                fades(opts)
+                continue
+            if k == "gain":
+                if not math.isfinite(float(v.removesuffix("dB"))):
+                    raise ValueError
+                continue
+            if k in ("cue", "dur") and parse_pin(v).kind != "time":
                 raise ValueError
             n = float(v.removesuffix("s"))
             if not math.isfinite(n) or n < 0 or (not n and k in ("speed", "dur")):
@@ -164,11 +233,45 @@ def split_range(pin: str) -> tuple[str, str]:
     raise Refused("Invalid range", HELP)
 
 
-def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False) -> ProjectDoc:
+class WordTiming(msgspec.Struct, frozen=True):
+    start_s: float
+    end_s: float
+    text: str = ""
+    line: int = 1
+
+
+def seconds(pin: str, source: str, words: dict[str, list[WordTiming]], fps: float, end: bool = False) -> float:
+    kind = parse_pin(pin).kind
+    if kind == "frame":
+        return int(pin[1:]) / fps
+    if kind == "time":
+        return float(pin[:-1])
+    if kind == "source":
+        name, t = pin.split("@")
+        if name not in (source, "screen"):
+            raise KeyError(name)
+        return seconds(t, source, words, fps, end)
+    if kind == "range":
+        return seconds(split_range(pin)[int(end)], source, words, fps, end)
+    if kind == "line":
+        line = [w for w in words[source] if w.line == int(pin[1:])]
+        return line[-1].end_s if end else line[0].start_s
+    name, num = pin.rstrip("<>").split(".")
+    if name != source:
+        raise KeyError(name)
+    w = words[name][int(num)]
+    return w.end_s if pin.endswith(">") or (end and not pin.endswith("<")) else w.start_s
+
+
+def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: dict[str, list[WordTiming]] | None = None) -> ProjectDoc:
     name, a = op.name, op.args
     key = a[0]
     if name in ("merge", "promote"):
         raise Refused("Use a standalone branch operation", HELP)
+    if name == "words":
+        if key not in doc.sources:
+            raise Refused(f"Unknown source {key}", "ve show status")
+        return replace(doc, sources={**doc.sources, key: replace(doc.sources[key], words_path=a[1])})
     if name == "version":
         if key == "main":
             raise Refused("Reserved version name: main", "ve do --help")
@@ -201,22 +304,76 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False) -> Proj
         )
     cuts = list(doc.cuts)
     timing = {dict(speed="speed", lead="audio_lead_s", trail="audio_trail_s")[k]: float(v.removesuffix("s")) for k, v in options(a).items()}
+
+    def next_cut_number() -> int:
+        num = doc.counters.get(ns + "k", 1) if ns else doc.next_id
+        while any(c.id == f"{ns}k{num}" for c in doc.cuts):
+            num += 1
+        return num
+
     if name == "keep":
         source = source_name(key)
         if source not in doc.sources:
             raise Refused(f"Unknown source {source}", "ve show status")
+        pos = len(cuts)
+        for arg in a[2:]:
+            if arg.startswith(("before=", "after=")):
+                side, anchor = arg.split("=", 1)
+                index = next((i for i, c in enumerate(cuts) if c.id == anchor), None)
+                if index is None:
+                    raise Refused(f"Unknown cut {anchor}", "ve show cuts")
+                pos = index + int(side == "after")
         if not replaying and any(c.id.startswith(ns) and (c.source, c.start, c.end) == (source, key, a[1]) for c in cuts):
             return doc
-        num = doc.counters.get(ns + "k", 1) if ns else doc.next_id
-        while any(c.id == f"{ns}k{num}" for c in cuts):
-            num += 1
+        num = next_cut_number()
         cut = replace(CutItem(f"{ns}k{num}", source, key, a[1], by=op.by), **timing)
-        return replace(doc, cuts=(*cuts, cut), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1})
+        cuts.insert(pos, cut)
+        return replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1})
     index = next((i for i, c in enumerate(cuts) if c.id == key), None)
     if index is None:
         raise Refused("Unknown cut", "ve show cuts")
     cut = cuts.pop(index)
     cut = replace(cut, by=op.by or cut.by)
+    if name == "skip":
+        src = doc.sources[cut.source]
+        fps = src.fps_num / src.fps_den or doc.canvas.fps
+        if any(source_name(pin) != cut.source for pin in a[1:]):
+            raise Refused("Wrong skip source", "ve show cuts")
+        try:
+            bounds = [
+                round(seconds(pin, cut.source, words or {}, fps, end) * fps)
+                for pin, end in ((cut.start, False), (a[1], True), (a[2], False), (cut.end, True))
+            ]
+            if not bounds[0] < bounds[1] < bounds[2] < bounds[3]:
+                raise Refused("Skip must be strictly inside the cut", "ve show cuts")
+        except (KeyError, IndexError) as exc:
+            # Stored branch patches were validated at write time, before replay without transcripts.
+            if words is not None or not (ns or replaying):
+                raise Refused("Unresolved skip pin", "ve show words") from exc
+        num = next_cut_number()
+        right = replace(cut, id=f"{ns}k{num}", start=a[2], audio_lead_s=0.0)
+        cuts[index:index] = [replace(cut, end=a[1], audio_trail_s=0.0), right]
+        updated = replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1})
+        lanes: dict[str, tuple[Op, ...]] = {}
+        for field in set(FIELDS.values()):
+            entries: tuple[Op, ...] = getattr(doc.tracks, field)
+            lane: list[Op] = []
+            for item in entries:
+                args = item.args
+                opts = options(args)
+                if opts.get("to") == key:
+                    args = tuple(f"to={right.id}" if x == f"to={key}" else x for x in args)
+                elif args[0] == key and not opts.keys() & {"dur", "to"}:
+                    if item.name in ("text", "place", "zoom", "layout", "cam"):
+                        args = (*args, f"to={right.id}")
+                    elif item.name == "audio-fx":
+                        # A split must never consume a branch-local track counter.
+                        lane.append(item)
+                        lane.append(replace(item, id=f"{item.id}:{right.id}", args=(right.id, *args[1:])))
+                        continue
+                lane.append(replace(item, args=args) if args != item.args else item)
+            lanes[field] = tuple(lane)
+        return replace(updated, tracks=replace(doc.tracks, **lanes))
     if name == "edge":
         if a[1] not in ("start", "end") or source_name(a[2]) != cut.source:
             raise Refused("Invalid edge or source", "ve show cuts")
@@ -230,11 +387,13 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False) -> Proj
     return replace(doc, cuts=tuple(cuts))
 
 
-def apply_ops(doc: ProjectDoc, ops: Sequence[Op], namespace: str = "") -> tuple[ProjectDoc, list[str]]:
+def apply_ops(
+    doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
+) -> tuple[ProjectDoc, list[str]]:
     current = doc
     changes: list[str] = []
     for op in ops:
-        updated = _apply(current, op, namespace)
+        updated = _apply(current, op, namespace, words=words)
         if updated != current:
             changes.append(op.name)
         current = updated
@@ -257,6 +416,12 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc) -> ProjectDoc:
 
     for op in doc.versions[name].ops:
         key, *rest = op.args
+        if op.name == "keep":
+            for i, arg in enumerate(rest):
+                if arg.startswith(("before=", "after=")):
+                    side, anchor = arg.split("=", 1)
+                    rest[i] = f"{side}={ids.get(anchor, anchor)}"
+        rest = ["to=" + ids.get(x[3:], x[3:]) if x.startswith("to=") else x for x in rest]
         mapped = replace(op, args=(ids.get(key, key), *rest))
         previous = branch
         branch = _apply(branch, op, name + ":")
@@ -265,8 +430,13 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc) -> ProjectDoc:
         # The branch already deduplicated its own writes. A matching main
         # item must not become the target of a later branch-local removal.
         main = _apply(main, mapped, "", replaying=True)
-        if op.name == "keep":
-            ids[branch.cuts[-1].id] = main.cuts[-1].id
+        if op.name in ("keep", "skip"):
+            right = f"{name}:k{branch.counters[name + ':k'] - 1}"
+            ids[right] = f"k{main.next_id - 1}"
+            if op.name == "skip":
+                for fx in branch.tracks.audio_fx:
+                    if fx.args[0] == right:
+                        ids[fx.id] = next(item.id for item in main.tracks.audio_fx if item.args[0] == ids[right])
         elif op.name in FIELDS:
             field = FIELDS[op.name]
             ids[getattr(branch.tracks, field)[-1].id] = getattr(main.tracks, field)[-1].id

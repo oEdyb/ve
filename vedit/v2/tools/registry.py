@@ -1,9 +1,10 @@
+import math
 import runpy
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from vedit.v2.core.schema import AssetItem, Finding, Op, ProjectDoc
+from vedit.v2.core.schema import AssetItem, Finding, Op, ProjectDoc, Refused
 from vedit.v2.core.timeline import CompiledTimeline
 
 
@@ -57,3 +58,13 @@ def discover(root: Path, trust: bool = False, findings: list[Finding] | None = N
 
 def valid_param(value: object) -> bool:
     return isinstance(value, ParamSpec)
+
+
+def number(params: dict[str, str], key: str, default: float) -> float:
+    try:
+        value = float(params.get(key, default))
+        if math.isfinite(value):
+            return value
+    except ValueError:
+        pass
+    raise Refused(f"Expected finite number for {key}", "ve tools")

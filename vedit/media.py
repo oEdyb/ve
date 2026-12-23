@@ -48,9 +48,12 @@ def run(
     timeout: float = TIMEOUT_S,
     cwd: Path | None = None,
     need: gpu.Need | None = None,
+    nice: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
+    if nice and os.name == "posix" and shutil.which("nice"):
+        argv = ["nice", "-n", "19", *argv]
     with gpu.lease(wanted) if wanted else nullcontext():
         done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout, cwd=cwd, env=tool_env())
     if done.returncode:

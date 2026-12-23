@@ -28,11 +28,16 @@ def parse() -> argparse.Namespace:
     init.add_argument("--clean", action="store_true")
     show = verbs.add_parser("show")
     show.add_argument(
-        "mode", nargs="?", default="status", choices=["comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"]
+        "mode",
+        nargs="?",
+        default="status",
+        choices=["unused", "comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"],
     )
     show.add_argument("target", nargs="?")
+    show.add_argument("--min", help="Minimum unused gap duration (default 2s)")
+    show.add_argument("--search", help="Find a phrase in unused footage")
     show.add_argument("--span")
-    show.add_argument("--limit", type=int)
+    show.add_argument("--limit", type=int, help="Maximum rows to return")
     show.add_argument("--rev", type=int)
     comment = verbs.add_parser("comment")
     modes = comment.add_subparsers(dest="mode", required=True)
@@ -52,7 +57,7 @@ def parse() -> argparse.Namespace:
         if mode == "resolve":
             subcommand.add_argument("text", nargs="?", default="", help="Optional resolution note")
     edit = verbs.add_parser("do")
-    edit.add_argument("ops", nargs="*")
+    edit.add_argument("ops", nargs="*", help="Quoted operations, one per argument (see ve show schema)")
     log = verbs.add_parser("log")
     log.add_argument("--limit", type=int, default=20, help="Entries per page (1–200, default 20)")
     log.add_argument("--before", type=int, help="Only revisions older than N")
@@ -77,11 +82,11 @@ def parse() -> argparse.Namespace:
         p.add_argument("--rev", type=int)
         p.add_argument("--merge", action="store_true")
     look = verbs.add_parser("look")
-    look.add_argument("mode", choices=["storyboard", "join", "at", "strip", "span", "clip", "wave"])
+    look.add_argument("mode", choices=["source", "storyboard", "join", "at", "strip", "span", "clip", "wave"])
     listen = verbs.add_parser("listen")
     listen.add_argument("mode", choices=["joins", "at"])
-    for p in (look, listen):
-        p.add_argument("target", nargs="?")
+    look.add_argument("target", nargs="?")
+    listen.add_argument("target", nargs="?", help="joins accepts jN or N, omit for all joins. at takes a timeline span")
     check = verbs.add_parser("check")
     check.add_argument("--final", action="store_true")
     play = verbs.add_parser("play")
@@ -112,6 +117,10 @@ def parse() -> argparse.Namespace:
     if hasattr(args, "msg"):
         args.msg = clean_msg(args.msg)
     if args.verb == "show":
+        if args.mode != "unused" and (args.min is not None or args.search is not None):
+            raise Refused("--min and --search require unused", "ve show unused --help")
+        if args.mode == "unused" and args.span is not None:
+            raise Refused("Use a source range instead of --span", "ve show unused c0@1s-3s")
         if args.rev is not None and args.mode != "comments":
             raise Refused("--rev is only supported with ve show comments", "ve show comments --rev N")
         if args.span is not None and args.mode == "comments":

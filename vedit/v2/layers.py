@@ -2,7 +2,8 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from .core.ops import options, text_content
+from .core.audio import sample_at
+from .core.ops import fades, options, text_content
 from .core.schema import BackendUnavailable, Op, Refused
 from .core.timeline import CompiledTimeline, Shot, span_fingerprint
 
@@ -18,17 +19,34 @@ def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[S
 
 
 def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int) -> str:
+    c = t.doc.canvas
+    first, last = (sample_at(f, c.fps_num, c.fps_den) for f in (start, stop))
     labels = ["[audio]"]
     for op, lo, hi in t.pins:
         if op.name not in ("music", "sfx") or hi <= start or lo >= stop:
             continue
         name = op.args[1]
         path = t.doc.assets[name].path if name in t.doc.assets else name
-        offset = max(0, (start - lo) / t.fps)
-        delay = round(max(0, (lo - start) / t.fps) * 48000)
-        args.extend(["-ss", str(offset), "-t", str((min(hi, stop) - max(lo, start)) / t.fps), "-i", path])
+        opts = options(op.args)
+        cue = float(opts.get("cue", "0s")[:-1])
+        begin, end = (sample_at(f, c.fps_num, c.fps_den) for f in (lo, hi))
+        elapsed = max(0, first - begin)
+        delay = max(0, begin - first)
+        length = min(last, end) - max(first, begin)
+        total = end - begin
+        args.extend(["-ss", str(cue + elapsed / 48000), "-t", str(length / 48000 + 0.05), "-i", path])
         label = f"[effect{index}]"
-        filters.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,adelay={delay}S:all=1{label}")
+        gain = float(opts.get("gain", "0").removesuffix("dB"))
+        chain = ["aresample=48000", "aformat=channel_layouts=stereo", f"atrim=end_sample={length}", f"volume={gain}dB"]
+        # afade reads sample positions from PTS. Restore track time before fading.
+        chain.append(f"asetpts=N+{elapsed}")
+        attack, release = (round(x * 48000) for x in fades(opts))
+        if attack:
+            chain.append(f"afade=t=in:ss=0:ns={attack}")
+        if release:
+            chain.append(f"afade=t=out:ss={total - release}:ns={release}")
+        chain.extend(["asetpts=N", f"adelay={delay}S:all=1"])
+        filters.append(f"[{index}:a]" + ",".join(chain) + label)
         labels.append(label)
         index += 1
     if len(labels) == 1:
@@ -77,6 +95,7 @@ def picture(
     width: int,
     height: int,
 ) -> tuple[str, int]:
+    rate = f"{t.doc.canvas.fps_num}/{t.doc.canvas.fps_den}"
     label = "[video]"
     ordered = sorted(
         enumerate(t.pins),
@@ -105,23 +124,23 @@ def picture(
                 raise BackendUnavailable("HTML playback requires a rasterized plate", "ve run html file=plate.html target=0s")
             offset = max(0, start - lo)
             timing = ""
-            if path.suffix.lower() in (".mkv", ".webm", ".mov"):
+            if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
                 # Sample the plate on the program grid before trimming. Seeking
                 # directly can drop the held frame between two slow plate ticks.
                 args.extend(["-t", str((min(stop, hi) - lo) / t.fps + 1)])
-                timing = f"fps={t.fps},trim=start_frame={round(offset)}:end_frame={round(min(stop, hi) - lo)},"
-            elif path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-                args.extend(["-ss", str(offset / t.fps)])
+                timing = f"fps={rate},tpad=stop_mode=clone:stop=-1,trim=start_frame={round(offset)}:end_frame={round(min(stop, hi) - lo)},"
             args.extend(["-i", path])
             filters.append(
-                f"[{index}:v]{timing}settb=AVTB,setpts=PTS-STARTPTS+{max(0, (lo - start) / t.fps)}/TB,format=rgba,scale={width}:-2[plate{i}]"
+                f"[{index}:v]{timing}settb=expr=1/({rate}),setpts=N+{round(max(0, lo - start))},format=rgba,scale={width}:-2[plate{i}]"
             )
             filters.append(f"{label}[plate{i}]overlay=0:(H-h)/2:{enable}{output}")
             index += 1
         if behind:
             matte, a = matte_for(t, opts.get("matte", ""), lo, hi)
-            args.extend(["-ss", str(max(0, (start - a) / t.fps)), "-i", matte])
-            filters.append(f"[{index}:v]setpts=PTS-STARTPTS+{max(0, (a - start) / t.fps)}/TB,scale={width}:{height},format=gray[alpha{i}]")
+            args.extend(["-i", matte])
+            filters.append(
+                f"[{index}:v]fps={rate},trim=start_frame={round(max(0, start - a))}:end_frame={round(min(stop, hi) - a)},settb=expr=1/({rate}),setpts=N+{round(max(0, a - start))},scale={width}:{height},format=gray[alpha{i}]"
+            )
             index += 1
             filters.append(f"[fg{i}][alpha{i}]alphamerge[subj{i}]")
             filters.append(f"{output}[subj{i}]overlay={enable}[layer{i}]")

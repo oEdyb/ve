@@ -163,11 +163,13 @@ def test_warm_worker(worker, tmp_path, backend):
 
 
 def test_fallback(worker, tmp_path, monkeypatch):
-    def ffmpeg(args, **kwargs):
-        assert args[0] == "ffmpeg"
-        Path(args[-1]).write_bytes(b"cpu")
+    # The backend-selection fixture has no media files. Stub the full FFmpeg
+    # pass before fingerprinting, and exercise real chunk I/O in test_chunk_render.
+    def ffmpeg(t, out, root, proxy, codec):
+        out.write_bytes(b"cpu")
+        return dict(total=len(t.shots), rendered=len(t.shots), reused=0)
 
-    monkeypatch.setattr(media, "run", ffmpeg)
+    monkeypatch.setattr("vedit.v2.render._chunked", ffmpeg)
     out = tmp_path / "out.mp4"
     assert render(j_cut(), out).read_bytes() == b"cpu"
     assert render(timeline(), out, backend="ffmpeg").read_bytes() == b"cpu"
@@ -302,5 +304,5 @@ def test_follow_cursor(tmp_path, monkeypatch):
         args[-1].touch()
 
     monkeypatch.setattr(media, "run", capture)
-    render(t, tmp_path / "clip.mp4", backend="ffmpeg")
+    render(t, tmp_path / "clip.mp4", backend="ffmpeg", start=0, end=t.frames)
     assert "iw*0.7" in calls[0] and "ih*0.4" in calls[0]

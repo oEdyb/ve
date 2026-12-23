@@ -1,0 +1,139 @@
+import json
+import sys
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from vedit import media
+from vedit.v2 import inspect
+from vedit.v2.cli import main
+from vedit.v2.core.schema import CutItem, ProjectDoc, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+
+
+@pytest.fixture
+def ve(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def invoke(*args, code=0):
+        monkeypatch.setattr(sys, "argv", ["ve", *args])
+        status = main()
+        output = json.loads(capsys.readouterr().out)
+        assert status == code, output
+        return output.get("data", output)
+
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=160x90:r=30:d=14",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=14",
+            "-af",
+            "volume=0:enable='lt(t,4)+gte(t,11)'",
+            "-c:a",
+            "pcm_s16le",
+            "a.mkv",
+        ]
+    )
+    invoke("init", "a.mkv", "--preset", "short")
+    invoke("do", "edge k1 start c0@2s", "edge k1 end c0@4s", "keep c0@11s c0@14s")
+    return invoke
+
+
+def samples(path):
+    with wave.open(path) as wav:
+        assert wav.getparams()[:3] == (1, 2, 24000)
+        return np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+
+
+def test_packet(ve):
+    words = [dict(startSec=s, endSec=s + 0.2, text=w) for s, w in [(1, "excluded"), (3, "hello"), (5, "again"), (10, "and"), (12, "bye")]]
+    Path("words.json").write_text(json.dumps(dict(words=words)))
+    ve("do", "words c0 words.json")
+    with patch.object(inspect, "render", wraps=inspect.render) as render:
+        result = ve("listen", "joins", "j1")
+        assert render.call_count == 1
+        assert render.call_args.kwargs["end"] == 4 * render.call_args.args[0].fps
+    (row,) = result["joins"]
+    assert json.loads(Path(result["index"]).read_text()) == [row]
+    assert row["words"] == dict(kept_left="hello", cut_after="again and", cut_before="again and", kept_right="bye")
+    assert row["cut_at_s"] == row["audio_cut_at_s"] == 2
+    assert row["left_edge_s"] == 4 and row["right_edge_s"] == 11
+    assert row["left_cut_at_s"] == row["right_cut_at_s"] == 3
+    assert [Path(row[key]).name for key in ("clip_wav", "left_raw_wav", "right_raw_wav")] == ["j1.wav", "j1-left.wav", "j1-right.wav"]
+    left = samples(row["left_raw_wav"])
+    assert len(left) == 10 * 24000 and not left[: 2 * 24000].any()
+    assert np.max(left[9 * 24000 :]) > 1000
+    assert len(samples(row["right_raw_wav"])) == 5 * 24000
+    clip = samples(row["clip_wav"])
+    assert len(clip) == 4 * 24000 and not clip[3 * 24000 :].any()
+
+
+def test_bulk(ve):
+    ve("do", "keep c0@0s c0@1s")
+    with patch.object(inspect, "render", wraps=inspect.render) as render:
+        result = ve("listen", "joins")
+        assert render.call_count == 1 and render.call_args.kwargs == {"backend": "ffmpeg"}
+    assert result["total"] == 2 and not result["truncated"]
+    assert json.loads(Path(result["index"]).read_text()) == result["joins"]
+    with wave.open(result["reel"]) as reel:
+        assert reel.getparams()[:4] == (2, 2, 48000, 153600)
+    assert [len(samples(r["clip_wav"])) for r in result["joins"]] == [96000, 96000]
+    assert ve("listen", "joins", "2")["joins"][0]["join"] == "j2"
+    for target in ("j99", "j0", "k1"):
+        error = ve("listen", "joins", target, code=2)
+        assert error["code"] == "REFUSED" and error["fix"] == "ve show cuts"
+
+
+@pytest.mark.parametrize("lead,trail,expected", [(0.25, 0, 1.75), (0, 0.25, 2.25)])
+def test_shifted_boundary(ve, lead, trail, expected):
+    ve("do", f"pace k1 trail={trail}", f"pace k2 lead={lead}")
+    row = ve("listen", "joins", "1")["joins"][0]
+    assert row["cut_at_s"] == 2 and row["audio_cut_at_s"] == expected
+    assert row["left_edge_s"] == 2 + expected and row["right_edge_s"] == 9 + expected
+
+
+def test_slate_and_offsets(tmp_path):
+    audio = tmp_path / "voice.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=4", audio])
+    doc = ProjectDoc(
+        sources={
+            "s": SourceTrack("s", "screen", "screen", duration_s=10, group="a"),
+            "mic": SourceTrack("mic", "microphone", str(audio), offset_s=1, duration_s=4, audio=True, group="a"),
+            "dialogue": SourceTrack("dialogue", "dialogue", str(audio), offset_s=0.5, duration_s=4, audio=True),
+            "title": SourceTrack("title", "screen", "title", duration_s=2),
+        },
+        cuts=(CutItem("k1", "s", "1s", "3s"), CutItem("k2", "title", "0s", "1s"), CutItem("k3", "s", "4s", "5s", dialogue_offset_s=2)),
+    )
+    a, b = inspect.listen_joins(compile_timeline(doc, {}), tmp_path)["joins"]
+    assert a["right_raw_wav"] is b["left_raw_wav"] is None
+    assert a["left_track"] == "mic" and a["left_cut_at_s"] == 2
+    assert b["right_track"] == "dialogue" and b["right_cut_at_s"] == 1.5
+    assert len(samples(a["left_raw_wav"])) == 4 * 24000
+
+
+def test_bulk_index_is_complete(tmp_path, monkeypatch):
+    def silence(t, dest, **kwargs):
+        with wave.open(str(dest), "wb") as wav:
+            wav.setparams((2, 2, 48000, 0, "NONE", ""))
+            wav.writeframes(bytes(round(t.frames / t.fps * 48000) * 4))
+
+    monkeypatch.setattr(inspect, "render", silence)
+    monkeypatch.setattr(inspect, "_packet_audio", lambda *args: str(args[-1]))
+    doc = ProjectDoc(
+        sources={"s": SourceTrack("s", "screen", "screen", duration_s=1)},
+        cuts=tuple(CutItem(f"k{i + 1}", "s", "0s", "0.1s") for i in range(102)),
+    )
+    result = inspect.listen_joins(compile_timeline(doc, {}), tmp_path)
+    assert result["total"] == 101 and result["truncated"] and len(result["joins"]) == 100
+    assert json.loads(Path(result["index"]).read_text())[100]["join"] == "j101"

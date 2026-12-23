@@ -45,6 +45,13 @@ class Cache:
                 (key, kind, str(path.absolute()), path.stat().st_size, time.time_ns(), pinned),
             )
 
+    def chunk(self, key: str) -> Path:
+        return self.root / "chunks" / f"{key}.mp4"
+
+    def reusable(self, key: str, path: Path) -> bool:
+        row = self.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+        return row is not None and path.is_file() and path.stat().st_size == row[0]
+
     def status(self) -> dict[str, int]:
         count, size = self.db.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM artifacts").fetchone()
         return dict(count=count, size_bytes=size)

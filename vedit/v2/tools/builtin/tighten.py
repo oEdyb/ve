@@ -1,0 +1,145 @@
+import math
+import shlex
+from pathlib import Path
+
+import numpy as np
+
+from vedit import media
+from vedit.v2.core.schema import Op, Refused
+from vedit.v2.core.timeline import audio_sources
+from vedit.v2.ingest import read_words
+from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec, number
+
+
+def speech(path: Path, threshold: float | None) -> list[tuple[float, float]]:
+    samples = media.decode_mono(path, 16000)
+    if len(samples) < 480:
+        return []
+    power = np.mean(np.pad(samples, (0, -len(samples) % 160)).reshape(-1, 160) ** 2, axis=1)
+    padded = np.pad(power, (1, 1))
+    levels = 10 * np.log10((padded[:-2] + padded[1:-1] + padded[2:]) / 3 + 1e-12)
+    if threshold is None:
+        ordered = np.sort(levels)
+        floor, voice = ordered[len(levels) // 10], ordered[len(levels) * 95 // 100]
+        threshold = max(-50.0, min(-30.0, float(voice) - 12, float(floor) + 12))
+    edges = np.flatnonzero(np.diff((levels >= threshold).astype(int), prepend=0, append=0))
+    runs: list[tuple[float, float]] = []
+    for a, b in edges.reshape(-1, 2).tolist():
+        if runs and a / 100 - runs[-1][1] < 0.04:
+            runs[-1] = (runs[-1][0], b / 100)
+        else:
+            runs.append((a / 100, b / 100))
+    return runs
+
+
+def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
+    t = ctx.compiled
+    targets = {s.id for s in t.shots}
+    if params["target"] != "all":
+        requested = set(params["target"].split(","))
+        if not requested <= targets:
+            raise Refused("Unknown cut", "ve show cuts")
+        targets = requested
+    gap = number(params, "gap", 0) if "gap" in params else None
+    keep = number(params, "keep", 0.4)
+    threshold = number(params, "threshold", -40) if "threshold" in params else None
+    if keep < 0 or (gap is not None and gap < 0):
+        raise Refused("Expected nonnegative gap and keep", "ve tools")
+    words = read_words(ctx.doc)
+    ops: list[Op] = []
+    tight: list[dict[str, str]] = []
+    cache: dict[str, list[tuple[float, float]]] = {}
+    proposed_ends: dict[str, float] = {}
+    saved = 0.0
+    for i, shot in enumerate(t.shots):
+        if shot.id not in targets:
+            continue
+        src = ctx.doc.sources[shot.source]
+        fps = src.fps_num / src.fps_den or t.fps
+        sources = audio_sources(t, shot)
+        track = next((x for role in ("microphone", "dialogue", src.role) for x in sources if x.role == role), src)
+        runs: list[tuple[float, float]] = []
+        if track.audio:
+            if track.media not in cache:
+                cache[track.media] = speech(ctx.root / track.media, threshold)
+            runs = [(a + track.offset_s, b + track.offset_s) for a, b in cache[track.media]]
+        lo, hi = shot.start_s, shot.end_s
+        transcript = words.get(src.id, [])
+        inside = [w for w in transcript if w.start_s < hi and w.end_s > lo]
+        first, last = (inside[0].start_s, inside[-1].end_s) if inside else (lo, hi)
+        lower = max([src.offset_s, track.offset_s, first - 0.45] + [w.end_s for w in transcript if w.end_s <= lo])
+        upper = min(
+            [src.offset_s + src.duration_s, track.offset_s + track.duration_s, last + 0.6]
+            + [w.start_s for w in transcript if w.start_s >= hi]
+        )
+        # Process in program order. The preceding end may already have moved,
+        # while the following start is still at its original source position.
+        if i and (prev := t.shots[i - 1]).source == shot.source and prev.end_s <= lo:
+            lower = max(lower, proposed_ends.get(prev.id, prev.end_s))
+        if i + 1 < len(t.shots) and (following := t.shots[i + 1]).source == shot.source and following.start_s >= hi:
+            upper = min(upper, following.start_s)
+        active = [(a, b) for a, b in runs if a < last and b > first]
+        # A nearby speech burst can precede/follow the selected words.
+        lower = max([lower] + [b for _, b in runs if b <= first])
+        upper = min([upper] + [a for a, _ in runs if a >= last])
+
+        def pin(value: float, source: str = src.id) -> str:
+            return f"{source}@{value:.8f}s"
+
+        for edge, old, limit, air, neighbor in (("start", lo, lower, 0.07, i - 1), ("end", hi, upper, 0.14, i + 1)):
+            start = edge == "start"
+            boundary = (active[0][0] if start else active[-1][1]) if active else old
+            room = boundary - limit if start else limit - boundary
+            if not active or room < 0.04 or (inside and (first < lower if start else last > upper)):
+                tight.append(dict(cut=shot.id, edge=edge, pin=pin(old)))
+                continue
+            # A previously squeezed pause is shared by the two adjacent cuts.
+            if 0 <= neighbor < len(t.shots) and (other := t.shots[neighbor]).source == src.id:
+                left, right = (other.end_s, lo) if start else (hi, other.start_s)
+                if left < right and not any(a < right and b > left for a, b in runs):
+                    slack = boundary - old if start else old - boundary
+                    retained = keep * (0.45 if start else 0.55) if gap is not None else air
+                    if 0 <= slack <= max(air, retained) + 1 / fps:
+                        continue
+            desired = max(limit, boundary - air) if start else min(limit, boundary + air)
+            if inside:
+                desired = min(first, desired) if start else max(last, desired)
+            frame = round(desired * fps)
+            frame = max(frame, math.ceil(limit * fps - 1e-8)) if start else min(frame, math.floor(limit * fps + 1e-8))
+            desired = frame / fps
+            delta = (frame - round(old * fps)) / fps
+            if not start:
+                proposed_ends[shot.id] = desired
+            if delta:
+                ops.append(Op("edge", (shot.id, edge, pin(desired))))
+                saved += (delta if start else -delta) / shot.speed
+        if gap is None:
+            continue
+        # Work backwards so every remaining gap belongs to the original ID.
+        for j in range(len(active) - 1, 0, -1):
+            a, b = active[j - 1][1], active[j][0]
+            # Word alignments may include a little silence on either side.
+            a = max([a] + [w.end_s for w in inside if w.start_s <= a])
+            b = min([b] + [w.start_s for w in inside if w.end_s >= b])
+            if b - a <= max(gap, keep) + 1e-9 or any(w.start_s < b and w.end_s > a for w in inside):
+                continue
+            left, right = round((a + keep * 0.55) * fps), round((b - keep * 0.45) * fps)
+            left, right = max(left, math.ceil(a * fps)), min(right, math.floor(b * fps))
+            if round(lo * fps) < left < right < round(hi * fps):
+                ops.append(Op("skip", (shot.id, pin(left / fps), pin(right / fps))))
+                saved += (right - left) / fps / shot.speed
+    proposed = [shlex.join((op.name, *op.args)) for op in ops[:100]]
+    return Result(dict(proposed=proposed, tight=tight[:100], saved_s=round(saved, 4), tight_total=len(tight)), tuple(ops))
+
+
+TOOL = ToolSpec(
+    "tighten",
+    "Snap speech edges and optionally shorten pauses",
+    {
+        "target": ParamSpec("Comma-separated cut IDs or all", True),
+        "gap": ParamSpec("Squeeze pauses longer than this many seconds"),
+        "keep": ParamSpec("Seconds retained per pause (0.4)"),
+        "threshold": ParamSpec("Override automatic dBFS threshold"),
+    },
+    run,
+)
