@@ -1,4 +1,5 @@
 import hashlib
+import math
 from fractions import Fraction
 
 import msgspec
@@ -82,26 +83,24 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
     raise Refused(f"Unresolved {pin}", "ve show cuts")
 
 
-def _mute_tail(t: CompiledTimeline, pin: str) -> tuple[int, int] | None:
-    """Air writes the cut's exact end pin. Keep both edges on that cut's native grid."""
-    if parse_pin(pin).kind != "range":
-        return None
-    start, end = split_range(pin)
-    if parse_pin(start).kind != "source" or parse_pin(end).kind != "source":
-        return None
-    for cut in t.doc.cuts:
-        if cut.end != end or not start.startswith(cut.source + "@"):
-            continue
-        shot = next((s for s in t.shots if s.id == cut.id), None)
-        if shot is None:
-            continue
-        src = t.doc.sources[cut.source]
-        rate = Fraction(t.doc.canvas.fps_num, t.doc.canvas.fps_den)
-        native = Fraction(src.fps_num, src.fps_den) or rate
-        delta = round(seconds(start, cut.source, {}, float(native)) * native) - round(shot.start_s * native)
-        if delta >= 0:
-            return shot.start_frame + round(delta * rate / native / Fraction(str(shot.speed))), shot.end_frame
-    return None
+def _owned_range(t: CompiledTimeline, pin: str, owner: str) -> tuple[int, int]:
+    shot = next((s for s in t.shots if s.id == owner), None)
+    if shot is None:
+        raise ValueError
+    src = t.doc.sources[shot.source]
+    rate = Fraction(t.doc.canvas.fps_num, t.doc.canvas.fps_den)
+    native = Fraction(src.fps_num, src.fps_den) or rate
+
+    def frame(edge: str) -> int:
+        try:
+            delta = round(seconds(edge, src.id, {}, float(native)) * native) - round(shot.start_s * native)
+        except KeyError as exc:
+            raise ValueError from exc
+        pos = shot.start_frame + round(delta * rate / native / Fraction(str(shot.speed)))
+        return max(shot.start_frame, min(pos, shot.end_frame))
+
+    a, b = split_range(pin)
+    return frame(a), frame(b)
 
 
 def compile_timeline(
@@ -169,6 +168,12 @@ def compile_timeline(
         if round(shot.audio_end_s * 48000) <= round(shot.audio_start_s * 48000):
             raise Refused(f"{shot.id}: empty audio window", "Check lead and trail on adjacent cuts")
     t = CompiledTimeline(doc, tuple(shots), (), ())
+    if any(op.name == "duck" for op in doc.tracks.audio_fx):
+        buses = {src.role == "system" for shot in shots for src in audio_sources(t, shot)}
+        if len(buses) < 2:
+            for duck in doc.tracks.audio_fx:
+                if duck.name == "duck":
+                    findings.append(Finding("DUCK_NOOP", "advisory", duck.id, "Duck has no system or voice track to process", "ve show status"))
     for field in sorted(set(FIELDS.values())):
         ops: tuple[Op, ...] = getattr(doc.tracks, field)
         for op in ops:
@@ -184,14 +189,14 @@ def compile_timeline(
             try:
                 if shot:
                     lo, hi = shot.start_frame, shot.end_frame
-                elif op.name == "mute" and (tail := _mute_tail(t, target)):
-                    lo, hi = tail
+                elif op.name == "mute" and "cut" in opts:
+                    lo, hi = _owned_range(t, target, opts["cut"])
                 else:
                     lo = resolve(t, target, words)
                     if span_pin(target):
                         hi = resolve(t, target, words, True)
                     elif op.name == "audio-fx" and "ramp" in opts:
-                        hi = min(at, lo + max(1, round(min(duration(opts["ramp"]), at / t.fps) * t.fps)))
+                        hi = min(at, lo + max(1, math.ceil(min(duration(opts["ramp"]), at / t.fps) * t.fps)))
                     else:
                         hi = (
                             at

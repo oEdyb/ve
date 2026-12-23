@@ -25,13 +25,13 @@ Effect = tuple[Op, int, int]
 def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
     path = Path(src.media)
     st = path.stat()
-    key = hashlib.sha256(f"room-v1:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    key = hashlib.sha256(f"room-v2:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
     dest = (cache.root if cache else folder) / f"room-{key}.f32"
     if not dest.exists() or (cache and not cache.reusable(key, dest)):
         # FFmpeg streams the take. Only one scalar per 10 ms crosses into Python.
         log = folder / f"{uuid4()}.txt"
         filters = (
-            "aresample=48000,aformat=sample_fmts=flt:channel_layouts=mono,asetnsamples=n=480:p=1,"
+            "aresample=48000:async=1:first_pts=0,aformat=sample_fmts=flt:channel_layouts=mono,asetnsamples=n=480:p=1,"
             "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
             f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file={log.name}"
         )
@@ -51,30 +51,40 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
     return np.fromfile(dest, dtype=np.float32)
 
 
-def patch(levels: FloatArray, need: int, start: float, end: float) -> tuple[int, int]:
+def patch(levels: FloatArray, need: int, start: float, end: float) -> tuple[int, int] | None:
     """Sliding maxima in linear time using block prefix and suffix maxima."""
     length = math.ceil(need / HOP)
-    for width in dict.fromkeys((max(10, length), 50, 15, 10)):
-        if width > len(levels):
-            continue
-        valid = np.where(levels > -100, levels, np.inf)
-        blocks = np.pad(valid, (0, -len(valid) % width), constant_values=np.inf).reshape(-1, width)
-        prefix = np.maximum.accumulate(blocks, axis=1).ravel()
-        suffix = np.maximum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1].ravel()
-        count = len(valid) - width + 1
-        peak = np.maximum(suffix[:count], prefix[width - 1 : len(valid)])
-        quiet = np.flatnonzero(peak < -47)
-        if quiet.size:
-            outside = quiet[(quiet + width <= start) | (quiet >= end)]
-            if outside.size:
-                quiet = outside
-        else:
-            best = float(peak.min())
-            if best >= -25:
+    widths = dict.fromkeys((max(10, length), 50, 15, 10))
+    valid = np.where(levels > -100, levels, np.inf)
+    for adaptive in (False, True):
+        limit = -47.0
+        if adaptive:
+            nonsilent = valid[np.isfinite(valid)]
+            if not nonsilent.size:
+                break
+            limit = min(-25.0, float(np.percentile(nonsilent, 10)) + 6.0)
+        for width in widths:
+            if width > len(levels):
                 continue
-            quiet = np.flatnonzero(peak == best)
-        index = int(quiet[np.argmin(np.abs(quiet - start))])
-        return index * HOP, width * HOP
+            blocks = np.pad(valid, (0, -len(valid) % width), constant_values=np.inf).reshape(-1, width)
+            prefix = np.maximum.accumulate(blocks, axis=1).ravel()
+            suffix = np.maximum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1].ravel()
+            count = len(valid) - width + 1
+            peak = np.maximum(suffix[:count], prefix[width - 1 : len(valid)])
+            quiet = np.flatnonzero(peak < limit)
+            if not quiet.size:
+                continue
+            if adaptive:
+                quiet = quiet[peak[quiet] == peak[quiet].min()]
+            else:
+                outside = quiet[(quiet + width <= start) | (quiet >= end)]
+                if outside.size:
+                    quiet = outside
+            index = int(quiet[np.argmin(np.abs(quiet - start))])
+            return index * HOP, width * HOP
+    silent = levels <= -100
+    if silent.size and (silent.all() or (silent.size >= 10 and np.any(np.convolve(silent, np.ones(10)) == 10))):
+        return None
     raise Refused("No non-silent room tone in this take", "Use a take with at least 100ms of quiet ambience")
 
 
@@ -83,7 +93,10 @@ def fade(n: int) -> FloatArray:
 
 
 def room(src: SourceTrack, levels: FloatArray, need: int, start: float, end: float) -> FloatArray:
-    offset, size = patch(levels, need, start, end)
+    region = patch(levels, need, start, end)
+    if region is None:
+        return np.zeros((need, 2), dtype=np.float32)
+    offset, size = region
     raw = media.run(
         [*FF, "-ss", str(offset / RATE), "-i", src.media, "-map", "0:a:0", "-t", str(size / RATE), *PCM, "-"], timeout=7200
     ).stdout

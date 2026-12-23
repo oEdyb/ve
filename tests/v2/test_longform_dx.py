@@ -1,7 +1,9 @@
 import json
+import signal
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -106,6 +108,7 @@ def test_partial_proxy(ve, project):
         else:
             assert "chunks" not in data
         out = Path(data["path"])
+        assert out == project / f"proxy-{target}.mp4"
         video, audio = probe(out).streams
         assert grid(out, video) == (frames, False)
         assert float(audio.duration) == pytest.approx(frames / 30, abs=0.03)
@@ -123,3 +126,45 @@ def test_kept_phrase(ve, project):
     assert data == dict(words=[dict(pin="c0.0", end_pin="c0.1", cut="k1", at_s=0.1, text="Hi, WORLD!")], total=2, truncated=True)
     assert ve("show", "words", "--search", "hi world", "--span", "k2")["words"][0]["pin"] == "c0.2"
     assert ve("show", "words", "--search", "gone")["total"] == 0
+
+
+def test_worker_group_cleanup(monkeypatch):
+    ready = threading.Event()
+    original = subprocess.Popen.communicate
+
+    def communicate(proc, *args, **kwargs):
+        ready.set()
+        return original(proc, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    failures = []
+
+    def worker():
+        try:
+            media.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=10)
+        except media.ToolFailed as exc:
+            failures.append(str(exc))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert ready.wait(3)
+    media.kill_all()
+    thread.join(2)
+    assert not thread.is_alive() and failures and not media._LIVE_PGIDS
+
+
+def test_shutdown_handlers(monkeypatch):
+    from vedit.v2 import cli
+
+    signals = [signal.SIGTERM, signal.SIGHUP]
+    previous = [signal.getsignal(sig) for sig in signals]
+    cleaned = []
+
+    def check():
+        assert all(signal.getsignal(sig) == cli._terminate for sig in signals)
+        return 0
+
+    monkeypatch.setattr(cli, "_main", check)
+    monkeypatch.setattr(media, "kill_all", lambda: cleaned.append(True))
+    assert main() == 0
+    assert cleaned and [signal.getsignal(sig) for sig in signals] == previous

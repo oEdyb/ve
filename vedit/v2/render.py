@@ -205,9 +205,11 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     end = min(end, start + ramp)
     # enable evaluates per packet. Admit the boundary packet, then gate each
     # sample inside aeval so a pin between packet boundaries is still exact.
-    db = f"{gain}*cos(PI/2*(t-({start}))/{ramp})"
-    factor = f"if(gte(t,{start})*lt(t,{end}),pow(10,({db})/20),1)"
-    return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='gte(t,{start - 1024 / RATE})*lt(t,{end})'"
+    db = f"{gain}*cos(PI/2*max(0,t-({start}))/{ramp})"
+    gate = "" if whole else f"gte(t,{start})*"
+    enable = "" if whole else f"gte(t,{start - 1024 / RATE})*"
+    factor = f"if({gate}lt(t,{end}),pow(10,({db})/20),1)"
+    return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
 def _bus(
@@ -220,8 +222,9 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
+    cut_ids: set[str],
+    sample: Callable[[float], int],
 ) -> None:
-    cut_ids = {s.shot.id for s in spans}
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
     for span in spans:
@@ -246,8 +249,21 @@ def _bus(
         for op, a, b in effects:
             if op.name == "duck" or not matches_track(src, track(op)):
                 continue
-            # A cut gain belongs to its own handles, including system blends.
-            if op.name == "audio-fx" and op.args[0] in cut_ids and op.args[0] != shot.id and not options(op.args).keys() & {"dur", "to"}:
+            opts = options(op.args)
+            direct = op.args[0] in cut_ids
+            whole = direct and not opts.keys() & {"dur", "to"}
+            if op.name == "mute":
+                owner = opts.get("cut", op.args[0] if direct else "")
+                if owner and owner != shot.id:
+                    continue
+                if whole:
+                    a, b = lo, hi
+                elif owner and b >= sample(shot.end_frame):
+                    b = hi
+                soft = round(min(duration(opts.get("soft", "12ms"), zero=True), (hi - lo) / RATE) * RATE)
+                if a - soft >= right or b + soft <= left:
+                    continue
+            elif whole and op.args[0] != shot.id:
                 continue
             if a < hi and b > lo:
                 active.append((op, a, b))
@@ -291,15 +307,17 @@ def _audio_master(
     samples = last - first
     spans = list(audio_plan(t))
     effects = [(op, sample(a), sample(b)) for op, a, b in t.pins if op.name in ("audio-fx", "mute", "duck")]
-    ducks = [x for x in effects if x[0].name == "duck" and x[1] < last and x[2] > first]
+    cut_ids = {s.id for s in t.shots}
+    max_release = max((duration(options(op.args).get("release", "350ms")) for op, _, _ in effects if op.name == "duck"), default=0.0)
+    preroll = round(min(first / RATE, max(1.0, 3 * max_release)) * RATE)
+    ducks = [x for x in effects if x[0].name == "duck" and x[1] < last and x[2] > first - preroll]
     system = [s for s in spans if s.src.role == "system"]
     voices = [s for s in spans if s.src.role != "system"]
     if not ducks or not system or not voices:
-        _bus(spans, effects, first, last, filters, add, folder, cache, "audio")
+        _bus(spans, effects, first, last, filters, add, folder, cache, "audio", cut_ids, sample)
         return samples
 
-    release = max(duration(options(op.args).get("release", "350ms")) for op, _, _ in ducks)
-    begin = max(0, first - round(min(first / RATE, max(1.0, 3 * release)) * RATE)) // HOP * HOP
+    begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
     voice = folder / "voice.pcm"
     inputs: list[str | Path] = []
@@ -310,12 +328,12 @@ def _audio_master(
         _input(inputs, src, at, length)
         return idx
 
-    _bus(voices, effects, begin, finish, graph, add_voice, folder, cache, "voice")
+    _bus(voices, effects, begin, finish, graph, add_voice, folder, cache, "voice", cut_ids, sample)
     script = folder / "voice.filters"
     script.write_text(";\n".join(graph))
     media.run([*FF, *inputs, "-/filter_complex", script, "-map", "[voice]", *PCM, voice], timeout=7200, nice=True)
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[0].name == "duck" and x[1] < finish and x[2] > begin])
-    _bus(system, effects, first, last, filters, add, folder, cache, "system")
+    _bus(system, effects, first, last, filters, add, folder, cache, "system", cut_ids, sample)
     vi = add(voice, 0, (finish - begin) / RATE)
     gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
@@ -363,8 +381,11 @@ def _span(
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
-    with TemporaryDirectory() as folder:
-        root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
+    root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
+    scratch = root / ".ve/cache" if root else None
+    if scratch:
+        scratch.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=scratch) as folder:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
             samples = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else 0

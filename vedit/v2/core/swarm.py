@@ -89,7 +89,8 @@ def check_scope(
     new = items(after.doc)
     new_pins = {o.id: (lo, hi) for o, lo, hi in after.pins}
     for key in old.keys() - new.keys():
-        if old[key].name not in (allowed or (FIELDS.keys() | CUTS)):
+        owned = old[key].name == "mute" and options(old[key].args).get("cut") in touched
+        if not owned and old[key].name not in (allowed or (FIELDS.keys() | CUTS)):
             raise Refused(f"Out of scope: {old[key].name}", HELP)
         check(key, old_pins.get(key))
     for key, item in new.items():
@@ -182,7 +183,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
         for name in names:
             patch = doc.versions[name].ops
             branch_removed: set[str] = set()
-            branch_afx: set[tuple[str, str]] = set()
+            branch_afx: set[tuple[str, str, str]] = set()
             for item in patch:
                 if item.name not in FIELDS and item.name != "remove":
                     raise Conflict(f"{name} contains {item.name}", HELP)
@@ -192,8 +193,8 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
                         raise Conflict(f"Conflicting remove {key}", TRACKS)
                     removed.add(key)
                     branch_removed.add(key)
-                elif item.name == "audio-fx":
-                    branch_afx.add((item.args[0], track(item)))
+                elif item.name in ("audio-fx", "duck"):
+                    branch_afx.add((item.name, item.args[0], track(item)))
             try:
                 branch = versioned(doc, name)
             except Refused as e:
@@ -204,13 +205,13 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
             remaining = [
                 p
                 for p in existing
-                if p[0].id not in branch_removed and not (p[0].name == "audio-fx" and (p[0].args[0], track(p[0])) in branch_afx)
+                if p[0].id not in branch_removed and (p[0].name, p[0].args[0], track(p[0])) not in branch_afx
             ]
             collide(added, remaining)
             collide(added, previous)
             previous.extend(added)
     main = doc
     for name in names:
-        main = replay(doc, name, main)
+        main = replay(doc, name, main, words)
     versions = {k: v for k, v in main.versions.items() if k not in names}
     return replace(main, versions=versions, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), [op.name]

@@ -2,6 +2,7 @@ import math
 import re
 import shlex
 from collections.abc import Sequence
+from fractions import Fraction
 
 import msgspec
 from msgspec.structs import replace
@@ -75,6 +76,7 @@ def options(args: tuple[str, ...]) -> dict[str, str]:
         if a.startswith(
             (
                 "cue=",
+                "cut=",
                 "fade=",
                 "dur=",
                 "to=",
@@ -164,6 +166,8 @@ def parse_op(line: str) -> Op:
         flags += ("soft=",)
     if name in ("mute", "audio-fx"):
         flags += ("track=",)
+    if name == "mute":
+        flags += ("cut=",)
     if name == "audio-fx":
         flags += ("ramp=",)
     if name == "duck":
@@ -210,6 +214,16 @@ def parse_op(line: str) -> Op:
         parse_pin(args[0])
         if name == "mute" and not opts.keys() & {"dur", "to"} and not span_pin(args[0]):
             raise Refused("Mute needs a span, dur= or to=", HELP)
+    if (
+        name == "mute"
+        and "cut" in opts
+        and (
+            not CUT_ID.fullmatch(opts["cut"])
+            or opts.keys() & {"dur", "to"}
+            or not all(parse_pin(pin).kind == "source" for pin in split_range(args[0]))
+        )
+    ):
+        raise Refused("Expected source range and cut ID", HELP)
     if name == "air":
         duration(args[1])
     if name == "keep":
@@ -229,7 +243,7 @@ def parse_op(line: str) -> Op:
         raise Refused("Invalid version", HELP)
     try:
         for k, v in opts.items():
-            if k in ("before", "after"):
+            if k in ("before", "after", "cut"):
                 continue
             if k in ("soft", "attack", "release", "ramp") or (k == "dur" and name in ("audio-fx", "mute", "duck")):
                 duration(v, zero=k == "soft")
@@ -352,7 +366,8 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
                 return replace(doc, tracks=replace(doc.tracks, **{field: tuple(i for i in entries if i.id != key)}))
         raise Refused("Unknown track item", "ve show tracks")
     if name in FIELDS:
-        if CUT_ID.fullmatch(key) and not any(c.id == key for c in doc.cuts):
+        owner = options(a).get("cut") if name == "mute" else None
+        if (owner or CUT_ID.fullmatch(key)) and not any(c.id == (owner or key) for c in doc.cuts):
             raise Refused("Unknown cut", "ve show cuts")
         field = FIELDS[name]
         items: tuple[Op, ...] = getattr(doc.tracks, field)
@@ -361,7 +376,7 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         prefix = ns + PREFIX[field]
         num = doc.counters.get(prefix, 1)
         item_id = f"{prefix}{num}"
-        if name == "audio-fx":
+        if name in ("audio-fx", "duck"):
             old = next((i for i in items if i.name == name and i.args[0] == key and track(i) == track(op)), None)
             if old and old.id.startswith(ns):
                 item_id = old.id
@@ -405,6 +420,10 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         raise Refused("Unknown cut", "ve show cuts")
     cut = cuts.pop(index)
     cut = replace(cut, by=op.by or cut.by)
+
+    def pin(t: float) -> str:
+        return f"{cut.source}@" + f"{t:.6f}".rstrip("0").rstrip(".") + "s"
+
     if name == "air":
         src = doc.sources[cut.source]
         fps = src.fps_num / src.fps_den or doc.canvas.fps
@@ -416,18 +435,55 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
             raise Refused("Unresolved air end", "ve show words") from exc
         new_end = old_end + duration(a[1]) * cut.speed
         limit = src.offset_s + src.duration_s
-        if new_end > limit + 0.5 / fps:
+        rate = Fraction(doc.canvas.fps_num, doc.canvas.fps_den)
+        native = Fraction(src.fps_num, src.fps_den) or rate
+        new_end = round(new_end, 6)
+        last = round(new_end * native)
+        if float(last / native) > limit + 0.5 / float(rate):
             raise Refused(f"Air exceeds source end ({max(0, limit - old_end) / cut.speed:.3f}s available)", "Shorten air")
 
-        def pin(t: float) -> str:
-            return f"{cut.source}@" + f"{t:.6f}".rstrip("0").rstrip(".") + "s"
-
         end_pin = pin(new_end)
-        if round(new_end * fps) <= round(old_end * fps):
+        if last <= round(old_end * native):
             raise Refused("Air adds no source frames", "Lengthen air")
         cuts.insert(index, replace(cut, end=end_pin))
-        mute = Op("mute", (f"{pin(old_end)}-{end_pin}", *a[2:]), by=op.by)
+        mute = Op("mute", (f"{pin(old_end)}-{end_pin}", f"cut={key}", *a[2:]), by=op.by)
+        for old in doc.tracks.audio_fx:
+            opts = options(old.args)
+            if old.name != "mute" or opts.get("cut") != key or track(old) != track(mute):
+                continue
+            start, end = split_range(old.args[0])
+            if seconds(end, cut.source, {}, fps) == round(old_end, 6) and duration(opts.get("soft", "12ms"), zero=True) == duration(
+                options(a).get("soft", "12ms"), zero=True
+            ):
+                extended = replace(old, args=(f"{start}-{end_pin}", *old.args[1:]))
+                items = tuple(i for i in doc.tracks.audio_fx if i != old)
+                return replace(doc, cuts=tuple(cuts), tracks=replace(doc.tracks, audio_fx=(*items, extended)))
         return _apply(replace(doc, cuts=tuple(cuts)), mute, ns, replaying=True)
+
+    def clipped(item: Op, segment: CutItem) -> Op | None:
+        src = doc.sources[segment.source]
+        native = Fraction(src.fps_num, src.fps_den) or Fraction(doc.canvas.fps_num, doc.canvas.fps_den)
+        fps = float(native)
+        left, right_pin = split_range(item.args[0])
+        try:
+            begin = seconds(left, segment.source, {}, fps)
+            finish = seconds(right_pin, segment.source, {}, fps)
+            for is_end, boundary in enumerate((segment.start, segment.end)):
+                if words is None and (ns or replaying) and parse_pin(boundary).kind in ("word", "line"):
+                    # Transcript-free branch views still clamp to the compiled shot.
+                    continue
+                point = seconds(boundary, segment.source, words or {}, fps, bool(is_end))
+                if is_end and finish > point:
+                    finish, right_pin = point, pin(point)
+                elif not is_end and begin < point:
+                    begin, left = point, pin(point)
+        except (KeyError, IndexError) as exc:
+            raise Refused("Unresolved mute boundary", "ve show words") from exc
+        if round(begin * native) >= round(finish * native):
+            return None
+        rest = tuple(f"cut={segment.id}" if x.startswith("cut=") else x for x in item.args[1:])
+        return replace(item, args=(f"{left}-{right_pin}", *rest))
+
     if name == "skip":
         src = doc.sources[cut.source]
         fps = src.fps_num / src.fps_den or doc.canvas.fps
@@ -455,6 +511,14 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
             for item in entries:
                 args = item.args
                 opts = options(args)
+                if item.name == "mute" and opts.get("cut") == key:
+                    left_mute = clipped(item, cuts[index])
+                    right_mute = clipped(item, right)
+                    if left_mute:
+                        lane.append(left_mute)
+                    if right_mute:
+                        lane.append(replace(right_mute, id=f"{item.id}:{right.id}") if left_mute else right_mute)
+                    continue
                 if opts.get("to") == key:
                     args = tuple(f"to={right.id}" if x == f"to={key}" else x for x in args)
                 elif args[0] == key and not opts.keys() & {"dur", "to"}:
@@ -472,6 +536,14 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         if a[1] not in ("start", "end") or source_name(a[2]) != cut.source:
             raise Refused("Invalid edge or source", "ve show cuts")
         cut = replace(cut, **{a[1]: a[2]})
+    if name in ("edge", "drop"):
+        kept: list[Op] = []
+        for fx in doc.tracks.audio_fx:
+            if fx.name != "mute" or options(fx.args).get("cut") != key:
+                kept.append(fx)
+            elif name == "edge" and (trimmed := clipped(fx, cut)):
+                kept.append(trimmed)
+        doc = replace(doc, tracks=replace(doc.tracks, audio_fx=tuple(kept)))
     if name in ("edge", "pace"):
         cuts.insert(index, replace(cut, **timing))
     if name == "move":
@@ -504,7 +576,7 @@ def versioned(doc: ProjectDoc, version: str | None) -> ProjectDoc:
     return replace(apply_ops(doc, doc.versions[version].ops, version + ":")[0], rev=doc.rev)
 
 
-def replay(doc: ProjectDoc, name: str, main: ProjectDoc) -> ProjectDoc:
+def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[WordTiming]] | None = None) -> ProjectDoc:
     branch = doc
     ids: dict[str, str] = {}
 
@@ -515,21 +587,27 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc) -> ProjectDoc:
                 if arg.startswith(("before=", "after=")):
                     side, anchor = arg.split("=", 1)
                     rest[i] = f"{side}={ids.get(anchor, anchor)}"
-        rest = ["to=" + ids.get(x[3:], x[3:]) if x.startswith("to=") else x for x in rest]
+        for i, arg in enumerate(rest):
+            if arg.startswith(("to=", "cut=")):
+                flag, value = arg.split("=", 1)
+                rest[i] = f"{flag}={ids.get(value, value)}"
         mapped = replace(op, args=(ids.get(key, key), *rest))
         previous = branch
-        branch = _apply(branch, op, name + ":")
+        branch = _apply(branch, op, name + ":", words=words)
         if branch == previous:
             continue
         # The branch already deduplicated its own writes. A matching main
         # item must not become the target of a later branch-local removal.
-        main = _apply(main, mapped, "", replaying=True)
+        main = _apply(main, mapped, "", replaying=True, words=words)
         if op.name in ("keep", "skip"):
             right = f"{name}:k{branch.counters[name + ':k'] - 1}"
             ids[right] = f"k{main.next_id - 1}"
             if op.name == "skip":
                 for fx in branch.tracks.audio_fx:
-                    if fx.args[0] == right:
+                    if options(fx.args).get("cut") == right and fx.id.endswith(":" + right):
+                        parent = fx.id.removesuffix(":" + right)
+                        ids[fx.id] = f"{ids.get(parent, parent)}:{ids[right]}"
+                    elif fx.args[0] == right:
                         ids[fx.id] = next(
                             item.id
                             for item in main.tracks.audio_fx

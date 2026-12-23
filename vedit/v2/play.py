@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 import msgspec
 from PIL import Image
 
+from vedit import media
+
 from . import comments, inspect, play_cache
 from .cache import Cache
 from .core.comments import MissingComment
@@ -594,4 +596,5 @@ def serve(root: Path, port: int = 0, alt: str | None = None) -> None:
         pass
     finally:
         server.closing.set()
+        media.kill_all()
         server.server_close()

@@ -76,10 +76,9 @@ def test_mute(tmp_path, floor, pause):
     assert len(list((tmp_path / ".ve/cache").glob("room-*.f32"))) == 1
 
 
-@pytest.mark.parametrize("loud", [0, 1.0])
-def test_no_room(tmp_path, loud):
+def test_no_room(tmp_path):
     with pytest.raises(Refused, match="room tone"):
-        pcm(edit(take(tmp_path, pause=0, loud=loud), "mute k1"), tmp_path)
+        pcm(edit(take(tmp_path, pause=0, loud=1.0), "mute k1"), tmp_path)
 
 
 @pytest.mark.parametrize("target", ["microphone", "system", "all"])
@@ -257,3 +256,147 @@ def test_air_picture_continues(tmp_path):
     assert len(frames) == 45
     assert frames[29].max() < 10
     assert frames[30:].min() > 245
+
+
+@pytest.mark.parametrize("loud,pause", [(0, 0), (0.2, 0.3)])
+def test_digital_silence(tmp_path, loud, pause):
+    x = pcm(edit(take(tmp_path, loud=loud, floor=0, pause=pause), "mute 1s-2s"), tmp_path)
+    assert not x[SR : 2 * SR].any()
+
+
+def test_short_room_beats_long_speech(tmp_path):
+    doc = take(tmp_path, loud=0.05, floor=0.001, pause=0.3)
+    x = pcm(edit(doc, "mute 0.5s-2.5s"), tmp_path)
+    assert level(x[SR : 2 * SR]) == pytest.approx(-63, abs=1)
+
+
+@pytest.mark.parametrize("native,rate", [(30, 60), (24, 30), (25, 30)])
+def test_air_follows_owner(tmp_path, native, rate):
+    base = take(tmp_path)
+    doc = replace(base, canvas=replace(base.canvas, fps_num=rate), sources={"c0": replace(base.sources["c0"], fps_num=native)})
+    doc = edit(doc, "keep c0@0s c0@1s", "air k2 350ms", "air k2 650ms soft=12ms")
+    assert len(doc.tracks.audio_fx) == 1
+    assert compile_timeline(doc, {}).pins[0][1:] == (5 * rate, 6 * rate)
+    moved = edit(doc, "move k2 0")
+    assert compile_timeline(moved, {}).pins[0][1:] == (rate, 2 * rate)
+    trimmed = edit(moved, "edge k2 end c0@1.6s", "edge k2 start c0@1.2s")
+    t = compile_timeline(trimmed, {})
+    assert t.pins[0][1:] == (0, t.shots[0].end_frame)
+    for line in ("edge k2 end c0@1s", "drop k2"):
+        assert not edit(doc, line).tracks.audio_fx
+    stale = compile_timeline(replace(doc, cuts=doc.cuts[:1]), {})
+    assert not stale.pins and any(f.code == "PIN_DRIFT" for f in stale.findings)
+
+
+def test_air_limit_and_owner_validation(tmp_path):
+    doc = take(tmp_path)
+    doc = replace(doc, sources={"c0": replace(doc.sources["c0"], fps_num=24, duration_s=1.022)}, canvas=replace(doc.canvas, fps_num=60))
+    with pytest.raises(Refused, match="available"):
+        edit(doc, "edge k1 end c0@1s", "air k1 25ms")
+    for owner in ("bad", "k99"):
+        with pytest.raises(Refused):
+            edit(doc, f"mute c0@0s-c0@1s cut={owner}")
+
+
+def test_split_owned_mutes_and_replay(tmp_path):
+    doc = take(tmp_path)
+    lines = [f"mute c0@{a}s-c0@{b}s cut=k1" for a, b in [(0, 1), (2, 3), (1, 2), (0, 3)]]
+    lines += ["skip k1 c0@1s c0@2s", "mute c0@3s-c0@4s cut=v:k1", "remove v:afx4:v:k1"]
+    alt = replace(doc, versions={"v": VersionPatch(tuple(map(parse_op, lines)))})
+    promoted, _ = integrate(alt, parse_op("promote v"), {})
+    assert [p[1:] for p in compile_timeline(promoted, {}).pins] == [(0, 30), (30, 60), (0, 30), (60, 90)]
+    assert all("v:" not in str(op) for op in promoted.tracks.audio_fx)
+
+
+def test_air_handles(tmp_path):
+    base = edit(take(tmp_path), "edge k1 end c0@1s", "air k1 0.5s", "keep c0@2s c0@3s")
+    tail = pcm(edit(base, "pace k1 trail=0.2s"), tmp_path)
+    assert tone(tail, 400, 1.6) < -48
+    lead = pcm(edit(base, "pace k2 lead=0.2s"), tmp_path)
+    assert tone(lead, 400, 1.4) == pytest.approx(-14, abs=0.1)
+    whole = pcm(edit(base, "pace k2 lead=0.2s", "mute k2"), tmp_path)
+    assert tone(whole, 400, 1.4) < -48
+
+
+def test_ramp_handles_and_ceil(tmp_path):
+    base = edit(take(tmp_path), "edge k1 end c0@1s", "keep c0@2s c0@3s lead=0.2s")
+    x = pcm(edit(base, "audio-fx k2 gain=-12 ramp=1s"), tmp_path)
+    for at in (0.9, 1):
+        assert tone(x, 400, at) == pytest.approx(-26, abs=0.1)
+    assert compile_timeline(edit(base, "audio-fx 0s gain=-12 ramp=45ms"), {}).pins[0][1:] == (0, 2)
+
+
+def test_duck_retune_and_release(tmp_path):
+    base = edit(take(tmp_path, system=True), "duck 0s depth=-10dB")
+    line = "duck 0s depth=-4dB dur=1s release=500ms"
+    doc = edit(base, line)
+    assert [fx.id for fx in doc.tracks.audio_fx] == ["afx1"]
+    branch = replace(base, versions={"v": VersionPatch((parse_op(line),))})
+    assert integrate(branch, parse_op("merge v"), {})[0].tracks == doc.tracks
+    x = pcm(doc, tmp_path)
+    assert tone(x, 1000, 0.8) == pytest.approx(-24, abs=0.05)
+    partial = pcm(doc, tmp_path, 33, 45)
+    assert tone(partial, 1000, 0.1) == pytest.approx(tone(x, 1000, 1.2), abs=0.02)
+    t = compile_timeline(edit(take(tmp_path), "duck k1"), {})
+    assert any(f.code == "DUCK_NOOP" and f.sev == "advisory" for f in t.findings)
+
+
+def test_system_gain_does_not_follow_voice(tmp_path):
+    base = take(tmp_path, system=True)
+    doc = replace(base, sources={k: replace(v, group="") for k, v in base.sources.items()})
+    doc = edit(doc, "drop k1", "keep game@0s game@1s", "keep c0@2s c0@3s lead=0.2s", "audio-fx k2 gain=-12", "duck 0s")
+    assert tone(pcm(doc, tmp_path), 400, 0.9) == pytest.approx(-14, abs=0.1)
+
+
+def test_splice_only_near_preview(tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+
+    folders = []
+    original = renderer.splice
+
+    def capture(span, lo, hi, chain, mutes, folder, cache):
+        folders.append(folder.parent)
+        return original(span, lo, hi, chain, mutes, folder, cache)
+
+    monkeypatch.setattr(renderer, "splice", capture)
+    doc = edit(take(tmp_path), "mute 2s-3s")
+    pcm(doc, tmp_path, 0, 30)
+    assert not folders
+    pcm(doc, tmp_path, 45, 60)
+    assert folders == [tmp_path / ".ve/cache"]
+
+
+def test_incoming_system_ramp(tmp_path):
+    base = edit(take(tmp_path, system=True), "edge k1 end c0@1s", "keep c0@2s c0@3s", "audio-fx k1 gain=-90 track=system")
+    reference = pcm(edit(base, "audio-fx k2 gain=-12 track=system"), tmp_path)
+    ramped = pcm(edit(base, "audio-fx k2 gain=-12 track=system ramp=1s"), tmp_path)
+    assert tone(reference, 1000, 0.94) > -50
+    assert tone(ramped, 1000, 0.94) == pytest.approx(tone(reference, 1000, 0.94), abs=0.02)
+
+
+def test_offset_envelope(tmp_path):
+    from vedit.v2.audio_craft import envelope
+
+    path = tmp_path / "offset.mkv"
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=32x32:d=1",
+            "-itsoffset",
+            "0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=0.5",
+            "-c:a",
+            "pcm_s16le",
+            path,
+        ]
+    )
+    levels = envelope(SourceTrack("a", "microphone", str(path)), tmp_path, None)
+    assert np.all(levels[:29] <= -100) and np.all(levels[31:75] > -30)

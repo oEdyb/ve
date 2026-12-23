@@ -1,4 +1,5 @@
 import contextlib
+import re
 import shlex
 import signal
 import sys
@@ -116,7 +117,7 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             head,
             ops,
             alt + ":" if alt else "",
-            words={**read_words(head), **attached} if any(o.name in ("skip", "air") for o in ops) else None,
+            words={**read_words(head), **attached} if any(o.name in ("skip", "air", "edge") for o in ops) else None,
         )
     if args.scope:
         words = read_words(head)
@@ -395,6 +396,9 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
         if args.out
         else root / ("timeline.otio" if otio else "proxy.mp4" if verb == "render" and args.proxy else "render.mp4")
     )
+    if verb == "render" and args.span is not None and not args.out:
+        slug = re.sub(r"[^\w.-]+", "-", args.span).strip("-") or "span"
+        out = root / f"proxy-{slug}.mp4"
     if out.suffix.lower() != (".otio" if otio else ".mp4"):
         raise Refused("Unexpected output extension", "ve render --help")
     result: dict[str, object] = dict(path=str(out))
@@ -427,11 +431,16 @@ def _terminate(signum: int, _frame: object) -> None:
 def main() -> int:
     if threading.current_thread() is not threading.main_thread():
         return _main()
-    previous = signal.signal(signal.SIGTERM, _terminate)
+    signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        signals.append(signal.SIGHUP)
+    previous = {sig: signal.signal(sig, _terminate) for sig in signals}
     try:
         return _main()
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        media.kill_all()
 
 
 def _main() -> int:

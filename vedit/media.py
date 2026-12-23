@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import re
 import shutil
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from fractions import Fraction
@@ -21,6 +24,33 @@ SR = 48000
 CUDA_LIBS = os.environ.get("VE_CUDA_LIBS", "/usr/local/lib/ollama/cuda_v12")
 MATTE_TOOL = Path(__file__).resolve().parents[1] / "matte"
 MATTE_TIMEOUT_S = 3600
+
+
+_LIVE_PGIDS: set[int] = set()
+_LIVE_LOCK = threading.Lock()
+
+
+def kill_all() -> None:
+    with _LIVE_LOCK:
+        groups = _LIVE_PGIDS.copy()
+
+    def send(pgid: int, sig: int) -> bool:
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+
+    groups = {pid for pid in groups if send(pid, signal.SIGTERM)}
+    deadline = time.monotonic() + 0.5
+    while groups and time.monotonic() < deadline:
+        time.sleep(0.01)
+        groups = {pid for pid in groups if send(pid, 0)}
+    for pid in groups:
+        send(pid, signal.SIGKILL)
+
+
+atexit.register(kill_all)
 
 
 class ToolFailed(Exception):
@@ -68,6 +98,8 @@ def run(
         ) as proc,
     ):
         try:
+            with _LIVE_LOCK:
+                _LIVE_PGIDS.add(proc.pid)
             stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -78,6 +110,9 @@ def run(
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             raise
+        finally:
+            with _LIVE_LOCK:
+                _LIVE_PGIDS.discard(proc.pid)
         done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
