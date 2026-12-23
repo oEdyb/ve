@@ -400,3 +400,27 @@ def test_offset_envelope(tmp_path):
     )
     levels = envelope(SourceTrack("a", "microphone", str(path)), tmp_path, None)
     assert np.all(levels[:29] <= -100) and np.all(levels[31:75] > -30)
+
+
+def test_mute_spanning_cuts_and_skip(tmp_path):
+    base = edit(take(tmp_path), "edge k1 end c0@1s", "keep c0@1s c0@2s", "keep c0@2s c0@3s")
+    span_doc = edit(base, "mute k1 to=k3")
+    x = pcm(span_doc, tmp_path)
+    assert all(tone(x, 400, t, 0.3) < -42 for t in (0.3, 1.3, 2.3))
+
+    dur_doc = edit(base, "mute k1 dur=2s")
+    y = pcm(dur_doc, tmp_path)
+    assert tone(y, 400, 0.3, 0.3) < -42 and tone(y, 400, 1.3, 0.3) < -42 and tone(y, 400, 2.3, 0.3) > -20
+
+    skip_doc = edit(take(tmp_path), "mute k1", "skip k1 c0@1s c0@2s")
+    z = pcm(skip_doc, tmp_path)
+    assert tone(z, 400, 0.3, 0.3) < -42 and tone(z, 400, 1.3, 0.3) < -42
+
+
+def test_subframe_owned_mute_dropped(tmp_path):
+    base = take(tmp_path)
+    src = replace(base.sources["c0"], fps_num=60, fps_den=1)
+    doc = replace(base, canvas=Canvas(160, 90, 30, 1), sources={"c0": src})
+    doc = edit(doc, "edge k1 end c0@2s", "air k1 500ms", "edge k1 end c0@2.017s")
+    assert not doc.tracks.audio_fx
+    assert not compile_timeline(doc, {}).findings

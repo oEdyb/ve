@@ -157,14 +157,37 @@ def test_shutdown_handlers(monkeypatch):
     from vedit.v2 import cli
 
     signals = [signal.SIGTERM, signal.SIGHUP]
-    previous = [signal.getsignal(sig) for sig in signals]
-    cleaned = []
+    orig_hup = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    try:
+        previous = [signal.getsignal(sig) for sig in signals]
+        cleaned = []
 
-    def check():
-        assert all(signal.getsignal(sig) == cli._terminate for sig in signals)
-        return 0
+        def check():
+            assert all(signal.getsignal(sig) == cli._terminate for sig in signals)
+            return 0
 
-    monkeypatch.setattr(cli, "_main", check)
-    monkeypatch.setattr(media, "kill_all", lambda: cleaned.append(True))
-    assert main() == 0
-    assert cleaned and [signal.getsignal(sig) for sig in signals] == previous
+        monkeypatch.setattr(cli, "_main", check)
+        monkeypatch.setattr(media, "kill_all", lambda: cleaned.append(True))
+        assert main() == 0
+        assert cleaned and [signal.getsignal(sig) for sig in signals] == previous
+
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        monkeypatch.setattr(cli, "_main", lambda: 0 if signal.getsignal(signal.SIGHUP) == signal.SIG_IGN else 1)
+        assert main() == 0
+    finally:
+        signal.signal(signal.SIGHUP, orig_hup)
+
+
+def test_plate_gap_and_missing_asset(ve, project):
+    plate = project / "plate.png"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x36:d=0.1", "-frames:v", "1", plate])
+    ve("do", "edge k1 end c0@1s", "keep c0@1s c0@2s")
+    ve("do", f"place f0 {plate} to=f28")
+    findings = ve("show", "findings")["findings"]
+    assert any(f["code"] == "PLATE_GAP" and f["sev"] == "advisory" and f["at"] == "ov1" for f in findings)
+    ve("do", "accept PLATE_GAP ov1")
+    assert not any(f["code"] == "PLATE_GAP" for f in ve("show", "findings")["findings"])
+    ve("do", "place k1 missing.png")
+    findings = ve("show", "findings")["findings"]
+    assert any(f["code"] == "MISSING_ASSET" and f["sev"] == "hard" and f["at"] == "ov2" for f in findings)
+    assert ve("check", code=4)["code"] == "HARD_CHECK"

@@ -30,7 +30,7 @@ from .render import render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, discover
-from .views import inspect_view, show, span_frames
+from .views import inspect_view, missing_files, show, span_frames
 
 
 def success(
@@ -38,9 +38,7 @@ def success(
 ) -> dict[str, object]:
     current = versioned(doc, version)
     t = compile_timeline(current, read_words(current), new_audio=new_audio)
-    missing = [
-        Finding("MISSING_SOURCE", "hard", s.id, s.media, "ve show status") for s in doc.sources.values() if not Path(s.media).is_file()
-    ]
+    missing = missing_files(t)
     return dict(
         ok=True,
         rev=doc.rev,
@@ -348,8 +346,8 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     if any(f.sev == "hard" for f in t.findings):
         raise HardCheck("Hard findings", "ve show findings")
     if verb == "check":
-        if any(not Path(s.media).is_file() for s in doc.sources.values()):
-            raise HardCheck("Missing media", "ve show status")
+        if missing_files(t, root):
+            raise HardCheck("Missing media", "ve show findings")
         data = dict(final=args.final, render_verified=False)
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
@@ -432,7 +430,7 @@ def main() -> int:
     if threading.current_thread() is not threading.main_thread():
         return _main()
     signals = [signal.SIGTERM]
-    if hasattr(signal, "SIGHUP"):
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
         signals.append(signal.SIGHUP)
     previous = {sig: signal.signal(sig, _terminate) for sig in signals}
     try:

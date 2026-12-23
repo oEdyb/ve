@@ -462,9 +462,11 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
 
     def clipped(item: Op, segment: CutItem) -> Op | None:
         src = doc.sources[segment.source]
-        native = Fraction(src.fps_num, src.fps_den) or Fraction(doc.canvas.fps_num, doc.canvas.fps_den)
+        rate = Fraction(doc.canvas.fps_num, doc.canvas.fps_den)
+        native = Fraction(src.fps_num, src.fps_den) or rate
         fps = float(native)
         left, right_pin = split_range(item.args[0])
+        seg_start: float | None = None
         try:
             begin = seconds(left, segment.source, {}, fps)
             finish = seconds(right_pin, segment.source, {}, fps)
@@ -473,13 +475,23 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
                     # Transcript-free branch views still clamp to the compiled shot.
                     continue
                 point = seconds(boundary, segment.source, words or {}, fps, bool(is_end))
+                if not is_end:
+                    seg_start = point
                 if is_end and finish > point:
                     finish, right_pin = point, pin(point)
                 elif not is_end and begin < point:
                     begin, left = point, pin(point)
         except (KeyError, IndexError) as exc:
             raise Refused("Unresolved mute boundary", "ve show words") from exc
-        if round(begin * native) >= round(finish * native):
+        a_nat, b_nat = round(begin * native), round(finish * native)
+        if a_nat >= b_nat:
+            return None
+        speed = Fraction(str(segment.speed))
+        if seg_start is not None:
+            origin = round(seg_start * native)
+            if round((b_nat - origin) * rate / native / speed) <= round((a_nat - origin) * rate / native / speed):
+                return None
+        elif round((b_nat - a_nat) * rate / native / speed) <= 0:
             return None
         rest = tuple(f"cut={segment.id}" if x.startswith("cut=") else x for x in item.args[1:])
         return replace(item, args=(f"{left}-{right_pin}", *rest))

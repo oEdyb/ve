@@ -168,6 +168,7 @@ def compile_timeline(
         if round(shot.audio_end_s * 48000) <= round(shot.audio_start_s * 48000):
             raise Refused(f"{shot.id}: empty audio window", "Check lead and trail on adjacent cuts")
     t = CompiledTimeline(doc, tuple(shots), (), ())
+    cut_edges = {s.start_frame for s in shots} | {s.end_frame for s in shots}
     if any(op.name == "duck" for op in doc.tracks.audio_fx):
         buses = {src.role == "system" for shot in shots for src in audio_sources(t, shot)}
         if len(buses) < 2:
@@ -191,6 +192,8 @@ def compile_timeline(
                     lo, hi = shot.start_frame, shot.end_frame
                 elif op.name == "mute" and "cut" in opts:
                     lo, hi = _owned_range(t, target, opts["cut"])
+                    if lo == hi and not opts.keys() & {"dur", "to"}:
+                        continue
                 else:
                     lo = resolve(t, target, words)
                     if span_pin(target):
@@ -226,6 +229,24 @@ def compile_timeline(
                 cameras = (src for s in shots if s.start_frame < hi and s.end_frame > lo for src in t.tracks(s) if src.role == "camera")
                 if any(src.width and src.height and min(src.width, src.height) < 2 * float(opts["zoom"]) for src in cameras):
                     raise Refused("Webcam crop smaller than two pixels", "Reduce layout zoom")
+            if op.name == "place" and cut_edges:
+                gaps: list[str] = []
+                for edge_name, frame in (("start", lo), ("end", hi)):
+                    if frame in cut_edges:
+                        continue
+                    near = min(cut_edges, key=lambda e: abs(e - frame))
+                    if 0 < abs(frame - near) <= 3:
+                        gaps.append(f"{edge_name} f{frame} is {frame - near:+d}f from cut f{near}")
+                if gaps:
+                    findings.append(
+                        Finding(
+                            "PLATE_GAP",
+                            "advisory",
+                            op.id,
+                            f"Plate {', '.join(gaps)} (possible flash)",
+                            f'Align {op.id} with cut boundary or ve do "accept PLATE_GAP {op.id}"',
+                        )
+                    )
             pins.append((op, lo, hi))
     return CompiledTimeline(
         doc,

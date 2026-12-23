@@ -253,7 +253,7 @@ def _bus(
             direct = op.args[0] in cut_ids
             whole = direct and not opts.keys() & {"dur", "to"}
             if op.name == "mute":
-                owner = opts.get("cut", op.args[0] if direct else "")
+                owner = opts.get("cut", op.args[0] if whole else "")
                 if owner and owner != shot.id:
                     continue
                 if whole:

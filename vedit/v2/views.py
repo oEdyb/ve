@@ -9,10 +9,30 @@ from . import comments, inspect
 from .core.comments import Comment
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS
-from .core.schema import Refused, SourceTrack
+from .core.schema import Finding, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, WordTiming
 from .core.unused import filter_duration, phrase_tokens, search_unused, target_gaps, unused_gaps
 from .signals import analyze_timeline, cached_loud_peaks
+
+
+def missing_files(t: CompiledTimeline, root: Path | None = None) -> list[Finding]:
+    base = root or Path.cwd()
+    doc = t.doc
+    found = [
+        Finding("MISSING_SOURCE", "hard", s.id, s.media, "ve show status")
+        for s in doc.sources.values()
+        if not (base / s.media).is_file()
+    ]
+    for op, _, _ in t.pins:
+        if op.name not in ("place", "music", "sfx"):
+            continue
+        ref = op.args[1]
+        raw = doc.assets[ref].path if ref in doc.assets else ref
+        if op.name == "place" and raw.lower().endswith((".html", ".htm")):
+            continue
+        if not (base / raw).is_file():
+            found.append(Finding("MISSING_ASSET", "hard", op.id, f"Missing file: {raw}", f've do "remove {op.id}"'))
+    return found
 
 
 def span_frames(t: CompiledTimeline, value: str) -> tuple[int, int]:
@@ -157,7 +177,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 truncated=len(items) > limit,
             )
         case "findings":
-            return dict(findings=t.findings[:limit], total=len(t.findings), truncated=len(t.findings) > limit)
+            all_findings = (*t.findings, *missing_files(t, root))
+            return dict(findings=all_findings[:limit], total=len(all_findings), truncated=len(all_findings) > limit)
         case "at":
             if not args.target:
                 raise Refused("Missing target", "ve show at 1s")
