@@ -199,6 +199,10 @@ def parse_op(line: str) -> Op:
         flags += ("depth=", "matte=")
     if name == "layout":
         flags += ("zoom=", "fx=", "fy=", "mirror=")
+    if name == "place":
+        flags += ("cue=",)
+    if name in ("hook", "text") and any(x.startswith("cue=") for x in args):
+        raise Refused("cue= requires a video plate", HELP)
     params = [x for x in args if x.startswith(flags)]
     args = [x for x in args if not x.startswith(flags)]
     opts = options(tuple(params))
@@ -274,8 +278,11 @@ def parse_op(line: str) -> Op:
                 if not math.isfinite(db) or db > 0 or (k == "depth" and db == 0):
                     raise ValueError
                 continue
+            if k == "cue" and name == "place":
+                duration(v, zero=True)
+                continue
             if k in ("depth", "matte"):
-                if not v or (k == "depth" and v not in ("front", "behind")):
+                if not v or (k == "depth" and v not in ("front", "behind") and not (name == "place" and v == "screen")):
                     raise ValueError
                 continue
             if k == "mirror":

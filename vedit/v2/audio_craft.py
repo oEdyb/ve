@@ -22,10 +22,15 @@ FloatArray = npt.NDArray[np.float32]
 Effect = tuple[Op, int, int]
 
 
-def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
+def feature_key(src: SourceTrack) -> str:
     path = Path(src.media)
     st = path.stat()
-    key = hashlib.sha256(f"room-v2:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    return hashlib.sha256(f"room-v2:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
+def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
+    path = Path(src.media)
+    key = feature_key(src)
     dest = (cache.root if cache else folder) / f"room-{key}.f32"
     if not dest.exists() or (cache and not cache.reusable(key, dest)):
         # FFmpeg streams the take. Only one scalar per 10 ms crosses into Python.

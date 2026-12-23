@@ -1,5 +1,6 @@
 import hashlib
 import math
+from collections.abc import Iterator
 from fractions import Fraction
 
 import msgspec
@@ -131,6 +132,37 @@ def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]]) -> dict
     return result
 
 
+def screen_plate(op: Op) -> bool:
+    return op.name == "place" and options(op.args).get("depth") == "screen"
+
+
+def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[Shot, float, float, list[Op]]]:
+    for shot in t.shots:
+        a, b = max(start, shot.start_frame), min(stop, shot.end_frame)
+        if a >= b:
+            continue
+        marks = sorted(
+            {a, b, *(f for op, lo, hi in t.pins if op.name in ("layout", "cam", "zoom") or screen_plate(op) for f in (lo, hi) if a < f < b)}
+        )
+        for left, right in zip(marks, marks[1:], strict=False):
+            yield shot, left, right, [op for op, lo, hi in t.pins if lo <= left < hi]
+
+
+def covers_camera(t: CompiledTimeline, lo: int, hi: int) -> bool:
+    for shot, a, b, active in segments(t, lo, hi):
+        layout = next((x.args[1] for x in reversed(active) if x.name in ("layout", "cam")), str(t.doc.over.get("layout")))
+        if layout.startswith("inset") and any(
+            src.role == "camera"
+            and src.width > 0
+            and src.height > 0
+            and shot.source_at(a, t.fps) < src.offset_s + src.duration_s
+            and shot.source_at(b, t.fps) > src.offset_s
+            for src in t.tracks(shot)
+        ):
+            return True
+    return False
+
+
 def compile_timeline(
     doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_audio: frozenset[str] = frozenset()
 ) -> CompiledTimeline:
@@ -210,6 +242,10 @@ def compile_timeline(
         for op in ops:
             if op.name == "place":
                 asset = doc.assets.get(op.args[1])
+                if (asset.path if asset else op.args[1]).lower().endswith((".png", ".jpg", ".jpeg", ".webp")) and duration(
+                    options(op.args).get("cue", "0s"), zero=True
+                ):
+                    raise Refused("cue= requires a video plate", "Remove cue= on still images")
                 if (asset.path if asset else op.args[1]).lower().endswith((".html", ".htm")):
                     findings.append(Finding("HTML_UNRASTERIZED", "hard", op.id, "Rasterize HTML first", "ve run html --help"))
             opts = options(op.args)
@@ -281,6 +317,17 @@ def compile_timeline(
     from .flow import finding_fingerprint, flow_findings
 
     t = msgspec.structs.replace(t, pins=tuple(pins))
+    for op, lo, hi in pins:
+        if op.name == "place" and options(op.args).get("depth", "front") == "front" and covers_camera(t, lo, hi):
+            findings.append(
+                Finding(
+                    "CAM_COVERED",
+                    "advisory",
+                    op.id,
+                    "Foreground plate covers active webcam inset",
+                    f'Use depth=screen on {op.id} or ve do "accept CAM_COVERED {op.id}"',
+                )
+            )
     findings.extend(flow_findings(t, words))
     retained = beat_status(t, words)
     for beat in doc.beats:

@@ -49,3 +49,10 @@ label every contributing role, including screen text used in a reaction.
   ]
 }
 ```
+
+### Screen plates and review evidence
+
+A screen plate replaces the screen under camera framing. Its cue is on the program
+frame grid. Foreground plates retain their ordering and warn on covered insets.
+Join acoustics are opt-in, cached by effective source windows and audio edits.
+Offline source indexing uses take seconds and limits frame access to allowed review spans.

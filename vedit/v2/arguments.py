@@ -61,6 +61,7 @@ def parse() -> argparse.Namespace:
     show.add_argument("target", nargs="?")
     show.add_argument("--min", help="Minimum unused gap duration (default 2s)")
     show.add_argument("--search", help="Find a phrase in kept words or unused footage")
+    show.add_argument("--analyze", action="store_true", help="Measure acoustic changes at joins")
     show.add_argument("--full", action="store_true", help="Include complete source records or clean joins")
     show.add_argument("--span")
     show.add_argument("--limit", type=int, help="Maximum rows to return")
@@ -116,6 +117,7 @@ def parse() -> argparse.Namespace:
     listen.add_argument("target", nargs="?", help="joins accepts jN or N, omit for all joins. at takes a timeline span")
     check = verbs.add_parser("check")
     check.add_argument("--final", action="store_true")
+    check.add_argument("--audio", action="store_true")
     play = verbs.add_parser("play")
     play.add_argument("--port", type=int, default=0)
     render = verbs.add_parser("render")
@@ -151,6 +153,8 @@ def parse() -> argparse.Namespace:
     if args.verb == "show":
         if (args.unused or args.kind or args.source) and args.mode != "index":
             raise Refused("Expected index mode", "ve show index")
+        if args.analyze and args.mode != "joins":
+            raise Refused("--analyze requires joins", "ve show joins --analyze")
         if args.full and args.mode not in ("status", "joins"):
             raise Refused("--full requires status or joins", "ve show status --full")
         if args.mode != "unused" and args.min is not None:

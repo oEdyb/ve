@@ -1,0 +1,252 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from vedit import media
+from vedit.v2.cli import main
+from vedit.v2.core.ops import apply_ops, parse_op
+from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, Refused, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.ingest import read_index
+from vedit.v2.render import render
+from vedit.v2.store import load
+
+
+@pytest.fixture
+def ve(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["ve", *args])
+        status = main()
+        result = json.loads(capsys.readouterr().out)
+        assert not status, result
+        return result
+
+    return invoke
+
+
+@pytest.fixture
+def doc(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sources = {}
+    for role, color in (("screen", "black"), ("camera", "blue")):
+        path = f"{role}.mkv"
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=320x180:r=30:d=2", "-c:v", "ffv1", path])
+        key = "c0" if role == "screen" else "c0.camera"
+        sources[key] = SourceTrack(key, role, path, width=320, height=180, duration_s=2, group="c0")
+    Image.new("RGB", (320, 180), "red").save("red.png")
+    return ProjectDoc(
+        state="ingested",
+        canvas=Canvas(320, 180),
+        sources=sources,
+        cuts=(CutItem("k1", "c0", "f0", "f13"), CutItem("k2", "c0", "f18", "f35")),
+    )
+
+
+def test_webcam(doc, tmp_path):
+    for depth in ("", " depth=screen"):
+        edited, _ = apply_ops(doc, [parse_op("layout k1 inset-br"), parse_op("place k1 red.png" + depth)])
+        t = compile_timeline(edited, {})
+        assert any(f.code == "CAM_COVERED" for f in t.findings) == (not depth)
+        im = Image.open(render(t, tmp_path / f"{bool(depth)}.png", start=4, end=5, backend="ffmpeg")).convert("RGB")
+        assert im.getpixel((20, 20))[0] > 220
+        assert im.getpixel((270, 150))[2 if depth else 0] > 220
+        if not depth:
+            accepted, _ = apply_ops(edited, [parse_op("accept CAM_COVERED ov1")])
+            assert not any(f.code == "CAM_COVERED" for f in compile_timeline(accepted, {}).findings)
+    with pytest.raises(Refused, match="requires a video"):
+        compile_timeline(apply_ops(doc, [parse_op("place k1 red.png cue=500ms")])[0], {})
+
+
+@pytest.mark.parametrize(
+    "op", ["text k1 hi depth=screen", "hook k1 hi cue=1s", "text k1 hi cue=1s", "place k1 file cue=-1s", "place k1 file cue=nans"]
+)
+def test_invalid_options(op):
+    with pytest.raises(Refused):
+        parse_op(op)
+
+
+@pytest.mark.parametrize("depth", ["screen", "front"])
+def test_plate_phase(doc, tmp_path, depth):
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=320x180:r=15:d=2,geq=lum='20+7*N':cb=128:cr=128",
+            "-c:v",
+            "ffv1",
+            "plate.mkv",
+        ]
+    )
+    t = compile_timeline(apply_ops(doc, [parse_op(f"place f2 plate.mkv to=f28 depth={depth} cue=1s")])[0], {})
+
+    def levels(name, **kwargs):
+        path = render(t, tmp_path / name, backend="ffmpeg", **kwargs)
+        return list(media.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"]).stdout)
+
+    direct = levels("direct.mp4", start=0, end=30)
+    assert len(direct) == 30
+    assert max(direct[:2] + direct[28:]) < 5
+    # Decode the native plate separately with FFmpeg's RGBA/YUVA range conversions.
+    # No timing filters: 1s is native frame 15, held for two program frames.
+    reference = media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            "plate.mkv",
+            "-vf",
+            "format=rgba,scale=320:-2,format=yuva420p,format=yuv420p,scale=1:1,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ]
+    ).stdout
+    expected = [reference[15 + n // 2] for n in range(26)]
+    assert direct[2:28] == pytest.approx(expected, abs=3)
+    assert levels("full.mp4", project_dir=tmp_path) == pytest.approx(direct, abs=2)
+    assert levels("partial.mp4", start=13, end=25) == pytest.approx(direct[13:25], abs=2)
+
+
+@pytest.mark.parametrize(("voice", "room", "excited"), [(7, 0, False), (0, 9, False), (0, 0, True)])
+def test_acoustic(ve, voice, room, excited, monkeypatch):
+    for i in range(2):
+        speech = 0.1 * 10 ** (i * voice / 20)
+        quiet = 0.001 * 10 ** (i * room / 20)
+        peak = 2.75 if excited and i else 1
+        signal = f"aevalsrc='sin(2*PI*400*t)*if(lt(mod(t,1),0.6),{speech}*if(lt(t,0.2),{peak},1),{quiet})':s=48000:d=3"
+        media.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=160x90:r=30:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                signal,
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+                f"{i}.mkv",
+            ]
+        )
+    ve("init", "0.mkv", "1.mkv", "--preset", "short")
+    assert ve("show", "joins", "j1")["data"]["joins"][0]["acoustic"] == "not_run"
+    result = ve("show", "joins", "--analyze")
+    info = result["data"]["joins"][0]["acoustic"]
+    assert info["voice_step_db"] == pytest.approx(voice, abs=0.2)
+    assert info["room_step_db"] == pytest.approx(room, abs=0.2)
+    assert any(f["code"] == "SOUND_JUMP" for f in result["findings"]) == (not excited)
+    if voice:
+        assert info["repair"] == "audio-fx k2 gain=-7dB track=microphone"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("decoded again")
+
+    monkeypatch.setattr(media, "run", forbidden)
+
+    def stamps():
+        return {p: p.stat().st_mtime_ns for p in Path(".ve/cache").glob("join-*.json")}
+
+    before = stamps()
+    ve("do", "text k1 Hi")
+    assert ve("show", "joins", "j1")["data"]["joins"][0]["acoustic"] == info
+    check = ve("check", "--audio")["data"]
+    assert check["audio_analyzed"] and check["analyzed_joins"] == 1 and check["sound_jumps"] == int(not excited)
+    assert before == stamps() and len(before) == 1
+    if voice:
+        ve("do", info["repair"])
+        assert ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]["voice_step_db"] == pytest.approx(0, abs=0.2)
+
+
+def test_analyzer(project, ve):
+    result = ve("run", "analyze", "max_frames=2")["data"]
+    manifest = project / ".ve/cache/index-c0.json"
+    assert load(project).sources["c0"].index_path == str(manifest)
+    assert read_index(manifest).v == 1 and ve("show", "index")["data"]["total"]
+    frame = Path(result["frames"][0])
+    assert frame.stem.startswith("c0@") and len(result["frames"]) <= 2
+    im = Image.open(frame).convert("L")
+    assert im.crop((7, 7, 150, 38)).getextrema() == (0, 255)
+    ve("do", "edge k1 end c0@1s")
+    Path("events.json").write_text(json.dumps({"events": [{"kind": "subtitle", "start": 5, "end": 12, "text": "IS IT MORNING?"}]}))
+    ve("run", "analyze", "source=c0", "from_json=events.json", "frames=false")
+    hit = ve("show", "index", "--unused", "--kind", "subtitle")["data"]["events"][0]
+    assert hit["text"] == "IS IT MORNING?" and hit["end"] == 10
+    assert len(read_index(manifest).events) > 1
+
+
+def test_private(project, ve, monkeypatch):
+    ve("do", "section private k1 raw=c0@1s-5s:camera,microphone")
+    monkeypatch.setattr(media, "run", lambda *a, **kw: pytest.fail("decoded redacted screen"))
+    assert not ve("run", "analyze", "section=private")["data"]["frames"]
+    assert not (project / ".ve/analyze").exists()
+
+
+def test_chunk_identity(doc):
+    from vedit.v2.render import _chunk_key
+
+    keys = set()
+    for opts in ("depth=front", "depth=screen", "depth=screen cue=500ms"):
+        edited, _ = apply_ops(doc, [parse_op(f"place k1 camera.mkv {opts}")])
+        t = compile_timeline(edited, {})
+        keys.add(_chunk_key(t, t.shots[0], False, "h264", "libx264"))
+    assert len(keys) == 3
+
+
+def test_displaced_join_and_boundary_evidence(tmp_path, monkeypatch):
+    import numpy as np
+    from msgspec.structs import replace
+
+    from vedit.v2 import audio_analysis
+    from vedit.v2.core.ops import WordTiming
+
+    sources = {}
+    for i in range(2):
+        key = f"c{i}"
+        for role in ("screen", "system", "microphone"):
+            name = key if role == "screen" else f"{key}.{role}"
+            path = tmp_path / name
+            path.touch()
+            sources[name] = SourceTrack(name, role, str(path), duration_s=2, group=key, audio=role != "screen")
+    cuts = (CutItem("k1", "c0", "0s", "2s"), CutItem("k2", "c1", "0s", "2s"))
+    base = ProjectDoc(state="ingested", cuts=cuts, sources=sources)
+    words = {"c1": [WordTiming(0.5, 0.8, "Speech")]}
+
+    def levels(src, *args):
+        data = np.full(200, -40 if src.role == "system" else -60, dtype=np.float32)
+        if src.id == "c1.microphone":
+            data[30:35] = -32
+        return data
+
+    monkeypatch.setattr(audio_analysis, "envelope", levels)
+    records, findings = audio_analysis.analyze(compile_timeline(base, words), words, tmp_path, True)
+    assert not findings and records["j1"].pre_onset_db == 28 and records["j1"].system_cut_db == -40
+    moved = replace(base, cuts=(CutItem("k3", "c0", "0s", "1s"), *cuts))
+    cached, _ = audio_analysis.analyze(compile_timeline(moved, words), words, tmp_path, False)
+    assert cached == {"j2": records["j1"]}
+    muted, _ = apply_ops(base, [parse_op("mute k2 track=microphone")])
+    after, _ = audio_analysis.analyze(compile_timeline(muted, words), words, tmp_path, True)
+    assert after["j1"].pre_onset_db is None and after["j1"].room_step_db is None
+
+
+def test_overlapping_privacy(project, ve):
+    ve("do", "section open k1 raw=c0@1s-4s", "section private k1 raw=c0@2s-3s:camera,microphone")
+    result = ve("run", "analyze", "section=open")["data"]
+    assert result["frames"]
+    for e in read_index(project / ".ve/cache/index-c0.json").events:
+        assert 1 <= e.start < e.end <= 2 or 3 <= e.start < e.end <= 4

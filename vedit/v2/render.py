@@ -19,7 +19,7 @@ from .core.ops import duration, focus, gain_db, options, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot
-from .layers import matte_for, picture, segments, soundtrack
+from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
 
@@ -182,7 +182,17 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
                 vf = f"[{idx}:v]setpts=(PTS-STARTPTS)/{shot.speed},fps={rate},{seg_crop}{fit},setsar=1,format=yuv420p,tpad=start={max(0, round(-pos * t.fps / shot.speed))}:stop_mode=clone:stop={n}"
             else:
                 vf = f"color=black:s={w}x{height}:r={rate}"
-            filters.append(f"{vf},trim=end_frame={n},setpts=PTS-STARTPTS[{label}]")
+            branch = f"{vf},trim=end_frame={n},setpts=PTS-STARTPTS"
+            if src is screen:
+                for k, (op, lo, hi) in enumerate(t.pins):
+                    if not screen_plate(op) or not lo <= a < hi:
+                        continue
+                    path, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
+                    idx = add(path, 0, length)
+                    filters.append(f"{branch}[base{i}_{k}]")
+                    filters.append(f"[{idx}:v]{chain}[screen{i}_{k}]")
+                    branch = f"[base{i}_{k}][screen{i}_{k}]overlay=0:(H-h)/2"
+            filters.append(f"{branch}[{label}]")
         if inset:
             filters.append(overlay)
         if split:
@@ -414,7 +424,7 @@ def _span(
             tmp.unlink(missing_ok=True)
 
 
-CHUNK_VERSION = 2
+CHUNK_VERSION = 3
 
 
 def _stamp(path: str) -> tuple[int, int]:

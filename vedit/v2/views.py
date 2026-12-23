@@ -5,7 +5,7 @@ from pathlib import Path
 
 import msgspec
 
-from . import comments, inspect
+from . import audio_analysis, comments, inspect
 from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
@@ -177,6 +177,9 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 index="index c0 events.json attaches a v1 take_seconds manifest",
                 review=[
                     "ve show joins --full",
+                    "ve show joins --analyze",
+                    "ve check --audio",
+                    "ve run analyze [source=c0] [section=intro] [from_json=events.json] [frames=true] [max_frames=24]",
                     "ve show index --unused --kind subtitle",
                     "ve show sections",
                     "ve show beats",
@@ -192,6 +195,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 keep="keep START END [after=kN | before=kN]",
                 skip="skip CUT LAST_KEPT NEXT_KEPT retains both endpoint words and removes the middle.",
                 examples=[
+                    "place k1 plate.mp4 depth=screen cue=500ms",
                     "words c0 words.json",
                     "air k1 0.35s soft=15ms",
                     "mute c0.2 soft=12ms track=microphone",
@@ -223,10 +227,17 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 for j, s in zip(joins, t.shots[1:], strict=True)
                 if first <= s.start_frame < last and (not args.target or args.target == j.join)
             ]
-            flagged = [j for j in selected if j.continues or issues(t, j)]
-            visible = selected if args.full or args.target else flagged
+            records, jumps = audio_analysis.analyze(t, words, root, args.analyze, {j.join for j in selected})
+            flagged = [j for j in selected if j.continues or issues(t, j) or j.join in jumps]
+            visible = selected if args.full or args.target or args.analyze else flagged
+            join_rows: list[dict[str, object]] = []
+            for j in visible[:limit]:
+                row = join_data(t, j, jumps.get(j.join))
+                row["acoustic"] = records.get(j.join, "not_run")
+                join_rows.append(row)
             return dict(
-                joins=[join_data(t, j) for j in visible[:limit]],
+                joins=join_rows,
+                sound_jumps=list(jumps.values()),
                 clean_count=len(selected) - len(flagged),
                 total=len(selected),
                 truncated=len(visible) > limit,

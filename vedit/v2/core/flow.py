@@ -201,8 +201,10 @@ def issues(t: CompiledTimeline, j: JoinFlow) -> list[Finding]:
     ]
 
 
-def join_data(t: CompiledTimeline, j: JoinFlow) -> dict[str, object]:
+def join_data(t: CompiledTimeline, j: JoinFlow, acoustic_issue: Finding | None = None) -> dict[str, object]:
     findings = issues(t, j)
+    if acoustic_issue:
+        findings.append(acoustic_issue)
     repairs = list(j.repairs)
     repairs.extend(Repair("unmute", (f.fix,)) for f in findings if f.code == "MUTED_SPEECH")
     return dict(

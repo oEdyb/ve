@@ -17,7 +17,7 @@ from msgspec.structs import replace
 from vedit import media
 from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
-from . import comments, inspect, play_cache
+from . import audio_analysis, comments, inspect, play_cache
 from .arguments import Help, parse
 from .cache import Cache
 from .core.audio import planned_audio
@@ -412,6 +412,8 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     if verb == "show":
         data = show(t, args, words, root)
         extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()
+        if args.mode == "joins":
+            extra = tuple(msgspec.convert(data["sound_jumps"], type=list[Finding]))
         return success(doc, data, args.alt, extra)
     if verb in ("look", "listen"):
         return success(doc, inspect_view(t, args, root / ".ve/inspect", comment), args.alt)
@@ -421,6 +423,10 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
         if missing_files(t, root):
             raise HardCheck("Missing media", "ve show findings")
         data = dict(final=args.final, render_verified=False)
+        jumps: dict[str, Finding] = {}
+        if args.audio:
+            records, jumps = audio_analysis.analyze(t, words, root, True)
+            data.update(audio_analyzed=True, sound_jumps=len(jumps), analyzed_joins=len(records))
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
             record = msgspec.json.decode(receipt.read_bytes(), type=dict[str, object])
@@ -453,7 +459,7 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
-        return success(doc, data, args.alt)
+        return success(doc, data, args.alt, tuple(jumps.values()))
     start = end = None
     if verb == "render" and args.span is not None:
         if not args.proxy:

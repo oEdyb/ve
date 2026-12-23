@@ -1,21 +1,25 @@
 import re
-from collections.abc import Iterator
 from pathlib import Path
 
 from .core.audio import sample_at
-from .core.ops import fades, options, text_content
+from .core.ops import duration, fades, options, text_content
 from .core.schema import BackendUnavailable, Op, Refused
-from .core.timeline import CompiledTimeline, Shot, span_fingerprint
+from .core.timeline import CompiledTimeline, screen_plate, span_fingerprint
+from .core.timeline import segments as segments
 
 
-def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[Shot, float, float, list[Op]]]:
-    for shot in t.shots:
-        a, b = max(start, shot.start_frame), min(stop, shot.end_frame)
-        if a >= b:
-            continue
-        marks = sorted({a, b, *(f for op, lo, hi in t.pins if op.name in ("layout", "cam", "zoom") for f in (lo, hi) if a < f < b)})
-        for left, right in zip(marks, marks[1:], strict=False):
-            yield shot, left, right, [op for op, lo, hi in t.pins if lo <= left < hi]
+def plate_input(t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, stop: float, width: int, rate: str) -> tuple[Path, float, str]:
+    name = op.args[1]
+    path = Path(t.doc.assets[name].path if name in t.doc.assets else name)
+    if path.suffix.lower() in (".html", ".htm"):
+        raise BackendUnavailable("HTML playback requires a rasterized plate", "ve run html file=plate.html target=0s")
+    cue = round(duration(options(op.args).get("cue", "0s"), zero=True) * t.fps)
+    first = cue + round(max(0, start - lo))
+    last = cue + round(min(stop, hi) - lo)
+    timing = ""
+    if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        timing = f"fps={rate},tpad=stop_mode=clone:stop=-1,trim=start_frame={first}:end_frame={last},"
+    return path, last / t.fps + 1, f"{timing}settb=expr=1/({rate}),setpts=N+{round(max(0, lo - start))},format=rgba,scale={width}:-2"
 
 
 def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int) -> str:
@@ -102,7 +106,7 @@ def picture(
         key=lambda item: (0 if options(item[1][0].args).get("depth") == "behind" else 1, item[0]),
     )
     for i, (op, lo, hi) in ordered:
-        if op.name not in ("hook", "text", "place") or hi <= start or lo >= stop:
+        if screen_plate(op) or op.name not in ("hook", "text", "place") or hi <= start or lo >= stop:
             continue
         enable = f"enable='between(n,{max(0, lo - start)},{hi - start - 1})'"
         opts = options(op.args)
@@ -118,21 +122,9 @@ def picture(
                 f"{label}drawtext=textfile={path}:expansion=none:fontsize={width // 18}:fontcolor=white:borderw=2:x=(w-tw)/2:y=h*0.7:{enable}{output}"
             )
         else:
-            name = op.args[1]
-            path = Path(t.doc.assets[name].path if name in t.doc.assets else name)
-            if path.suffix.lower() in (".html", ".htm"):
-                raise BackendUnavailable("HTML playback requires a rasterized plate", "ve run html file=plate.html target=0s")
-            offset = max(0, start - lo)
-            timing = ""
-            if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-                # Sample the plate on the program grid before trimming. Seeking
-                # directly can drop the held frame between two slow plate ticks.
-                args.extend(["-t", str((min(stop, hi) - lo) / t.fps + 1)])
-                timing = f"fps={rate},tpad=stop_mode=clone:stop=-1,trim=start_frame={round(offset)}:end_frame={round(min(stop, hi) - lo)},"
-            args.extend(["-i", path])
-            filters.append(
-                f"[{index}:v]{timing}settb=expr=1/({rate}),setpts=N+{round(max(0, lo - start))},format=rgba,scale={width}:-2[plate{i}]"
-            )
+            path, length, chain = plate_input(t, op, lo, hi, start, stop, width, rate)
+            args.extend(["-t", str(length), "-i", path])
+            filters.append(f"[{index}:v]{chain}[plate{i}]")
             filters.append(f"{label}[plate{i}]overlay=0:(H-h)/2:{enable}{output}")
             index += 1
         if behind:
