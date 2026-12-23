@@ -9,19 +9,67 @@ from . import comments, inspect
 from .core.comments import Comment
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS
-from .core.schema import Refused
-from .core.timeline import CompiledTimeline, WordTiming
-from .core.unused import filter_duration, search_unused, target_gaps, unused_gaps
+from .core.schema import Refused, SourceTrack
+from .core.timeline import CompiledTimeline, Shot, WordTiming
+from .core.unused import filter_duration, phrase_tokens, search_unused, target_gaps, unused_gaps
 from .signals import analyze_timeline, cached_loud_peaks
 
 
-def span(t: CompiledTimeline, value: str) -> tuple[float, float]:
+def span_frames(t: CompiledTimeline, value: str) -> tuple[int, int]:
     a, _, b = value.partition("-")
-    start = inspect.frame(t, a) / t.fps
-    end = inspect.frame(t, b) / t.fps if b else start + 2
+    start = inspect.frame(t, a)
+    end = next((s.end_frame for s in t.shots if s.id == (b or a)), None)
+    if end is None:
+        end = inspect.frame(t, b) if b else start + round(2 * t.fps)
     if start >= end:
         raise Refused("Empty span", "ve look span 0s-2s")
     return start, end
+
+
+def span(t: CompiledTimeline, value: str) -> tuple[float, float]:
+    start, end = span_frames(t, value)
+    return start / t.fps, end / t.fps
+
+
+def _summary(s: SourceTrack) -> dict[str, object]:
+    return dict(
+        role=s.role,
+        dur_s=round(s.duration_s, 2),
+        res=f"{s.width}x{s.height}@{round(s.fps_num / s.fps_den, 2):g}" if s.width else None,
+        words=bool(s.words_path),
+        **({"group": s.group} if s.group else {}),
+    )
+
+
+def _words(kept: list[tuple[Shot, int, WordTiming, float]], search: str | None, limit: int) -> dict[str, object]:
+    if search is None:
+        rows = [dict(pin=f"{s.source}.{i}", word=w, at_s=at) for s, i, w, at in kept[:limit]]
+        return dict(words=rows, total=len(kept), truncated=len(kept) > limit)
+    query = phrase_tokens(search)
+    if not query:
+        raise Refused("Empty search phrase", "ve show words --search TEXT")
+    tokens = [(token, j) for j, (_, _, w, _) in enumerate(kept) for token in phrase_tokens(w.text)]
+    values = [token for token, _ in tokens]
+    matches: list[dict[str, object]] = []
+    total = 0
+    for pos, (token, first) in enumerate(tokens):
+        if token != query[0] or values[pos : pos + len(query)] != query:
+            continue
+        total += 1
+        if total <= limit:
+            last = tokens[pos + len(query) - 1][1]
+            shot, i, _, at = kept[first]
+            end, j, _, _ = kept[last]
+            matches.append(
+                dict(
+                    pin=f"{shot.source}.{i}",
+                    end_pin=f"{end.source}.{j}",
+                    cut=shot.id,
+                    at_s=at,
+                    text=" ".join(w.text for _, _, w, _ in kept[first : last + 1]),
+                )
+            )
+    return dict(words=matches, total=total, truncated=total > limit)
 
 
 def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]], root: Path) -> dict[str, object]:
@@ -41,14 +89,11 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             row["peaks"] = cached_loud_peaks(root, d.sources[row["source"]], row["start_s"], row["end_s"], tracks=tuple(d.sources.values()))
         total_s = sum(r["end_s"] - r["start_s"] for r in rows)
         return dict(gaps=rows[:limit], total=len(rows), total_s=round(total_s, 6), below_min=below, truncated=len(rows) > limit)
-    lo, hi = span(t, args.span) if args.span else (0, float("inf"))
+    first, last = span_frames(t, args.span) if args.span else (0, t.frames)
+    lo, hi = first / t.fps, last / t.fps
     limit = max(0, min(100 if args.limit is None else args.limit, 500))
-    pins = [
-        dict(op=o.name, id=o.id, from_f=a, to_f=b, **({"by": o.by} if o.by else {}))
-        for o, a, b in t.pins
-        if a < hi * t.fps and b > lo * t.fps
-    ]
-    shots = [s for s in t.shots if s.start_frame < hi * t.fps and s.end_frame > lo * t.fps]
+    pins = [dict(op=o.name, id=o.id, from_f=a, to_f=b, **({"by": o.by} if o.by else {})) for o, a, b in t.pins if a < last and b > first]
+    shots = [s for s in t.shots if s.start_frame < last and s.end_frame > first]
     match args.mode:
         case "map":
             return timeline_map(t, limit, analyze_timeline(t, root))
@@ -79,13 +124,13 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 pins="c0.0 c0.0< c0.0> c0.0-c0.1 L1 f30 1s c0@1s",
             )
         case "words":
-            rows = [
-                dict(pin=f"{s.source}.{i}", word=w, at_s=at)
+            kept = [
+                (s, i, w, at)
                 for s in shots
                 for i, w in enumerate(words.get(s.source, []))
                 if s.start_s <= w.start_s < s.end_s and lo <= (at := s.start_frame / t.fps + (w.start_s - s.start_s) / s.speed) < hi
             ]
-            return dict(words=rows[:limit], total=len(rows), truncated=len(rows) > limit)
+            return _words(kept, args.search, limit)
         case "cuts":
             cuts = [c for c in d.cuts if not args.span or any(s.id == c.id for s in shots)]
             return dict(cuts=cuts[:limit], shots=shots[:limit], total=len(cuts), truncated=len(cuts) > limit)
@@ -117,7 +162,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
         case _:
             return dict(
                 comments_open=comments.open_count(root),
-                sources=dict(list(d.sources.items())[:limit]),
+                sources={key: s if args.full else _summary(s) for key, s in list(d.sources.items())[:limit]},
                 sources_total=len(d.sources),
                 preset=d.preset,
                 canvas=d.canvas,

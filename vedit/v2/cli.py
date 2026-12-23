@@ -1,6 +1,8 @@
 import contextlib
 import shlex
+import signal
 import sys
+import threading
 from argparse import Namespace
 from collections import Counter
 from fractions import Fraction
@@ -27,7 +29,7 @@ from .render import render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, discover
-from .views import inspect_view, show
+from .views import inspect_view, show, span_frames
 
 
 def success(
@@ -378,6 +380,12 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
         return success(doc, data, args.alt)
+    start = end = None
+    if verb == "render" and args.span is not None:
+        if not args.proxy:
+            raise Refused("--span requires --proxy", "ve render --proxy --span k1-k5")
+        start, end = span_frames(t, args.span)
+        end = min(t.frames, end)
     otio = verb == "export" and args.mode == "otio"
     out: Path = (
         root / args.out
@@ -396,15 +404,34 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             getattr(args, "proxy", False),
             getattr(args, "codec", "h264"),
             getattr(args, "backend", "auto"),
+            start=start,
+            end=end,
             project_dir=root,
             on_chunks=lambda counts: result.update(chunks=counts),
         )
-        if verb == "render":
+        if start is not None and end is not None:
+            result.update(span=[start, end], duration_s=(end - start) / t.fps)
+        elif verb == "render":
             atomic(root / ".ve/last_render.json", dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy))
     return success(doc, result, args.alt)
 
 
+def _terminate(signum: int, _frame: object) -> None:
+    # Let media.run unwind and terminate its isolated process group.
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    if threading.current_thread() is not threading.main_thread():
+        return _main()
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        return _main()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main() -> int:
     code = 0
     try:
         args = parse()

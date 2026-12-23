@@ -35,7 +35,8 @@ def parse() -> argparse.Namespace:
     )
     show.add_argument("target", nargs="?")
     show.add_argument("--min", help="Minimum unused gap duration (default 2s)")
-    show.add_argument("--search", help="Find a phrase in unused footage")
+    show.add_argument("--search", help="Find a phrase in kept words or unused footage")
+    show.add_argument("--full", action="store_true", help="Include complete source records in status")
     show.add_argument("--span")
     show.add_argument("--limit", type=int, help="Maximum rows to return")
     show.add_argument("--rev", type=int)
@@ -95,6 +96,7 @@ def parse() -> argparse.Namespace:
     group = render.add_mutually_exclusive_group()
     group.add_argument("--proxy", action="store_true")
     group.add_argument("--final", action="store_true")
+    render.add_argument("--span", help="Proxy range, e.g. k1-k5, k2 or 0s-60s")
     render.add_argument("--codec", choices=["h264", "hevc", "av1"], default="h264")
     render.add_argument("--backend", choices=["auto", "ffmpeg", "klippt"], default="auto")
     export = verbs.add_parser("export")
@@ -117,8 +119,12 @@ def parse() -> argparse.Namespace:
     if hasattr(args, "msg"):
         args.msg = clean_msg(args.msg)
     if args.verb == "show":
-        if args.mode != "unused" and (args.min is not None or args.search is not None):
-            raise Refused("--min and --search require unused", "ve show unused --help")
+        if args.full and args.mode != "status":
+            raise Refused("--full requires status", "ve show status --full")
+        if args.mode != "unused" and args.min is not None:
+            raise Refused("--min requires unused", "ve show unused --help")
+        if args.mode not in ("unused", "words") and args.search is not None:
+            raise Refused("--search requires words or unused", "ve show words --search TEXT")
         if args.mode == "unused" and args.span is not None:
             raise Refused("Use a source range instead of --span", "ve show unused c0@1s-3s")
         if args.rev is not None and args.mode != "comments":

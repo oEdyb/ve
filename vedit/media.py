@@ -4,9 +4,10 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from fractions import Fraction
 from pathlib import Path
 
@@ -54,8 +55,30 @@ def run(
     wanted = need or gpu_need(argv)
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
-    with gpu.lease(wanted) if wanted else nullcontext():
-        done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout, cwd=cwd, env=tool_env())
+    with (
+        gpu.lease(wanted) if wanted else nullcontext(),
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if stdin is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=tool_env(),
+            start_new_session=True,
+        ) as proc,
+    ):
+        try:
+            stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
+            # The leader can exit before a descendant that ignores SIGTERM.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+        done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
         raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
@@ -75,8 +98,8 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def decode_mono(path: Path, rate: int = SR) -> npt.NDArray[np.float32]:
-    out = run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]).stdout
+def decode_mono(path: Path, rate: int = SR, *, nice: bool = False) -> npt.NDArray[np.float32]:
+    out = run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"], nice=nice).stdout
     return np.frombuffer(out, np.float32)
 
 

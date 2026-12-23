@@ -16,12 +16,14 @@ from .core.schema import SourceTrack
 from .core.timeline import CompiledTimeline, Shot, audio_sources, audio_window
 from .store import atomic
 
+TILE_S = 30.0
+TILE_BUCKETS = int(TILE_S * 4)
 FLOOR = {"audio": 0.01, "motion": 2.0}
 
 
-def _decode(path: Path, kind: str) -> list[float]:
-    if kind == "audio":
-        pcm = media.decode_mono(path, 8000)
+def _decode(path: Path, tile: int | None, duration: float) -> list[float]:
+    if tile is None:
+        pcm = media.decode_mono(path, 8000, nice=True)
         if not pcm.size:
             return []
         full = (pcm.size // 2000) * 2000
@@ -33,13 +35,38 @@ def _decode(path: Path, kind: str) -> list[float]:
             tail = pcm[full:]
             out.append(float(np.sqrt(np.mean(tail * tail))))
         return out
-    raw = media.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "fps=4,scale=64:36,format=gray", "-f", "rawvideo", "-"]).stdout
+    start = tile * TILE_S
+    lead = 0.25 if tile else 0.0
+    length = min(TILE_S, duration - start) + lead
+    raw = media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            str(start - lead),
+            "-t",
+            str(length),
+            "-threads",
+            "2",
+            "-i",
+            path,
+            "-vf",
+            "fps=4,scale=64:36,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        nice=True,
+    ).stdout
     frames = np.frombuffer(raw, np.uint8).reshape(-1, 64 * 36).astype(np.int16)
-    return [0.0, *np.abs(np.diff(frames, axis=0)).mean(axis=1).tolist()]
+    diffs: list[float] = np.abs(np.diff(frames, axis=0)).mean(axis=1).tolist()
+    return diffs if tile else [0.0, *diffs]
 
 
-def _signal_key(sha: str, kind: str) -> str:
-    return "signals-" + hashlib.sha256(f"{sha}:{kind}:4v2".encode()).hexdigest()[:16]
+def _signal_key(sha: str, kind: str, tile: int | None = None) -> str:
+    version = "4v2" if tile is None else f"{tile}:tile30v1"
+    return "signals-" + hashlib.sha256(f"{sha}:{kind}:{version}".encode()).hexdigest()[:16]
 
 
 def cached_loud_peaks(
@@ -67,19 +94,19 @@ def cached_loud_peaks(
     return []
 
 
-def _curve(cache: Cache, root: Path, src: SourceTrack, kind: str) -> list[float] | None:
+def _curve(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
     path = root / src.media
     if not path.is_file():
         return None
     try:
         sha = src.sha256 or cache.file_fingerprint(path)
-        key = _signal_key(sha, kind)
+        key = _signal_key(sha, kind, tile)
         file = cache.root / f"{key}.json"
         try:
             return msgspec.json.decode(file.read_bytes(), type=list[float] | None)
         except (FileNotFoundError, msgspec.DecodeError):
             try:
-                values: list[float] | None = _decode(path, kind)
+                values: list[float] | None = _decode(path, tile, src.duration_s)
             except (OSError, ValueError, media.ToolFailed, TimeoutExpired):
                 values = None
             atomic(file, values)
@@ -106,19 +133,15 @@ def analyze_timeline(t: CompiledTimeline, root: Path, max_buckets: int = 240) ->
     motion = [0.0] * count
     seen = {"audio": False, "motion": False}
     cache = Cache(root)
-    curves: dict[tuple[str, str], list[float] | None] = {}
+    curves: dict[tuple[str, str, int | None], list[float] | None] = {}
 
     def add(shot: Shot, src: SourceTrack, kind: str, out: list[float], left: float, right: float) -> None:
         begin, end, seek = audio_window(shot, src, t.fps, left, right)
+        if kind == "motion":
+            # Rounding to output frames can extend a trim into the next tile.
+            end = min(end, left + (shot.end_s - shot.start_s) / shot.speed)
         if begin >= end:
             return
-        key = (src.sha256 or src.media, kind)
-        if key not in curves:
-            curves[key] = _curve(cache, root, src, kind)
-        values = curves[key]
-        if values is None:
-            return
-        seen[kind] = True
         # Weight partial source samples at trims and bucket boundaries.
         # Rounding step down can leave a tail. Fold it into the final bucket.
         first = min(count - 1, max(0, int(begin / step)))
@@ -127,7 +150,21 @@ def analyze_timeline(t: CompiledTimeline, root: Path, max_buckets: int = 240) ->
             b = duration if i == count - 1 else (i + 1) * step
             lo = (seek + (max(a, begin) - begin) * shot.speed) * 4
             hi = (seek + (min(b, end) - begin) * shot.speed) * 4
-            total = sum(values[j] * (min(j + 1, hi) - max(j, lo)) for j in range(int(lo), min(len(values), math.ceil(hi))))
+            total = 0.0
+            j = math.floor(round(lo, 9))
+            last = math.ceil(round(hi, 9))
+            while j < last:
+                tile = j // TILE_BUCKETS if kind == "motion" else None
+                base = (tile or 0) * TILE_BUCKETS
+                stop = min(last, base + TILE_BUCKETS) if tile is not None else last
+                key = (src.sha256 or src.media, kind, tile)
+                if key not in curves:
+                    curves[key] = _curve(cache, root, src, kind, tile)
+                values = curves[key]
+                if values is not None:
+                    seen[kind] = True
+                    total += sum(values[k - base] * (min(k + 1, hi) - max(k, lo)) for k in range(j, min(stop, base + len(values))))
+                j = stop
             out[i] += total / (4 * shot.speed * (b - a))
 
     try:

@@ -86,7 +86,8 @@ def render(
         raise Refused("Empty inspection range", "ve show cuts")
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
-    if backend == "klippt" or (backend == "auto" and klippt.available()):
+    partial_proxy = proxy and not full and project_dir is not None and not video_filter
+    if backend == "klippt" or (backend == "auto" and not partial_proxy and klippt.available()):
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)
@@ -112,9 +113,11 @@ def render(
         except (BackendUnavailable, Refused):
             if backend == "klippt":
                 raise
-    if full and not still and not audio_only:
+    shots = tuple(s for s in t.shots if start <= s.start_frame and s.end_frame <= stop) if partial_proxy else ()
+    aligned = bool(shots) and shots[0].start_frame == start and shots[-1].end_frame == stop
+    if (full or aligned) and not still and not audio_only:
         root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), out.parent)
-        counts = _chunked(t, out, root, proxy, codec)
+        counts = _chunked(t, out, root, proxy, codec) if full else _chunked(t, out, root, proxy, codec, shots=shots)
         if on_chunks:
             on_chunks(counts)
     else:
@@ -418,14 +421,16 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, master: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _chunks(t: CompiledTimeline, cache: Cache, folder: Path, proxy: bool, codec: str, encoder: str) -> tuple[Path, int]:
+def _chunks(
+    t: CompiledTimeline, shots: tuple[Shot, ...], cache: Cache, folder: Path, proxy: bool, codec: str, encoder: str
+) -> tuple[Path, int]:
     rendered = 0
     listing = folder / "list.txt"
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
     with listing.open("w") as stream:
-        for i, shot in enumerate(t.shots):
+        for i, shot in enumerate(shots):
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
             if not cache.reusable(key, path):
@@ -440,7 +445,11 @@ def _chunks(t: CompiledTimeline, cache: Cache, folder: Path, proxy: bool, codec:
     return listing, rendered
 
 
-def _chunked(t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str) -> dict[str, int]:
+def _chunked(
+    t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str, *, shots: tuple[Shot, ...] | None = None
+) -> dict[str, int]:
+    if shots is None:
+        shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
     cache = Cache(root)
     try:
@@ -448,7 +457,7 @@ def _chunked(t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str
             folder = Path(work)
             for encoder in _encoders(codec):
                 try:
-                    listing, rendered = _chunks(t, cache, folder, proxy, codec, encoder)
+                    listing, rendered = _chunks(t, shots, cache, folder, proxy, codec, encoder)
                     break
                 except media.ToolFailed:
                     if not encoder.endswith("_nvenc"):
@@ -456,8 +465,8 @@ def _chunked(t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str
             else:
                 raise media.ToolFailed("No video encoder available")
             master = folder / "master.wav"
-            _span(t, master, 0, t.frames, proxy, "")
+            _span(t, master, shots[0].start_frame, shots[-1].end_frame, proxy, "")
             _mux(t, out, listing, master)
-            return dict(total=len(t.shots), rendered=rendered, reused=len(t.shots) - rendered)
+            return dict(total=len(shots), rendered=rendered, reused=len(shots) - rendered)
     finally:
         cache.db.close()

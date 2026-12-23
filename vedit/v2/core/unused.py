@@ -130,7 +130,7 @@ def _phrases(key: str, ws: list[WordTiming], limit: int) -> list[dict[str, str]]
     return out
 
 
-def _tokens(text: str) -> list[str]:
+def phrase_tokens(text: str) -> list[str]:
     return re.sub(r"[^\w\s]", "", text.casefold()).split()
 
 
@@ -162,7 +162,7 @@ class GapRow(GapSpan, total=False):
 def search_unused(
     gaps: list[UnusedGap], words: dict[str, list[WordTiming]], search: str | None = None, *, phrases: bool = False, limit: int = 20
 ) -> list[GapRow]:
-    query = _tokens(search or "")
+    query = phrase_tokens(search or "")
     if search is not None and not query:
         raise Refused("Empty search phrase", "ve show unused --search TEXT")
     rows: list[GapRow] = []
@@ -171,7 +171,7 @@ def search_unused(
         ws = [w for w in words.get(key, []) if g.start_s <= (w.start_s + w.end_s) / 2 < g.end_s]
         row: GapRow = {"source": key, "start_s": g.start_s, "end_s": g.end_s}
         if query:
-            tokens = [(token, w.start_s) for w in ws for token in _tokens(w.text)]
+            tokens = [(token, w.start_s) for w in ws for token in phrase_tokens(w.text)]
             values = [v for v, _ in tokens]
             match = next((a for i, (v, a) in enumerate(tokens) if v == query[0] and values[i : i + len(query)] == query), None)
             if match is None:
