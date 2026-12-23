@@ -272,6 +272,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                     "ve show digest",
                     "ve review section intro --full --pack",
                 ],
+                transition="transition jN|kL:kR dip or transition kN fade-in|fade-out [dur=0.4s] [color=black|white|#RRGGBB]",
+                place="place PIN FILE [fade=IN[,OUT]] [depth=screen|front|behind] [cue=DURATION]",
                 framing="layout PIN NAME zoom=2 fx=0.5 fy=0.5 mirror=on|off frames the webcam (mirror defaults on for insets). The zoom op frames the screen.",
                 operations=list(dict.fromkeys((*ARITY, *FIELDS))),
                 air="air CUT DURATION [soft=12ms] extends picture and system with microphone room tone.",

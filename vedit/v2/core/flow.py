@@ -1,14 +1,17 @@
 """Transcript-only checks on the same sample windows used by the mixer."""
 
 import hashlib
+import math
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Iterator
 
 import msgspec
 
 from .audio import RATE, PlannedAudio, planned_audio, sample_for_source, source_time_at
+from .ops import duration, gain_db, options
 from .schema import Finding
-from .timeline import CompiledTimeline, Shot, WordTiming
+from .timeline import CompiledTimeline, Shot, WordTiming, active_layout, camera, segments
 
 Words = dict[str, list[WordTiming]]
 
@@ -140,6 +143,71 @@ def _analyze(t: CompiledTimeline, words: Words, bounds: dict[str, tuple[float, f
     return tuple(rows)
 
 
+class Gain(msgspec.Struct, frozen=True):
+    key: str
+    start: int
+    end: int
+    db: float
+    ramp: float
+
+    def value(self, sample: int) -> float:
+        return self.db * math.cos(math.pi / 2 * (sample - self.start) / self.ramp) if self.ramp else self.db
+
+
+def quiet_ranges(active: list[Gain], a: int, b: int) -> Iterator[tuple[int, int, list[Gain]]]:
+    # Each cosine is monotone here. Bound the sum even for opposing ramps,
+    # subdividing only ambiguous intervals down to individual samples.
+    first = [g.value(a) for g in active]
+    last = [g.value(b - 1) for g in active]
+    if sum(map(min, first, last)) > -24:
+        return
+    if sum(map(max, first, last)) <= -24:
+        yield a, b, active
+        return
+    mid = (a + b) // 2
+    yield from quiet_ranges(active, a, mid)
+    yield from quiet_ranges(active, mid, b)
+
+
+def attenuated(plan: PlannedAudio, ws: list[WordTiming]) -> Iterator[Finding]:
+    span = plan.span
+    gains: list[Gain] = []
+    for e in plan.effects:
+        if e.op.name != "audio-fx":
+            continue
+        opts = options(e.op.args)
+        ramp = duration(opts["ramp"]) * RATE if "ramp" in opts else 0
+        end = min(e.end, e.start + math.ceil(min(ramp, e.end - e.start))) if ramp else e.end
+        gains.append(Gain(e.op.id, e.start, end, gain_db(e.op), ramp))
+    if not any(g.db < 0 for g in gains):
+        return
+    marks = sorted({span.start, span.end, *(x for g in gains for x in (g.start, g.end) if span.start < x < span.end)})
+    ranges: list[tuple[int, int, list[Gain]]] = []
+    for a, b in zip(marks, marks[1:], strict=False):
+        active = [g for g in gains if g.start <= a < g.end]
+        ranges.extend(quiet_ranges(active, a, b))
+    if not ranges:
+        return
+    muted: dict[str, list[str]] = {}
+    levels: dict[str, float] = {}
+    first = bisect_left(ws, source_time_at(span, ranges[0][0]), key=lambda w: w.end_s)
+    for i in range(first, len(ws)):
+        w = ws[i]
+        start = max(span.start, sample_for_source(span, w.start_s))
+        if start >= ranges[-1][1]:
+            break
+        end = min(span.end, sample_for_source(span, w.end_s))
+        hits = [(max(start, a), min(end, b), active) for a, b, active in ranges if a < end and b > start]
+        overlap = sum(b - a for a, b, _ in hits)
+        if overlap > 0 and (overlap >= 0.06 * RATE or overlap * 100 >= 35 * (end - start)):
+            # Attribute only attenuation inside this word, including late ramp entries.
+            db, key = min((sum(g.value(a) for g in active), min((g.value(a), g.key) for g in active)[1]) for a, _, active in hits)
+            muted.setdefault(key, []).append(w.text)
+            levels[key] = min(levels.get(key, 0), db)
+    for key, text in muted.items():
+        yield Finding("MUTED_SPEECH", "advisory", f"{span.shot.id}:{key}", f"Muted ({levels[key]:g}dB): {' '.join(text)}", f"remove {key}")
+
+
 def flow_findings(t: CompiledTimeline, words: Words) -> list[Finding]:
     result: list[Finding] = []
     if not words:
@@ -155,6 +223,10 @@ def flow_findings(t: CompiledTimeline, words: Words) -> list[Finding]:
         if span.src.role == "system":
             continue
         ws = words.get(span.shot.source, [])
+        for finding in attenuated(p, ws):
+            if finding.at not in seen:
+                seen.add(finding.at)
+                result.append(finding)
         for e in p.effects:
             at = f"{span.shot.id}:{e.op.id}"
             if e.op.name != "mute" or at in seen:
@@ -183,7 +255,23 @@ def finding_fingerprint(t: CompiledTimeline, f: Finding) -> str:
         i = int(f.at[1:])
         left_shot, r = t.shots[i - 1 : i + 1]
         key = (left_shot.id, left_shot.source, round(left_shot.end_s, 3), r.id, r.source, round(r.start_s, 3))
+    elif f.code == "CAM_DROPPED":
+        s = next(s for s in t.shots if s.id == f.at)
+        cam = camera(t, s)
+        layouts = [
+            (a - s.start_frame, b - s.start_frame, active_layout(t, ops)) for _, a, b, ops in segments(t, s.start_frame, s.end_frame)
+        ]
+        key = (s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), (cam.id, cam.offset_s, cam.duration_s) if cam else None, layouts)
     elif f.code == "MUTED_SPEECH":
+        for plan in planned_audio(t):
+            s = plan.span.shot
+            if plan.span.src.role != "system" and any(e.op.name == "audio-fx" and f.at == f"{s.id}:{e.op.id}" for e in plan.effects):
+                effects = [
+                    (e.op.id, e.op.args, e.start - plan.span.origin, e.end - plan.span.origin)
+                    for e in plan.effects
+                    if e.op.name == "audio-fx"
+                ]
+                return digest((s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), effects))
         for op, _, _ in t.pins:
             if op.name == "mute" and f.at.endswith(":" + op.id):
                 for s in t.shots:
@@ -233,17 +321,17 @@ def flow_receipt(before: CompiledTimeline, after: CompiledTimeline, words: Words
     old_plans, new_plans = planned_audio(before), planned_audio(after)
     old, new = windows(before, old_plans), windows(after, new_plans)
 
-    def holds(plans: tuple[PlannedAudio, ...]) -> dict[str, list[tuple[str, int, int]]]:
+    def holds(plans: tuple[PlannedAudio, ...]) -> dict[str, list[tuple[str, tuple[str, ...], int, int]]]:
         # Use source-relative samples so shifting a whole cut doesn't change its mutes.
-        result: dict[str, list[tuple[str, int, int]]] = {}
+        result: dict[str, list[tuple[str, tuple[str, ...], int, int]]] = {}
         for plan in plans:
             span = plan.span
             if span.src.role == "system":
                 continue
             for effect in plan.effects:
-                if effect.op.name == "mute":
+                if effect.op.name == "mute" or (effect.op.name == "audio-fx" and gain_db(effect.op) < 0):
                     result.setdefault(span.shot.id, []).append(
-                        (effect.op.id, max(effect.start, span.start) - span.origin, min(effect.end, span.end) - span.origin)
+                        (effect.op.id, effect.op.args, max(effect.start, span.start) - span.origin, min(effect.end, span.end) - span.origin)
                     )
         return result
 

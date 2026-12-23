@@ -1,12 +1,13 @@
 import hashlib
 import math
+from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
 
 import msgspec
 
 from .index import fraction, kept
-from .ops import CUT_ID, FIELDS, duration, fades, options, source_name, span_pin, split_range, versioned
+from .ops import CUT_ID, FIELDS, duration, fades, join_target, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
 from .schema import Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
@@ -148,8 +149,91 @@ def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[S
             yield shot, left, right, [op for op, lo, hi in t.pins if lo <= left < hi]
 
 
+def transition_bounds(t: CompiledTimeline, op: Op) -> tuple[int, int, int]:
+    """Outer bounds and the boundary between outgoing and incoming frames."""
+    target, kind = op.args[:2]
+    seconds = min(duration(options(op.args).get("dur", "0.4s")), 2 * t.frames / t.fps)
+    if kind == "dip":
+        pair = join_target(t.doc, target)
+        for left, right in zip(t.shots, t.shots[1:], strict=False):
+            if f"{left.id}:{right.id}" == pair:
+                half = max(1, round(seconds * t.fps / 2))
+                mid = left.end_frame
+                return max(left.start_frame, mid - half), mid, min(right.end_frame, mid + half)
+    else:
+        for shot in t.shots:
+            if shot.id == target:
+                length = max(1, round(seconds * t.fps))
+                a, b = shot.start_frame, shot.end_frame
+                return (a, a, min(b, a + length)) if kind == "fade-in" else (max(a, b - length), b, b)
+    raise ValueError("Unresolved transition")
+
+
+def camera(t: CompiledTimeline, shot: Shot) -> SourceTrack | None:
+    return next((s for s in t.tracks(shot) if s.role == "camera" and s.width > 0 and s.height > 0), None)
+
+
+def active_layout(t: CompiledTimeline, active: list[Op]) -> str:
+    return next((op.args[1] for op in reversed(active) if op.name in ("layout", "cam")), str(t.doc.over.get("layout", "screen")))
+
+
+def camera_findings(t: CompiledTimeline) -> Iterator[Finding]:
+    live: set[str] = set()
+    visible: dict[str, str] = {}
+    framing: dict[str, tuple[str, ...]] = {}
+    previous: dict[str, Op] = {}
+    screens = {s.id for s in t.shots}
+    missing: dict[str, str] = {}
+    cams = {s.id: camera(t, s) for s in t.shots}
+    for s in t.shots:
+        cam = cams[s.id]
+        if cam and s.start_s >= cam.offset_s - 0.05 and s.end_s <= cam.offset_s + cam.duration_s + 0.05:
+            live.add(s.id)
+    for s, a, b, active in segments(t, 0, t.frames):
+        layout = active_layout(t, active)
+        if layout == "screen":
+            for op in reversed(active):
+                if op.name in ("layout", "cam") and op.args[1] != "screen":
+                    if s.id not in previous or previous[s.id].framing_order < op.framing_order:
+                        previous[s.id] = op
+                    break
+        else:
+            screens.discard(s.id)
+        if layout in ("camera", "full", "split") or layout.startswith("inset"):
+            visible.setdefault(s.id, layout)
+            winner = next((op for op in reversed(active) if op.name in ("layout", "cam")), None)
+            if winner:
+                framing.setdefault(s.id, winner.args[1:])
+            cam = cams[s.id]
+            if not cam or s.source_at(a, t.fps) < cam.offset_s - 0.05 or s.source_at(b, t.fps) > cam.offset_s + cam.duration_s + 0.05:
+                missing.setdefault(s.id, layout)
+    counts = Counter(layout for key, layout in visible.items() if key in live)
+    majority = bool(counts) and sum(counts.values()) * 5 >= len(live) * 3
+    dominant = counts.most_common(1)[0][0] if counts else "camera"
+    common = Counter(args for key, args in framing.items() if key in live and args[0] == dominant)
+    fallback = common.most_common(1)[0][0] if common else (dominant,)
+    for i, s in enumerate(t.shots):
+        key = s.id
+        if key in missing:
+            msg = f"{key} uses {missing[key]} but camera track is missing or ended"
+            fix = "screen"
+        elif (
+            key in live
+            and key in screens
+            and (majority or (0 < i < len(t.shots) - 1 and t.shots[i - 1].id in visible and t.shots[i + 1].id in visible))
+        ):
+            msg = f"{key} switches to screen-only while camera is available"
+            neighbors = t.shots[max(0, i - 1) : i + 2]
+            args = previous[key].args[1:] if key in previous else next((framing[n.id] for n in neighbors if n.id in framing), fallback)
+            # A neighbor's temporal range must not extend the repair into other shots.
+            fix = " ".join(arg for arg in args if not arg.startswith(("to=", "dur=")))
+        else:
+            continue
+        yield Finding("CAM_DROPPED", "advisory", key, msg, f've do "layout {key} {fix}" or ve do "accept CAM_DROPPED {key}"')
+
+
 def compile_timeline(
-    doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_audio: frozenset[str] = frozenset()
+    doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_pins: frozenset[str] = frozenset()
 ) -> CompiledTimeline:
     doc = versioned(doc, version)
     shots: list[Shot] = []
@@ -225,6 +309,13 @@ def compile_timeline(
     for field in sorted(set(FIELDS.values())):
         ops: tuple[Op, ...] = getattr(doc.tracks, field)
         for op in ops:
+            if op.name == "transition":
+                try:
+                    lo, _, hi = transition_bounds(t, op)
+                    pins.append((op, lo, hi))
+                except ValueError:
+                    findings.append(Finding("PIN_DRIFT", "hard", op.id, "Unresolved transition", f've do "remove {op.id}"'))
+                continue
             if op.name == "place":
                 asset = doc.assets.get(op.args[1])
                 if (asset.path if asset else op.args[1]).lower().endswith((".png", ".jpg", ".jpeg", ".webp")) and duration(
@@ -263,14 +354,16 @@ def compile_timeline(
                     hi = min(at, lo + round(min(duration(opts["dur"]), at / t.fps) * t.fps))
                 if not 0 <= lo < hi <= at:
                     raise ValueError
+                if op.name == "place" and sum(fades(opts)) > (hi - lo) / t.fps + 1e-9:
+                    raise Refused("Fades exceed plate duration", "Shorten fade= or extend the plate")
                 if op.name in ("music", "sfx") and sum(fades(opts)) > (hi - lo) / t.fps + 1e-9:
                     raise Refused("Fades exceed track duration", "Shorten fade= or extend the track")
             except ValueError as exc:
-                if op.name in ("music", "sfx") and op.id not in new_audio:
+                if op.name in ("music", "sfx", "place") and op.id not in new_pins:
                     reason = str(exc) or "Invalid track span"
                     findings.append(Finding("PIN_DRIFT", "hard", op.id, reason, f've do "remove {op.id}"'))
                     continue
-                if "to" in opts or op.name in ("music", "sfx"):
+                if "to" in opts or op.name in ("music", "sfx", "place"):
                     if isinstance(exc, Refused):
                         raise
                     raise Refused("Invalid track span", "ve show cuts") from exc
@@ -301,12 +394,15 @@ def compile_timeline(
             pins.append((op, lo, hi))
     from .flow import finding_fingerprint, flow_findings
 
+    # Older projects have no cross-lane order. Stable ties retain their original precedence.
+    pins.sort(key=lambda pin: pin[0].framing_order)
     t = msgspec.structs.replace(t, pins=tuple(pins))
     from .review import section_span
 
     for sec in doc.sections:
         if any(section_span(t, token, words) is None for token in sec.spans):
             findings.append(Finding("SECTION_DRIFT", "advisory", sec.name, "Section span no longer resolves", "ve show sections"))
+    findings.extend(camera_findings(t))
     findings.extend(flow_findings(t, words))
     retained = beat_status(t, words)
     for beat in doc.beats:

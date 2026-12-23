@@ -22,7 +22,9 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
         reasons.append("fractional fps")
     if t.doc.tracks.overlays or any(op.name == "place" for op, _, _ in t.pins):
         reasons.append("place overlays are unavailable on Linux")
-    for name in ("mute", "duck"):
+    if any(op.name == "place" and "fade" in options(op.args) for op, _, _ in t.pins):
+        reasons.append("place fade= requires FFmpeg")
+    for name in ("mute", "duck", "transition"):
         if any(op.name == name for op, _, _ in t.pins):
             reasons.append(f"{name} requires FFmpeg")
     for flag in ("track", "ramp"):

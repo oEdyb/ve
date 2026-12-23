@@ -73,8 +73,16 @@ def check_scope(
         else:
             raise Refused(f"Out of scope: invalid scope {token}", HELP)
 
+    # A dip can straddle two separately authorized adjacent cuts.
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(spans):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+
     def check(key: str, span: tuple[int, int] | None) -> None:
-        if spans and (not span or not any(a <= span[0] and span[1] <= b for a, b in spans)):
+        if spans and (not span or not any(a <= span[0] and span[1] <= b for a, b in merged)):
             raise Refused(f"Out of scope: {key} {span}", TRACKS)
 
     old = items(before.doc)

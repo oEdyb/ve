@@ -40,7 +40,7 @@ PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
 KEEPALIVE_S = 10.0
 CHUNK = 256 * 1024
-VISUAL = ("place", "text", "hook", "zoom", "cam", "layout")
+VISUAL = ("place", "text", "hook", "zoom", "cam", "layout", "transition")
 # Render and storyboard resolve project-relative asset paths, so they run inside the project folder.
 # chdir is process-wide: one worker at a time.
 _WORK = threading.RLock()

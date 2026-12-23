@@ -14,7 +14,9 @@ def detect_beats(
     t: CompiledTimeline, audio: Sequence[float], motion: Sequence[float], bucket_s: float, limit: int = 30
 ) -> tuple[dict[str, list[dict[str, object]]], dict[str, int]]:
     duration = t.frames / t.fps
-    visual = [(lo / t.fps, hi / t.fps) for op, lo, hi in t.pins if op.name in ("place", "text", "hook", "zoom", "cam", "layout")]
+    visual = [
+        (lo / t.fps, hi / t.fps) for op, lo, hi in t.pins if op.name in ("place", "text", "hook", "transition", "zoom", "cam", "layout")
+    ]
     result: dict[str, list[dict[str, object]]] = {"emphasis_flat": [], "visual_spikes": [], "silence_dips": []}
     totals: dict[str, int] = {"emphasis_flat": 0, "visual_spikes": 0, "silence_dips": 0}
     lengths = {
@@ -74,7 +76,7 @@ def timeline_map(t: CompiledTimeline, limit: int = 100, signals: Signals | None 
                 from_s=a / t.fps,
                 to_s=b / t.fps,
                 cuts=sum(a <= s.start_frame < b for s in t.shots),
-                visuals=[o.id for o in active if o.name in ("place", "text", "hook", "layout", "cam")][:100],
+                visuals=[o.id for o in active if o.name in ("place", "text", "hook", "transition", "layout", "cam")][:100],
                 zooms=[o.id for o in active if o.name == "zoom"][:100],
                 music=[o.id for o in active if o.name == "music"][:100],
             )
@@ -83,7 +85,7 @@ def timeline_map(t: CompiledTimeline, limit: int = 100, signals: Signals | None 
     for op, lo, hi in t.pins:
         if op.name in ("layout", "cam"):
             spans.extend([(lo, lo), (hi, hi)])
-        elif op.name in ("place", "text", "hook", "zoom"):
+        elif op.name in ("place", "text", "hook", "transition", "zoom"):
             spans.append((lo, hi))
     cursor = 0
     droughts: list[dict[str, float]] = []

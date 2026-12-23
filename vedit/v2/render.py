@@ -15,10 +15,10 @@ from . import klippt
 from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
-from .core.ops import duration, focus, gain_db, options, zoom_follow
+from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot
+from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
 from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
@@ -158,9 +158,9 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
         at = shot.source_at(a, t.fps)
         sources = t.tracks(shot)
         screen = sources[0]
-        cam = next((s for s in sources if s.role == "camera" and s.width > 0 and s.height > 0), None)
+        cam = camera(t, shot)
         framing = next((op for op in reversed(active) if op.name in ("layout", "cam")), None)
-        layout = framing.args[1] if framing else str(t.doc.over.get("layout"))
+        layout = active_layout(t, active)
         inset = cam is not None and layout.startswith("inset") and at < cam.offset_s + cam.duration_s and at + duration > cam.offset_s
         iw, ih, overlay = _inset(i, w, h, layout, filters) if inset else (0, 0, "")
         split = cam is not None and layout == "split"
@@ -339,6 +339,32 @@ def _audio_master(
     return samples
 
 
+def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str) -> str:
+    chain: list[str] = []
+    for op, lo, hi in t.pins:
+        if op.name != "transition" or lo >= stop or hi <= start:
+            continue
+        _, mid, _ = transition_bounds(t, op)
+        color = transition_color(op)
+        for kind, a, b in (("out", lo, mid), ("in", mid, hi)):
+            if max(start, a) >= min(stop, b):
+                continue
+            enable = f"enable='between(n,{a - start},{b - 1 - start})'"
+            if color == "black":
+                # Offset by one tick to avoid FFmpeg's automatic origin at st=0.
+                chain.append(f"setpts=N+{round(start) + 1},fade=t={kind}:st={(a + 1) / t.fps:.9f}:d={(b - a) / t.fps:.9f}:{enable}")
+                continue
+            # Non-black fade negotiates RGB even on disabled frames. Blend in
+            # YUV instead. blend's N is one-based, enable's n is zero-based.
+            i = len(chain)
+            weight = f"N-1+{round(start)}-{a}" if kind == "out" else f"{b}-N+1-{round(start)}"
+            chain.append(
+                f"setpts=N[shot{i}];color=c={color}:s={w}x{h}:r={rate},format=yuv420p[tint{i}];"
+                f"[shot{i}][tint{i}]blend=all_expr='round(A+(B-A)*({weight})/{b - a})':shortest=1:{enable}"
+            )
+    return ",".join(chain) + "," if chain else ""
+
+
 def _span(
     t: CompiledTimeline,
     out: Path,
@@ -382,7 +408,11 @@ def _span(
             samples = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else 0
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
-                filters.append(f"{label}settb=expr=1/({rate}),setpts=N" + ("," + video_filter if video_filter else "") + "[out]")
+                filters.append(
+                    f"{label}settb=expr=1/({rate}),{_transitions(t, start, stop, w, h, rate)}setpts=N"
+                    + ("," + video_filter if video_filter else "")
+                    + "[out]"
+                )
             mix = soundtrack(t, start, stop, args, filters, count) if audio else ""
             args += ["-/filter_complex", graph]
             if v:
@@ -429,7 +459,7 @@ def _span(
             tmp.unlink(missing_ok=True)
 
 
-CHUNK_VERSION = 3
+CHUNK_VERSION = 5
 
 
 def _stamp(path: str) -> tuple[int, int]:
@@ -450,7 +480,7 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
     layouts = {str(layout)}
     cursor = None
     for op, lo, hi in t.pins:
-        if hi <= start or lo >= shot.end_frame or op.name not in ("layout", "cam", "zoom", "place", "text", "hook"):
+        if hi <= start or lo >= shot.end_frame or op.name not in ("layout", "cam", "zoom", "place", "text", "hook", "transition"):
             continue
         stamps: list[object] = []
         opts = options(op.args)
@@ -459,6 +489,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
         if op.name == "zoom" and zoom_follow(op) == "cursor":
             path = screen.path + ".cursor.json"
             cursor = _stamp(path) if Path(path).exists() else None
+        if op.name == "transition":
+            stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
             stamps.append(_stamp(t.doc.assets[name].path if name in t.doc.assets else name))

@@ -122,6 +122,7 @@ class Op(msgspec.Struct, frozen=True):
     args: tuple[str, ...]
     id: str = ""
     by: str = ""
+    framing_order: int = 0
 
 
 class Tracks(msgspec.Struct, frozen=True):
@@ -133,6 +134,7 @@ class Tracks(msgspec.Struct, frozen=True):
     sfx: tuple[Op, ...] = ()
     music: tuple[Op, ...] = ()
     audio_fx: tuple[Op, ...] = ()
+    transitions: tuple[Op, ...] = ()
 
 
 class AssetItem(msgspec.Struct, frozen=True):

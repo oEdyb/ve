@@ -94,7 +94,8 @@ def test_duration_and_map():
         "text c0.0 word",
     )
     t = compile_timeline(doc, {"c0": [WordTiming(1, 1.5)]})
-    assert not t.findings
+    # The full-camera segment at frames 60–120 has only a screen source.
+    assert [(f.code, f.at, f.sev) for f in t.findings] == [("CAM_DROPPED", "k1", "advisory")]
     assert {o.id: (a, b) for o, a, b in t.pins} == {
         "t1": (0, 60),
         "t2": (0, 75),

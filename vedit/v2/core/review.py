@@ -19,7 +19,7 @@ def section_span(t: CompiledTimeline, token: str, words: Words) -> tuple[int, in
         elif m := CUT_RANGE.fullmatch(token):
             a, b = m[1], m[2]
             if resolve(t, a, words) > resolve(t, b, words):
-                a, b = b, a
+                return None
         else:
             a, b = split_range(token)
         lo, hi = max(0, resolve(t, a, words)), min(t.frames, resolve(t, b, words, True))
@@ -150,7 +150,7 @@ def _review(
     if summary:
         return result
     decisions: list[dict[str, object]] = []
-    for code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "MUTED_SPEECH", "BROKEN_THOUGHT"):
+    for code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "CAM_DROPPED", "MUTED_SPEECH", "BROKEN_THOUGHT"):
         for finding in findings:
             if finding.code == code:
                 fix = finding.fix
@@ -218,7 +218,9 @@ def digest(
         duration_s=t.frames / t.fps,
         cuts=len(t.shots),
         sections=[_review(t, x, words, [], open_comments, False, limit, status, True) for x in t.doc.sections],
-        findings=[f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "BROKEN_THOUGHT", "MUTED_SPEECH")][:limit],
+        findings=[
+            f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "CAM_DROPPED", "BROKEN_THOUGHT", "MUTED_SPEECH")
+        ][:limit],
         unused=ranked(visible_hits(t, words, indexes))[:limit],
         coverage=dict(words=sorted(words), indexes=sorted(indexes), sources=sorted(t.doc.sources)),
     )

@@ -24,7 +24,7 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         return Result(dict(asset=key), assets={key: AssetItem("", "alpha", "", span=f"{a}-{b}")})
     folder = (ctx.root / ".ve/assets") / key
     # The suggested repair must work even when a layer already needs this matte.
-    base = replace(t, pins=tuple(p for p in t.pins if p[0].name not in ("text", "hook", "place")))
+    base = replace(t, pins=tuple(p for p in t.pins if p[0].name not in ("text", "hook", "place", "transition")))
     clip = render(base, folder / "input.mp4", start=a, end=b, backend="ffmpeg")
     c = t.doc.canvas
     media.matte_blocks(clip, c.width, c.height, t.fps, 0, [(0, 0, 0, b - a)], [], folder, gpu.Need("vematte", 1800, 0))

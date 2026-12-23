@@ -25,6 +25,7 @@ from .schema import (
 
 LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
 FIELDS = {
+    "transition": "transitions",
     "place": "overlays",
     "layout": "layouts",
     "zoom": "zooms",
@@ -38,6 +39,7 @@ FIELDS = {
     "duck": "audio_fx",
 }
 PREFIX = {
+    "transitions": "trn",
     "overlays": "ov",
     "layouts": "l",
     "zooms": "z",
@@ -68,7 +70,23 @@ ARITY = {
     "merge": (1, 50),
 }
 CUT_ID = re.compile(r"(?:[\w-]+:)?k\d+")
+PAIR = re.compile(rf"({CUT_ID.pattern}):({CUT_ID.pattern})")
 HELP = "ve show schema"
+
+
+def join_target(doc: ProjectDoc, target: str) -> str:
+    for i, (left, right) in enumerate(zip(doc.cuts, doc.cuts[1:], strict=False), 1):
+        pair = f"{left.id}:{right.id}"
+        if target in (f"j{i}", pair):
+            return pair
+    raise Refused("Expected adjacent cuts for dip", "ve show cuts")
+
+
+def transition_color(op: Op) -> str:
+    color = options(op.args).get("color", "black")
+    if not re.fullmatch(r"black|white|(?:#|0x)[0-9a-fA-F]{6}", color):
+        raise Refused("Invalid transition color", "Use black, white or #RRGGBB")
+    return color
 
 
 def source_name(pin: str) -> str:
@@ -92,6 +110,7 @@ def options(args: tuple[str, ...]) -> dict[str, str]:
         for a in args
         if a.startswith(
             (
+                "color=",
                 "cue=",
                 "cut=",
                 "fade=",
@@ -200,7 +219,9 @@ def parse_op(line: str) -> Op:
     if name == "layout":
         flags += ("zoom=", "fx=", "fy=", "mirror=")
     if name == "place":
-        flags += ("cue=",)
+        flags += ("cue=", "fade=")
+    if name == "transition":
+        flags = ("dur=", "color=")
     if name in ("hook", "text") and any(x.startswith("cue=") for x in args):
         raise Refused("cue= requires a video plate", HELP)
     params = [x for x in args if x.startswith(flags)]
@@ -231,6 +252,20 @@ def parse_op(line: str) -> Op:
             raise Refused(f"Unknown layout {args[1]}", HELP)
         if args[1] in ("screen", "split") and opts.keys() & {"zoom", "fx", "fy", "mirror"}:
             raise Refused("Camera framing requires camera, full or inset", HELP)
+    if name == "transition":
+        target, kind = args
+        if kind == "dip":
+            if not (re.fullmatch(r"j[1-9]\d*", target) or PAIR.fullmatch(target)):
+                raise Refused("Dip requires a join", "Use transition jN dip or transition kN fade-in / fade-out")
+        elif kind in ("fade-in", "fade-out"):
+            if not CUT_ID.fullmatch(target) or PAIR.fullmatch(target):
+                raise Refused("Fade requires one cut", "Use transition kN fade-in / fade-out or transition jN dip")
+        else:
+            raise Refused("Unknown transition", "Use dip, fade-in or fade-out")
+        duration(opts.get("dur", "0.4s"))
+        item = Op(name, tuple(args + params))
+        transition_color(item)
+        return item
     if name in FIELDS and not CUT_ID.fullmatch(args[0]):
         parse_pin(args[0])
         if name == "mute" and not opts.keys() & {"dur", "to"} and not span_pin(args[0]):
@@ -446,7 +481,7 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         from .timeline import compile_timeline
 
         fp = op.id
-        if not fp and (a[1].startswith("j") or key == "MUTED_SPEECH"):
+        if not fp and (a[1].startswith("j") or key in ("MUTED_SPEECH", "CAM_DROPPED")):
             timeline = compile_timeline(replace(doc, accepted=()), words or {})
             finding = next((f for f in timeline.findings if (f.code, f.at) == a), None)
             if finding:
@@ -465,15 +500,37 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         raise Refused("Unknown track item", "ve show tracks")
     if name in FIELDS:
         owner = options(a).get("cut") if name == "mute" else None
-        if (owner or CUT_ID.fullmatch(key)) and not any(c.id == (owner or key) for c in doc.cuts):
+        if name == "transition" and a[1] == "dip":
+            key = join_target(doc, key)
+            a = (key, *a[1:])
+            op = replace(op, args=a)
+        elif (owner or CUT_ID.fullmatch(key)) and not any(c.id == (owner or key) for c in doc.cuts):
             raise Refused("Unknown cut", "ve show cuts")
         field = FIELDS[name]
         items: tuple[Op, ...] = getattr(doc.tracks, field)
-        if not replaying and any((i.name, i.args) == (name, a) and i.id.startswith(ns) for i in items):
+        match = next((i for i in items if (i.name, i.args) == (name, a) and i.id.startswith(ns)), None)
+        if match and not replaying and name not in ("cam", "layout", "transition"):
             return doc
         prefix = ns + PREFIX[field]
         num = doc.counters.get(prefix, 1)
         item_id = f"{prefix}{num}"
+        if name in ("cam", "layout"):
+            # These two lanes compete for the same framing decision.
+            prior = (*doc.tracks.cam_modes, *doc.tracks.layouts)
+            latest = max((o.framing_order for o in prior), default=0)
+            if match:
+                if match.framing_order == latest and latest and not replaying:
+                    return doc
+                item_id = match.id
+                items = tuple(i for i in items if i != match)
+            op = replace(op, framing_order=1 + latest)
+        if name == "transition":
+            same = tuple(i for i in items if i.args[:2] == a[:2])
+            if match and len(same) == 1 and not replaying:
+                return doc
+            if same and same[0].id.startswith(ns):
+                item_id = same[0].id
+            items = tuple(i for i in items if i not in same)
         if name in ("audio-fx", "duck"):
             old = next((i for i in items if i.name == name and i.args[0] == key and track(i) == track(op)), None)
             if old and old.id.startswith(ns):
@@ -640,7 +697,12 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
                     if right_mute:
                         lane.append(replace(right_mute, id=f"{item.id}:{right.id}") if left_mute else right_mute)
                     continue
-                if opts.get("to") == key:
+                if item.name == "transition":
+                    if args[:2] == (key, "fade-out"):
+                        args = (right.id, *args[1:])
+                    elif args[1] == "dip" and (pair := PAIR.fullmatch(args[0])) and pair[1] == key:
+                        args = (f"{right.id}:{pair[2]}", *args[1:])
+                elif opts.get("to") == key:
                     args = tuple(f"to={right.id}" if x == f"to={key}" else x for x in args)
                 elif args[0] == key and not opts.keys() & {"dur", "to"}:
                     if item.name in ("text", "place", "zoom", "layout", "cam", "mute", "duck"):
@@ -675,7 +737,10 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
             return f"{neighbor}-{other}" if m[1] == key else f"{other}-{neighbor}"
 
         doc = replace(
-            doc, sections=tuple(replace(sec, spans=tuple(s for token in sec.spans if (s := shrink(token)))) for sec in doc.sections)
+            doc,
+            sections=tuple(
+                replace(sec, spans=tuple(s for token in sec.spans if (s := shrink(token))) or sec.spans) for sec in doc.sections
+            ),
         )
     if name in ("edge", "drop"):
         kept: list[Op] = []
@@ -695,18 +760,34 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
 
 
 def apply_ops(
-    doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
+    doc: ProjectDoc,
+    ops: Sequence[Op],
+    namespace: str = "",
+    *,
+    words: dict[str, list[WordTiming]] | None = None,
 ) -> tuple[ProjectDoc, list[str]]:
+    updated, changes, _ = apply_batch(doc, ops, namespace, words=words)
+    return updated, changes
+
+
+def apply_batch(
+    doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
+) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
+    recorded: list[Op] = []
     current = doc
     changes: list[str] = []
     for op in ops:
         updated = _apply(current, op, namespace, words=words)
+        # Store positional joins against the cuts at this step of the batch.
+        if op.name == "transition" and op.args[1] == "dip" and op.args[0].startswith("j"):
+            op = replace(op, args=(join_target(current, op.args[0]), *op.args[1:]))
+        recorded.append(op)
         if updated != current:
             changes.append(op.name)
         current = updated
     if current == doc:
-        return doc, []
-    return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes
+        return doc, [], tuple(recorded)
+    return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes, tuple(recorded)
 
 
 def versioned(doc: ProjectDoc, version: str | None) -> ProjectDoc:
@@ -747,7 +828,10 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
             if arg.startswith(("to=", "cut=")):
                 flag, value = arg.split("=", 1)
                 rest[i] = f"{flag}={ids.get(value, value)}"
-        mapped = replace(op, args=(ids.get(key, key), *rest))
+        mapped_key = ids.get(key, key)
+        if op.name == "transition" and rest[0] == "dip" and (pair := PAIR.fullmatch(key)):
+            mapped_key = ":".join(ids.get(part, part) for part in pair.groups())
+        mapped = replace(op, args=(mapped_key, *rest))
         if op.name == "accept" and op.id and ids:
             from .flow import finding_fingerprint
             from .timeline import compile_timeline
@@ -757,7 +841,7 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
             timeline = compile_timeline(replace(branch, accepted=()), words or {})
             for finding in timeline.findings:
                 if finding.code == key and finding_fingerprint(timeline, finding) == op.id:
-                    target = finding.at if key != "MUTED_SPEECH" else rest[0]
+                    target = rest[0] if key in ("MUTED_SPEECH", "CAM_DROPPED") else finding.at
                     mapped = replace(mapped, args=(key, target), id="")
                     break
         previous = branch

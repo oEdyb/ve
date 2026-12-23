@@ -258,6 +258,8 @@ def test_section_endpoints(ve):
     ve("do", "drop k1")
     assert ve("show", "sections")["data"]["sections"][0]["spans"] == ["k2-k3"]
     ve("do", "move k3 0")
-    assert ve("review", "section", "both")["data"]["duration_s"] == 3
+    # k3 now precedes k2, so neither k2-k3 range can contribute frames.
+    assert ve("review", "section", "both")["data"]["duration_s"] == 0
+    assert {f["at"] for f in ve("show", "findings")["data"]["findings"] if f["code"] == "SECTION_DRIFT"} == {"both", "tail", "bad"}
     ve("do", "drop k3")
     assert ve("show", "sections")["data"]["sections"][1]["spans"] == ["k2"]

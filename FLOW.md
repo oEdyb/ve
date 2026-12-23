@@ -50,9 +50,17 @@ label every contributing role, including screen text used in a reaction.
 }
 ```
 
-### Screen plates and review evidence
+### Screen plates, transitions, webcam checks, and review evidence
 
-A screen plate replaces the screen under camera framing. Its cue is on the program
-frame grid. Foreground plates retain their ordering and warn on covered insets.
-Join acoustics are opt-in, cached by effective source windows and audio edits.
-Offline source indexing uses take seconds and limits frame access to allowed review spans.
+A screen plate replaces the screen under camera framing. Its `cue=` is on the
+program frame grid, and `place ... fade=<in>[,<out>]` anchors alpha fades to the
+plate's absolute span so partial and chunked renders match. Native cut
+transitions (`transition <jN|kL:kR> dip` and `transition <kN> fade-in|fade-out`)
+preserve the exact frame grid, blend in YUV without altering untouched frames,
+and track cut splits cleanly. Foreground plates retain their ordering and warn
+on covered insets (`CAM_COVERED`), while `CAM_DROPPED` flags sudden
+`screen`-only cuts in webcam-led timelines or missing/ended camera tracks and
+`MUTED_SPEECH` catches both `mute` ops and extreme negative microphone
+`audio-fx` gains (`<= -24 dB`, respecting cosine ramps). Join acoustics are
+opt-in, cached by effective source windows and audio edits. Offline source
+indexing uses take seconds and limits frame access to allowed review spans.

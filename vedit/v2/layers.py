@@ -19,7 +19,18 @@ def plate_input(t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, sto
     timing = ""
     if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
         timing = f"fps={rate},tpad=stop_mode=clone:stop=-1,trim=start_frame={first}:end_frame={last},"
-    return path, last / t.fps + 1, f"{timing}settb=expr=1/({rate}),setpts=N+{round(max(0, lo - start))},format=rgba,scale={width}:-2"
+    attack, release = fades(options(op.args))
+    if (attack or release) and not timing:
+        timing = f"loop=loop=-1:size=1:start=0,trim=end_frame={last - first},"
+    timing += f"format=rgba,settb=expr=1/({rate}),"
+    if attack or release:
+        # A nonzero st prevents fade from treating the first decoded PTS as its origin.
+        timing += f"setpts=N+{first - cue + 1},"
+        if attack:
+            timing += f"fade=t=in:st={1 / t.fps:.9f}:d={attack:.9f}:alpha=1,"
+        if release:
+            timing += f"fade=t=out:st={(hi - lo + 1) / t.fps - release:.9f}:d={release:.9f}:alpha=1,"
+    return path, last / t.fps + 1, f"{timing}setpts=N+{round(max(0, lo - start))},scale={width}:-2"
 
 
 def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int) -> str:

@@ -23,7 +23,7 @@ from .cache import Cache
 from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
-from .core.ops import apply_ops, parse_op, versioned
+from .core.ops import apply_batch, apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.review import digest, review_section, visible_indexes
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
@@ -44,11 +44,11 @@ def success(
     version: str | None = None,
     extra: tuple[Finding, ...] = (),
     *,
-    new_audio: frozenset[str] = frozenset(),
+    new_pins: frozenset[str] = frozenset(),
     compiled: CompiledTimeline | None = None,
 ) -> dict[str, object]:
     current = versioned(doc, version)
-    t = compiled or compile_timeline(current, read_words(current), new_audio=new_audio)
+    t = compiled or compile_timeline(current, read_words(current), new_pins=new_pins)
     missing = missing_files(t)
     return dict(
         ok=True,
@@ -129,9 +129,9 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             raise Refused("Use a standalone branch operation on main", "ve do --help")
         updated, changes = integrate(doc, ops[0], read_words(doc))
     else:
-        flow_edit = any(o.name in ("keep", "skip", "edge", "drop", "move", "pace", "air", "mute", "remove") for o in ops)
+        flow_edit = any(o.name in ("keep", "skip", "edge", "drop", "move", "pace", "air", "mute", "audio-fx", "remove") for o in ops)
         transcript = {**read_words(head), **attached} if flow_edit or any(o.name == "accept" for o in ops) else None
-        updated, changes = apply_ops(
+        updated, changes, ops = apply_batch(
             head,
             ops,
             alt + ":" if alt else "",
@@ -168,8 +168,8 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             updated, assets={**doc.assets, **result.assets}, state=transition(doc.state, "edit"), rev=doc.rev + 1, parent_rev=None
         )
     data.update(changes=changes[:100], changes_total=len(changes))
-    new_audio: frozenset[str] = frozenset(created) if any(o.name in ("music", "sfx") for o in ops) else frozenset()
-    response = preview(doc, updated, data, args, issues, new_audio=new_audio)
+    new_pins: frozenset[str] = frozenset(created) if any(o.name in ("music", "sfx", "place") for o in ops) else frozenset()
+    response = preview(doc, updated, data, args, issues, new_pins=new_pins)
     if updated != doc and not args.dry:
         counts = Counter(changes)
         if asset_count:
@@ -200,13 +200,13 @@ def preview(
     args: Namespace,
     extra: tuple[Finding, ...] = (),
     *,
-    new_audio: frozenset[str] = frozenset(),
+    new_pins: frozenset[str] = frozenset(),
     compiled: CompiledTimeline | None = None,
 ) -> dict[str, object]:
     data["dry"] = args.dry
     if args.dry:
         data["would_rev"] = updated.rev
-    result = success(updated, data, getattr(args, "alt", None), extra, new_audio=new_audio, compiled=compiled)
+    result = success(updated, data, getattr(args, "alt", None), extra, new_pins=new_pins, compiled=compiled)
     if args.dry:
         result.update(rev=doc.rev, state=doc.state)
     return result
