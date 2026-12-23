@@ -5,6 +5,7 @@ import msgspec
 from msgspec.structs import replace
 
 from .cache import Cache
+from .core.index import SourceIndex
 from .core.schema import PRESETS, CommitInfo, CutItem, Preset, ProjectDoc, Refused, SourceTrack, transition
 from .core.timeline import WordTiming
 from .probe import track
@@ -160,3 +161,21 @@ def read_transcript(path: Path) -> list[WordTiming]:
 
 def read_words(doc: ProjectDoc) -> dict[str, list[WordTiming]]:
     return {key: read_transcript(Path(s.words_path)) for key, s in doc.sources.items() if s.words_path}
+
+
+def read_index(path: Path) -> SourceIndex:
+    try:
+        index = msgspec.json.decode(path.read_bytes(), type=SourceIndex)
+        if (
+            not index.source_sha256
+            or not index.producer
+            or any(not (0 <= e.start < e.end < float("inf") and e.kind and 0 <= e.confidence <= 1) for e in index.events)
+        ):
+            raise ValueError
+        return index
+    except (OSError, ValueError, msgspec.DecodeError) as exc:
+        raise Refused("Invalid source index", "Provide a v1 take_seconds manifest") from exc
+
+
+def read_indexes(doc: ProjectDoc) -> dict[str, SourceIndex]:
+    return {key: read_index(Path(s.index_path)) for key, s in doc.sources.items() if s.index_path}

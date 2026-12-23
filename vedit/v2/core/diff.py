@@ -23,6 +23,8 @@ def diff_docs(a: ProjectDoc | None, b: ProjectDoc, alt: str | None = None) -> di
         if any(values):
             counts[key] = " ".join(f"{sign}{n}" for sign, n in zip("+-~", values, strict=True) if n)
 
+    compare("sections", {x.name: x for x in old.sections}, {x.name: x for x in new.sections}, True)
+    compare("beats", {x.id: x for x in old.beats}, {x.id: x for x in new.beats}, True)
     compare("cuts", {c.id: c for c in old.cuts}, {c.id: c for c in new.cuts}, True)
     for field in dict.fromkeys(FIELDS.values()):
         left: tuple[Op, ...] = getattr(old.tracks, field)

@@ -4,7 +4,8 @@ from fractions import Fraction
 
 import msgspec
 
-from .ops import CUT_ID, FIELDS, duration, fades, options, span_pin, split_range, versioned
+from .index import fraction, kept
+from .ops import CUT_ID, FIELDS, duration, fades, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
 from .schema import Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
@@ -101,6 +102,33 @@ def _owned_range(t: CompiledTimeline, pin: str, owner: str) -> tuple[int, int]:
 
     a, b = split_range(pin)
     return frame(a), frame(b)
+
+
+def beat_interval(t: CompiledTimeline, target: str, words: dict[str, list[WordTiming]]) -> tuple[str, float, float] | None:
+    try:
+        first, last = split_range(target) if parse_pin(target).kind == "range" else (target, target)
+        src = source_name(first)
+        track = t.doc.sources[src]
+        fps = track.fps_num / track.fps_den or t.fps
+        a = seconds(first, src, words, fps)
+        b = seconds(last, src, words, fps, True) if first != last else a
+        return src, a, b
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]]) -> dict[str, bool]:
+    result: dict[str, bool] = {}
+    for beat in t.doc.beats:
+        if interval := beat_interval(t, beat.target, words):
+            src, a, b = interval
+            result[beat.id] = b >= a and fraction(kept(t, src), a, b) >= 0.5 - 1e-9
+        else:
+            try:
+                result[beat.id] = 0 <= resolve(t, beat.target, words) < t.frames
+            except (ValueError, KeyError, IndexError):
+                result[beat.id] = False
+    return result
 
 
 def compile_timeline(
@@ -254,6 +282,23 @@ def compile_timeline(
 
     t = msgspec.structs.replace(t, pins=tuple(pins))
     findings.extend(flow_findings(t, words))
+    retained = beat_status(t, words)
+    for beat in doc.beats:
+        if not retained[beat.id]:
+            findings.append(
+                Finding(
+                    "BEAT_LOST",
+                    "advisory",
+                    beat.id,
+                    f"Beat '{beat.note}' ({beat.target}) missing from timeline",
+                    f've do "keep {beat.target}"',
+                )
+            )
+    for beat in doc.beats:
+        if retained[beat.id] and beat.after and not retained.get(beat.after):
+            findings.append(
+                Finding("PAYOFF_WITHOUT_SETUP", "advisory", beat.id, f"Beat '{beat.note}' kept without setup {beat.after}", "ve show beats")
+            )
 
     def accepted(f: Finding) -> bool:
         return any(

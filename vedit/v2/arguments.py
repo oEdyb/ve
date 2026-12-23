@@ -31,8 +31,33 @@ def parse() -> argparse.Namespace:
         "mode",
         nargs="?",
         default="status",
-        choices=["joins", "unused", "comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"],
+        choices=[
+            "sections",
+            "beats",
+            "digest",
+            "index",
+            "joins",
+            "unused",
+            "comments",
+            "map",
+            "status",
+            "words",
+            "cuts",
+            "tracks",
+            "findings",
+            "at",
+            "schema",
+        ],
     )
+    review = verbs.add_parser("review")
+    review.add_argument("mode", nargs="?", choices=["section"])
+    review.add_argument("name", nargs="?")
+    review.add_argument("--full", action="store_true")
+    review.add_argument("--pack", action="store_true")
+    review.add_argument("--limit", type=int)
+    show.add_argument("--unused", action="store_true")
+    show.add_argument("--kind")
+    show.add_argument("--source")
     show.add_argument("target", nargs="?")
     show.add_argument("--min", help="Minimum unused gap duration (default 2s)")
     show.add_argument("--search", help="Find a phrase in kept words or unused footage")
@@ -104,7 +129,7 @@ def parse() -> argparse.Namespace:
     export.add_argument("mode", choices=["otio"])
     for p in (render, export):
         p.add_argument("--out", type=Path)
-    for p in (edit, show, look, listen, play, render, export, check):
+    for p in (edit, review, show, look, listen, play, render, export, check):
         p.add_argument("--alt")
     cache = verbs.add_parser("cache")
     cache.add_argument("mode", choices=["status", "gc", "verify"])
@@ -119,12 +144,18 @@ def parse() -> argparse.Namespace:
         args.by = valid_agent(args.by)
     if hasattr(args, "msg"):
         args.msg = clean_msg(args.msg)
+    if args.verb == "review" and (args.mode or args.pack) and not args.name:
+        raise Refused("Expected section name", "ve review section NAME")
+    if args.verb in ("review", "show") and args.mode in ("index", "section", "digest", None) and args.limit is not None and args.limit < 1:
+        raise Refused("Expected positive limit", "ve review --help")
     if args.verb == "show":
+        if (args.unused or args.kind or args.source) and args.mode != "index":
+            raise Refused("Expected index mode", "ve show index")
         if args.full and args.mode not in ("status", "joins"):
             raise Refused("--full requires status or joins", "ve show status --full")
         if args.mode != "unused" and args.min is not None:
             raise Refused("--min requires unused", "ve show unused --help")
-        if args.mode not in ("unused", "words") and args.search is not None:
+        if args.mode not in ("unused", "words", "index") and args.search is not None:
             raise Refused("--search requires words or unused", "ve show words --search TEXT")
         if args.mode == "unused" and args.span is not None:
             raise Refused("Use a source range instead of --span", "ve show unused c0@1s-3s")
@@ -136,6 +167,6 @@ def parse() -> argparse.Namespace:
         args.by = args.by or ""
         if args.merge and args.rev is None:
             raise Refused("--merge requires --rev", "ve show status")
-    if args.verb == "log" and not 1 <= args.limit <= 200:
+    if args.verb == "log" and (args.limit is None or not 1 <= args.limit <= 200):
         raise Refused("Expected limit 1..200", "ve log --help")
     return args

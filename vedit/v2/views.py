@@ -10,9 +10,11 @@ from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS
+from .core.review import visible_hits
 from .core.schema import Finding, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot, WordTiming
-from .core.unused import filter_duration, phrase_tokens, search_unused, target_gaps, unused_gaps
+from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status
+from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
+from .ingest import read_indexes
 from .signals import analyze_timeline, cached_loud_peaks
 
 
@@ -93,6 +95,57 @@ def _words(kept: list[tuple[Shot, int, WordTiming, float]], search: str | None, 
 
 def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]], root: Path) -> dict[str, object]:
     d = t.doc
+    if args.mode == "sections":
+        return dict(sections=d.sections)
+    if args.mode == "beats":
+        status = beat_status(t, words)
+        return dict(
+            beats=[
+                dict(
+                    id=b.id,
+                    note=b.note,
+                    target=b.target,
+                    role=b.role,
+                    after=b.after,
+                    by=b.by,
+                    retained=status[b.id],
+                    setup_retained=status.get(b.after, False) if b.after else None,
+                )
+                for b in d.beats
+            ]
+        )
+    if args.mode == "index":
+        rows = visible_hits(t, words, read_indexes(d))
+        if args.span:
+            if "@" in args.span:
+                src, a, b = source_range(t, args.span)
+                rows = [e for e in rows if e.source == src and e.start < b and e.end > a]
+            else:
+                start, end = span_frames(t, args.span)
+                rows = [
+                    e
+                    for e in rows
+                    if any(
+                        s.source == e.source
+                        and s.start_frame < end
+                        and s.end_frame > start
+                        and e.start < s.source_at(min(end, s.end_frame), t.fps)
+                        and e.end > s.source_at(max(start, s.start_frame), t.fps)
+                        for s in t.shots
+                    )
+                ]
+        rows = [
+            e
+            for e in rows
+            if (not args.source or e.source == args.source)
+            and (not args.kind or e.kind == args.kind)
+            and (not args.search or args.search.casefold() in e.text.casefold())
+        ]
+        unused = sum(e.status == "unused" for e in rows)
+        if args.unused:
+            rows = [e for e in rows if e.status == "unused"]
+        cap = args.limit or 100
+        return dict(events=rows[:cap], total=len(rows), unused_total=unused, truncated=len(rows) > cap)
     if args.mode == "unused":
         minimum = "2s" if args.min is None else args.min
         if not re.fullmatch(r"\d+(?:\.\d+)?s?", minimum) or not math.isfinite(float(minimum.removesuffix("s"))):
@@ -119,6 +172,17 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
         case "schema":
             return dict(
                 layouts=LAYOUTS,
+                section='section intro k1-k3 title="Opening" promise="Why?" raw=c0@0s-60s:camera,microphone (repeat raw= for more spans)',
+                beat='beat c0@1s-c0@3s "Answer" role=payoff after=b1',
+                index="index c0 events.json attaches a v1 take_seconds manifest",
+                review=[
+                    "ve show joins --full",
+                    "ve show index --unused --kind subtitle",
+                    "ve show sections",
+                    "ve show beats",
+                    "ve show digest",
+                    "ve review section intro --full --pack",
+                ],
                 framing="layout PIN NAME zoom=2 fx=0.5 fy=0.5 mirror=on|off frames the webcam (mirror defaults on for insets). The zoom op frames the screen.",
                 operations=list(dict.fromkeys((*ARITY, *FIELDS))),
                 air="air CUT DURATION [soft=12ms] extends picture and system with microphone room tone.",

@@ -3,8 +3,12 @@ import runpy
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
-from vedit.v2.core.schema import AssetItem, Finding, Op, ProjectDoc, Refused
+from vedit.v2.core.audio import PlannedAudio
+from vedit.v2.core.flow import JoinFlow, Words
+from vedit.v2.core.index import SourceIndex
+from vedit.v2.core.schema import AssetItem, Beat, Finding, Op, ProjectDoc, Refused, Section
 from vedit.v2.core.timeline import CompiledTimeline
 
 
@@ -13,6 +17,19 @@ class Result:
     data: dict[str, object]
     ops: tuple[Op, ...] = ()
     assets: dict[str, AssetItem] = field(default_factory=dict[str, AssetItem])
+    findings: tuple[Finding, ...] = ()
+    artifacts: dict[str, str] = field(default_factory=dict[str, str])
+
+
+@dataclass(frozen=True)
+class ToolServices:
+    words: Callable[[], Words]
+    indexes: Callable[[], dict[str, SourceIndex]]
+    planned_audio: Callable[[], tuple[PlannedAudio, ...]]
+    joins: Callable[[], tuple[JoinFlow, ...]]
+    sections: Callable[[], tuple[Section, ...]]
+    beats: Callable[[], tuple[Beat, ...]]
+    cache_dir: Callable[[], Path]
 
 
 @dataclass(frozen=True)
@@ -27,6 +44,7 @@ class ToolCtx:
     dry: bool
     doc: ProjectDoc
     compiled: CompiledTimeline
+    services: ToolServices | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +53,8 @@ class ToolSpec:
     summary: str
     params: dict[str, ParamSpec]
     run: Callable[[ToolCtx, dict[str, str]], object]
+    api_version: int = 1
+    kind: Literal["recipe", "analyzer", "check", "generator"] = "recipe"
 
 
 def discover(root: Path, trust: bool = False, findings: list[Finding] | None = None) -> dict[str, ToolSpec]:
@@ -49,6 +69,8 @@ def discover(root: Path, trust: bool = False, findings: list[Finding] | None = N
                 tool = runpy.run_path(str(path)).get("TOOL")
                 if not isinstance(tool, ToolSpec) or not callable(tool.run) or not all(valid_param(p) for p in tool.params.values()):
                     raise ValueError("Invalid TOOL")
+                if tool.api_version != 1:
+                    raise ValueError(f"Unsupported api_version {tool.api_version}")
                 tools[tool.name] = tool
             except (Exception, SystemExit) as exc:
                 if findings is not None:

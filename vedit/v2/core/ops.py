@@ -7,7 +7,21 @@ from fractions import Fraction
 import msgspec
 from msgspec.structs import replace
 
-from .schema import RANGE, AcceptedFinding, CutItem, Op, ProjectDoc, Refused, SourceTrack, VersionPatch, parse_pin, transition
+from .schema import (
+    RANGE,
+    AcceptedFinding,
+    Beat,
+    CutItem,
+    Op,
+    ProjectDoc,
+    Refused,
+    ReviewSpan,
+    Section,
+    SourceTrack,
+    VersionPatch,
+    parse_pin,
+    transition,
+)
 
 LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
 FIELDS = {
@@ -34,6 +48,9 @@ PREFIX = {
     "audio_fx": "afx",
 }
 ARITY = {
+    "index": (2, 2),
+    "section": (1, 10000),
+    "beat": (2, 4),
     "words": (2, 2),
     "keep": (1, 2),
     "skip": (3, 3),
@@ -344,14 +361,74 @@ def seconds(pin: str, source: str, words: dict[str, list[WordTiming]], fps: floa
     return w.end_s if pin.endswith(">") or (end and not pin.endswith("<")) else w.start_s
 
 
+CUT_RANGE = re.compile(f"({CUT_ID.pattern})-({CUT_ID.pattern})")
+ROLES = {"screen", "camera", "microphone", "system", "dialogue"}
+
+
+def parse_section(args: tuple[str, ...]) -> Section:
+    name, *rest = args
+    if not re.fullmatch(r"[\w-]+", name):
+        raise Refused("Invalid section name", HELP)
+    spans: list[str] = []
+    raw: list[ReviewSpan] = []
+    meta: dict[str, str] = {}
+    for token in rest:
+        key, sep, value = token.partition("=")
+        if key == "raw" and sep:
+            m = re.fullmatch(r"([\w.-]+)@(\d+(?:\.\d+)?)s-(\d+(?:\.\d+)?)s(?::([\w,]+))?", value)
+            if not m or not float(m[2]) < float(m[3]) < math.inf:
+                raise Refused("Invalid raw interval", HELP)
+            roles = tuple(m[4].split(",")) if m[4] else ()
+            if set(roles) - ROLES:
+                raise Refused("Invalid track role", HELP)
+            raw.append(ReviewSpan(m[1], float(m[2]), float(m[3]), roles))
+        elif sep and key in ("title", "promise") and key not in meta:
+            meta[key] = value
+        elif (
+            CUT_ID.fullmatch(token) or CUT_RANGE.fullmatch(token) or re.fullmatch(r"(?:f\d+|\d+(?:\.\d+)?s)-(?:f\d+|\d+(?:\.\d+)?s)", token)
+        ):
+            spans.append(token)
+        else:
+            raise Refused("Invalid section span or option", HELP)
+    return Section(name, meta.get("title", ""), tuple(spans), tuple(raw), meta.get("promise", ""))
+
+
+def parse_beat(op: Op, bid: str) -> Beat:
+    target, note, *rest = op.args
+    parse_pin(target)
+    opts = dict(x.split("=", 1) for x in rest if x.startswith(("role=", "after=")))
+    if len(opts) != len(rest) or not note.strip() or ("after" in opts and not opts["after"]):
+        raise Refused("Invalid beat", HELP)
+    try:
+        return msgspec.convert(dict(id=bid, target=target, note=note, by=op.by, **opts), type=Beat)
+    except msgspec.ValidationError as e:
+        raise Refused("Invalid beat role", HELP) from e
+
+
 def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: dict[str, list[WordTiming]] | None = None) -> ProjectDoc:
     name, a = op.name, op.args
     key = a[0]
     if name in ("merge", "promote"):
         raise Refused("Use a standalone branch operation", HELP)
-    if name == "words":
+    if name == "section":
+        section = parse_section(a)
+        if any(span.source not in doc.sources for span in section.sources):
+            raise Refused("Unknown section source", "ve show status")
+        sections = {x.name: x for x in doc.sections}
+        sections[key] = section
+        return replace(doc, sections=tuple(sections.values()))
+    if name == "beat":
+        prefix = ns + "b"
+        num = doc.counters.get(prefix, 1)
+        beat = parse_beat(op, f"{prefix}{num}")
+        if beat.after and not any(b.id == beat.after for b in doc.beats):
+            raise Refused("Unknown setup beat", "ve show beats")
+        return replace(doc, beats=(*doc.beats, beat), counters={**doc.counters, prefix: num + 1})
+    if name in ("words", "index"):
         if key not in doc.sources:
             raise Refused(f"Unknown source {key}", "ve show status")
+        if name == "index":
+            return replace(doc, sources={**doc.sources, key: replace(doc.sources[key], index_path=a[1])})
         return replace(doc, sources={**doc.sources, key: replace(doc.sources[key], words_path=a[1])})
     if name == "version":
         if key == "main":
@@ -370,6 +447,10 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         accepted = AcceptedFinding(key, a[1], fp)
         return replace(doc, accepted=tuple(dict.fromkeys((*doc.accepted, accepted))))
     if name == "remove":
+        if any("section:" + x.name == key for x in doc.sections):
+            return replace(doc, sections=tuple(x for x in doc.sections if "section:" + x.name != key))
+        if any(b.id == key for b in doc.beats):
+            return replace(doc, beats=tuple(b for b in doc.beats if b.id != key))
         for field in set(FIELDS.values()):
             entries: tuple[Op, ...] = getattr(doc.tracks, field)
             if any(i.id == key for i in entries):
@@ -525,7 +606,18 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         num = next_cut_number()
         right = replace(cut, id=f"{ns}k{num}", start=a[2], audio_lead_s=0.0)
         cuts[index:index] = [replace(cut, end=a[1], audio_trail_s=0.0), right]
-        updated = replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1})
+
+        def extend(span: str) -> str:
+            if span == key:
+                return f"{key}-{right.id}"
+            if (m := CUT_RANGE.fullmatch(span)) and m[2] == key:
+                return f"{m[1]}-{right.id}"
+            return span
+
+        sections = tuple(replace(x, spans=tuple(map(extend, x.spans))) for x in doc.sections)
+        updated = replace(
+            doc, sections=sections, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1}
+        )
         lanes: dict[str, tuple[Op, ...]] = {}
         for field in set(FIELDS.values()):
             entries: tuple[Op, ...] = getattr(doc.tracks, field)
@@ -604,7 +696,15 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
 
     for op in doc.versions[name].ops:
         key, *rest = op.args
-        if op.name == "keep":
+        if op.name == "section":
+            for i, arg in enumerate(rest):
+                if m := CUT_RANGE.fullmatch(arg):
+                    rest[i] = f"{ids.get(m[1], m[1])}-{ids.get(m[2], m[2])}"
+                else:
+                    rest[i] = ids.get(arg, arg)
+        if op.name == "accept":
+            rest[0] = ids.get(rest[0], rest[0])
+        if op.name in ("keep", "beat"):
             for i, arg in enumerate(rest):
                 if arg.startswith(("before=", "after=")):
                     side, anchor = arg.split("=", 1)
@@ -635,6 +735,8 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
                             for item in main.tracks.audio_fx
                             if item.args[0] == ids[right] and item.name == fx.name and track(item) == track(fx)
                         )
+        elif op.name == "beat":
+            ids[branch.beats[-1].id] = main.beats[-1].id
         elif op.name in FIELDS or op.name == "air":
             field = FIELDS["mute" if op.name == "air" else op.name]
             ids[getattr(branch.tracks, field)[-1].id] = getattr(main.tracks, field)[-1].id

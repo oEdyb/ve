@@ -7,7 +7,9 @@ import threading
 from argparse import Namespace
 from collections import Counter
 from fractions import Fraction
+from functools import cache
 from pathlib import Path
+from typing import cast
 
 import msgspec
 from msgspec.structs import replace
@@ -18,27 +20,35 @@ from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 from . import comments, inspect, play_cache
 from .arguments import Help, parse
 from .cache import Cache
+from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
-from .core.flow import flow_receipt
+from .core.flow import analyze_joins, flow_receipt
 from .core.ops import apply_ops, parse_op, versioned
 from .core.otio import to_otio
+from .core.review import digest, review_section
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
 from .core.swarm import check_merge, check_scope, integrate, items
-from .core.timeline import WordTiming, compile_timeline
-from .ingest import ingest_handoff, ingest_media, read_transcript, read_words
+from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
+from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import grid, probe
 from .render import render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
-from .tools.registry import Result, ToolCtx, discover
+from .tools.registry import Result, ToolCtx, ToolServices, discover
 from .views import inspect_view, missing_files, show, span_frames
 
 
 def success(
-    doc: ProjectDoc, data: object, version: str | None = None, extra: tuple[Finding, ...] = (), *, new_audio: frozenset[str] = frozenset()
+    doc: ProjectDoc,
+    data: object,
+    version: str | None = None,
+    extra: tuple[Finding, ...] = (),
+    *,
+    new_audio: frozenset[str] = frozenset(),
+    compiled: CompiledTimeline | None = None,
 ) -> dict[str, object]:
     current = versioned(doc, version)
-    t = compile_timeline(current, read_words(current), new_audio=new_audio)
+    t = compiled or compile_timeline(current, read_words(current), new_audio=new_audio)
     missing = missing_files(t)
     return dict(
         ok=True,
@@ -87,6 +97,10 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
     attached: dict[str, list[WordTiming]] = {}
 
     def prepare(o: Op) -> Op:
+        if o.name == "index":
+            path = (root / o.args[1]).resolve()
+            read_index(path)
+            o = replace(o, args=(o.args[0], str(path)))
         if o.name == "words":
             path = (root / o.args[1]).resolve()
             attached[o.args[0]] = read_transcript(path)
@@ -127,8 +141,8 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
     if args.scope:
         words = read_words(head)
         check_scope(args.scope, ops, compile_timeline(head, words), compile_timeline(updated, words), words, result.assets)
-    existing = {c.id for c in head.cuts} | items(head).keys()
-    created = [key for key in [*(c.id for c in updated.cuts), *items(updated)] if key not in existing]
+    existing = {c.id for c in head.cuts} | items(head).keys() | {b.id for b in head.beats}
+    created = [key for key in [*(c.id for c in updated.cuts), *items(updated), *(b.id for b in updated.beats)] if key not in existing]
     data["created"] = created[:100]
     if len(created) > 100:
         data["created_total"] = len(created)
@@ -184,11 +198,12 @@ def preview(
     extra: tuple[Finding, ...] = (),
     *,
     new_audio: frozenset[str] = frozenset(),
+    compiled: CompiledTimeline | None = None,
 ) -> dict[str, object]:
     data["dry"] = args.dry
     if args.dry:
         data["would_rev"] = updated.rev
-    result = success(updated, data, getattr(args, "alt", None), extra, new_audio=new_audio)
+    result = success(updated, data, getattr(args, "alt", None), extra, new_audio=new_audio, compiled=compiled)
     if args.dry:
         result.update(rev=doc.rev, state=doc.state)
     return result
@@ -208,11 +223,36 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
     for key, spec in tool.params.items():
         if spec.required and key not in params:
             raise Refused(f"Missing required parameter {key}", "ve tools")
-    result = tool.run(ToolCtx(root, args.dry, doc, compile_timeline(doc, read_words(doc))), params)
+
+    def cache_dir() -> Path:
+        folder = root / ".ve/cache" / tool.name
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    words = cache(lambda: read_words(doc))
+    compiled = compile_timeline(doc, words())
+    services = ToolServices(
+        words,
+        cache(lambda: read_indexes(doc)),
+        cache(lambda: planned_audio(compiled)),
+        cache(lambda: analyze_joins(compiled, words())),
+        cache(lambda: doc.sections),
+        cache(lambda: doc.beats),
+        cache(cache_dir),
+    )
+    result = tool.run(ToolCtx(root, args.dry, doc, compiled, services), params)
     if not isinstance(result, Result):
-        return preview(doc, doc, dict(result=result, created=[]), args, tuple(issues))
+        return preview(doc, doc, dict(result=result, created=[]), args, tuple(issues), compiled=compiled)
+    if tool.kind == "check" and (result.ops or result.assets):
+        raise Refused("Checks cannot mutate projects", "ve tools")
+    issues.extend(result.findings)
+    data = result.data.copy()
+    if result.artifacts or tool.kind in ("check", "analyzer"):
+        data["artifacts"] = result.artifacts
+    if tool.kind in ("check", "analyzer") and not (result.ops or result.assets):
+        return preview(doc, doc, data, args, tuple(issues), compiled=compiled)
     ops = tuple(replace(parse_op(shlex.join([o.name, *o.args])), by=o.by) for o in result.ops)
-    return write(root, doc, args, Result(result.data, ops, result.assets), tuple(issues))
+    return write(root, doc, args, Result(data, ops, result.assets), tuple(issues))
 
 
 def dispatch(args: Namespace) -> dict[str, object]:
@@ -287,7 +327,9 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
         return success(
             load(root) if (root / "ve.json").exists() else ProjectDoc(),
             dict(
-                tools=[dict(name=t.name, summary=t.summary, params=t.params) for t in tools.values()][:100],
+                tools=[
+                    dict(name=t.name, summary=t.summary, params=t.params, kind=t.kind, api_version=t.api_version) for t in tools.values()
+                ][:100],
                 total=len(tools),
                 truncated=len(tools) > 100,
             ),
@@ -347,6 +389,26 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     current = versioned(doc, args.alt)
     words = read_words(current)
     t = compile_timeline(current, words)
+    if verb == "review" or (verb == "show" and args.mode in ("digest", "index")):
+        if args.mode == "index":
+            data = show(t, args, words, root)
+        else:
+            notes = [c for c in comments.load_book(root).items if c.alt == args.alt and c.status == "open"]
+            indexes = read_indexes(current)
+            if args.mode == "section":
+                data = review_section(t, args.name, words, indexes, notes, full=args.full, limit=args.limit or 5)
+                if args.pack:
+                    if not re.fullmatch(r"[\w-]+", args.name):
+                        raise Refused("Invalid section name", "ve show sections")
+                    folder = root / ".ve/review" / args.name
+                    atomic(folder / "packet.json", data)
+                    rows = cast(list[dict[str, object]], data["sources"])
+                    paths = dict.fromkeys(track["path"] for row in rows for track in cast(list[dict[str, str]], row["tracks"]))
+                    (folder / "sources.txt").write_text("".join(f"{path}\n" for path in paths))
+                    data["pack"] = str(folder)
+            else:
+                data = digest(t, words, indexes, notes, limit=args.limit or 20)
+        return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show sections")
     if verb == "show":
         data = show(t, args, words, root)
         extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()

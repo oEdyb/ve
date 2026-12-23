@@ -1,0 +1,217 @@
+"""Read-only section projections. Never serialize complete tracks or comment attachments."""
+
+from collections.abc import Sequence
+
+import msgspec
+
+from .comments import Comment, position
+from .flow import Words, midpoint
+from .index import Hit, Interval, SourceIndex, allowed_event, hits, kept, omitted, raw_pin
+from .ops import CUT_ID, CUT_RANGE, split_range
+from .schema import Refused, ReviewSpan, Section
+from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
+
+
+def section_frames(t: CompiledTimeline, name: str, words: Words) -> list[tuple[int, int]]:
+    section = next((x for x in t.doc.sections if x.name == name), None)
+    if not section:
+        raise Refused("Unknown section", "ve show sections")
+    frames: list[tuple[int, int]] = []
+    for token in section.spans:
+        if CUT_ID.fullmatch(token):
+            a = b = token
+        elif m := CUT_RANGE.fullmatch(token):
+            a, b = m[1], m[2]
+        else:
+            a, b = split_range(token)
+        try:
+            lo, hi = max(0, resolve(t, a, words)), min(t.frames, resolve(t, b, words, True))
+        except Refused:
+            continue
+        if lo < hi:
+            frames.append((lo, hi))
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(frames):
+        if merged and merged[-1][1] >= lo:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def same_take(t: CompiledTimeline, left: str, right: str) -> bool:
+    a, b = t.doc.sources[left], t.doc.sources[right]
+    return a.id == b.id or bool(a.group and a.group == b.group) or a.id.startswith(b.id + ".") or b.id.startswith(a.id + ".")
+
+
+def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex]) -> list[Hit]:
+    restrictions = [r for x in t.doc.sections for r in x.sources if r.roles]
+    # Enforce every overlapping restriction, including events straddling a boundary.
+    safe = {
+        src: msgspec.structs.replace(
+            idx,
+            events=tuple(
+                e
+                for e in idx.events
+                if all(
+                    allowed_event(e, r.roles)
+                    for r in restrictions
+                    if same_take(t, r.source, src) and e.start < r.end_s and e.end > r.start_s
+                )
+            ),
+        )
+        for src, idx in indexes.items()
+    }
+    return hits(t, words, safe)
+
+
+def speech(r: ReviewSpan, words: Words, intervals: list[Interval]) -> list[str]:
+    lines: list[str] = []
+    last = None
+    for w in words.get(r.source, []):
+        at = midpoint(w)
+        if r.start_s <= at < r.end_s:
+            sign = "+" if any(a <= at < b for a, b in intervals) else "-"
+            group = (sign, int((at - r.start_s) // 6))
+            if group != last:
+                lines.append(f"{sign} {at:.2f}s")
+                last = group
+            lines[-1] += " " + w.text
+    return lines
+
+
+def tracks_for(t: CompiledTimeline, r: ReviewSpan) -> tuple[list[dict[str, str]], list[str]]:
+    tracks = [s for s in t.doc.sources.values() if same_take(t, r.source, s.id)]
+    restricted = [span.roles for x in t.doc.sections for span in x.sources if same_take(t, span.source, r.source) and span.roles]
+    hidden = [s for s in tracks if any(s.role not in roles for roles in restricted)]
+    return (
+        [dict(role=s.role, path=s.path) for s in tracks if s not in hidden and all(s.path != h.path for h in hidden)],
+        sorted({s.role for s in hidden}),
+    )
+
+
+def ranked(rows: list[Hit]) -> list[Hit]:
+    return sorted(
+        (e for e in rows if e.status == "unused"), key=lambda e: (e.kind not in ("subtitle", "reaction", "reversal"), -e.confidence)
+    )
+
+
+def _review(
+    t: CompiledTimeline,
+    x: Section,
+    words: Words,
+    events: list[Hit],
+    comments: Sequence[Comment],
+    full: bool,
+    limit: int,
+    status: dict[str, bool],
+    summary: bool = False,
+) -> dict[str, object]:
+    frames = section_frames(t, x.name, words)
+    cuts = [s for s in t.shots if any(s.start_frame < b and s.end_frame > a for a, b in frames)]
+    ids = {s.id for s in cuts}
+    joins = {f"j{i}" for i, s in enumerate(t.shots[1:], 1) if any(a < s.start_frame < b for a, b in frames)}
+    notes: list[dict[str, object]] = []
+    for c in comments:
+        frame, _, _, stale = position(c, t)
+        if c.status == "open" and not stale and any(a <= frame < b for a, b in frames):
+            notes.append(dict(id=c.id, text=c.text, frame=frame))
+    selected: list[str] = []
+    for beat in t.doc.beats:
+        if interval := beat_interval(t, beat.target, words):
+            src, start, end = interval
+            if any(r.source == src and start < r.end_s and (end > r.start_s or start == r.start_s) for r in x.sources):
+                selected.append(beat.id)
+                continue
+        try:
+            frame = resolve(t, beat.target, words)
+        except (ValueError, KeyError, IndexError):
+            continue
+        if any(a <= frame < b for a, b in frames):
+            selected.append(beat.id)
+    lost = [bid for bid in selected if not status[bid]]
+    findings = [f for f in t.findings if f.at in joins or f.at in selected or any(f.at == key or f.at.startswith(key + ":") for key in ids)]
+    result: dict[str, object] = dict(
+        name=x.name,
+        title=x.title,
+        promise=x.promise,
+        duration_s=sum(b - a for a, b in frames) / t.fps,
+        cuts=len(cuts),
+        beats=dict(total=len(selected), kept=len(selected) - len(lost), lost=len(lost)),
+        issue_count=len(findings),
+        open_comments=len(notes),
+    )
+    if summary:
+        return result
+    decisions: list[dict[str, object]] = []
+    for code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "MUTED_SPEECH", "BROKEN_THOUGHT"):
+        for finding in findings:
+            if finding.code == code:
+                fix = finding.fix
+                decisions.append(dict(code=code, at=finding.at, text=finding.msg, op=fix if fix.startswith("ve ") else f've do "{fix}"'))
+    sources: list[dict[str, object]] = []
+    continuations: list[dict[str, object]] = []
+    for r in x.sources:
+        intervals = kept(t, r.source)
+        gaps = omitted(intervals, r.start_s, r.end_s)
+        tracks, hidden = tracks_for(t, r)
+        row: dict[str, object] = dict(
+            source=r.source,
+            start_s=r.start_s,
+            end_s=r.end_s,
+            roles=r.roles,
+            tracks=tracks,
+            redacted_roles=hidden,
+            omitted=[dict(start_s=a, end_s=b) for a, b in gaps],
+        )
+        if full:
+            row["transcript"] = speech(r, words, intervals)
+        sources.append(row)
+        for a, b in gaps:
+            if any(a <= midpoint(w) < b for w in words.get(r.source, [])):
+                continuations.append(dict(code="OMITTED_CONTINUATION", op=f've do "keep {raw_pin(r.source, a, b)}"'))
+    for e in events:
+        if e.kind in ("subtitle", "reversal", "reaction") and any(
+            r.source == e.source and r.start_s <= e.start and e.end <= r.end_s for r in x.sources
+        ):
+            decisions.append(dict(code="UNUSED_INDEX", kind=e.kind, text=e.text, pin=e.pin, op=f've do "keep {e.pin}"'))
+    result.update(
+        rev=t.doc.rev,
+        cuts=[s.id for s in cuts],
+        comments=notes,
+        join_issues=[f for f in findings if f.at in joins],
+        sources=sources,
+        decisions=(decisions + continuations)[:limit],
+    )
+    return result
+
+
+def review_section(
+    t: CompiledTimeline,
+    name: str,
+    words: Words,
+    indexes: dict[str, SourceIndex],
+    open_comments: Sequence[Comment],
+    *,
+    full: bool = False,
+    limit: int = 5,
+) -> dict[str, object]:
+    for x in t.doc.sections:
+        if x.name == name:
+            return _review(t, x, words, ranked(visible_hits(t, words, indexes)), open_comments, full, limit, beat_status(t, words))
+    raise Refused("Unknown section", "ve show sections")
+
+
+def digest(
+    t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex], open_comments: Sequence[Comment], *, limit: int = 20
+) -> dict[str, object]:
+    status = beat_status(t, words)
+    return dict(
+        rev=t.doc.rev,
+        duration_s=t.frames / t.fps,
+        cuts=len(t.shots),
+        sections=[_review(t, x, words, [], open_comments, False, limit, status, True) for x in t.doc.sections],
+        findings=[f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "BROKEN_THOUGHT", "MUTED_SPEECH")][:limit],
+        unused=ranked(visible_hits(t, words, indexes))[:limit],
+        coverage=dict(words=sorted(words), indexes=sorted(indexes), sources=sorted(t.doc.sources)),
+    )

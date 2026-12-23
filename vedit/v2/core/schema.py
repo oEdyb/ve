@@ -66,6 +66,7 @@ class SourceTrack(msgspec.Struct, frozen=True):
     vfr_normalized: bool = False
     group: str = ""
     audio: bool = False
+    index_path: str | None = None
 
     @property
     def media(self) -> str:
@@ -174,6 +175,30 @@ class CommitInfo(msgspec.Struct, frozen=True, omit_defaults=True):
     removed_by: str = ""
 
 
+class ReviewSpan(msgspec.Struct, frozen=True):
+    source: str
+    start_s: float
+    end_s: float
+    roles: tuple[str, ...] = ()
+
+
+class Section(msgspec.Struct, frozen=True):
+    name: str
+    title: str = ""
+    spans: tuple[str, ...] = ()
+    sources: tuple[ReviewSpan, ...] = ()
+    promise: str = ""
+
+
+class Beat(msgspec.Struct, frozen=True):
+    id: str
+    target: str
+    note: str
+    role: Literal["moment", "setup", "payoff", "reversal", "reaction", "verdict"] = "moment"
+    after: str = ""
+    by: str = ""
+
+
 class ProjectDoc(msgspec.Struct, frozen=True):
     v: int = 1
     rev: int = 0
@@ -191,6 +216,8 @@ class ProjectDoc(msgspec.Struct, frozen=True):
     versions: dict[str, VersionPatch] = {}
     accepted: tuple[AcceptedFinding, ...] = ()
     commit: CommitInfo | None = None
+    sections: tuple[Section, ...] = ()
+    beats: tuple[Beat, ...] = ()
 
 
 PRESETS: dict[Preset, ProjectDoc] = {

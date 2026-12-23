@@ -6,6 +6,7 @@ from itertools import product
 from msgspec.structs import replace
 
 from .ops import FIELDS, HELP, options, replay, track, versioned
+from .review import section_frames
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
 from .timeline import CompiledTimeline, WordTiming, compile_timeline, resolve
 
@@ -55,7 +56,12 @@ def check_scope(
     allowed: set[str] = set()
     shots = {s.id: (s.start_frame, s.end_frame) for s in before.shots}
     for token in (s.strip() for group in scopes for s in group.split(",")):
-        if token in LANES:
+        if token.startswith("section:"):
+            resolved = section_frames(before, token[8:], words)
+            if not resolved:
+                raise Refused("Out of scope: empty section", HELP)
+            spans.extend(resolved)
+        elif token in LANES:
             allowed.update(LANES[token])
         elif token in shots:
             spans.append(shots[token])
@@ -202,11 +208,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
             added = [p for p in compile_timeline(branch, words).pins if p[0].id.startswith(name + ":")]
             if len(added) != sum(k.startswith(name + ":") for k in items(branch)):
                 raise Conflict(f"Unresolved track in {name}", TRACKS)
-            remaining = [
-                p
-                for p in existing
-                if p[0].id not in branch_removed and (p[0].name, p[0].args[0], track(p[0])) not in branch_afx
-            ]
+            remaining = [p for p in existing if p[0].id not in branch_removed and (p[0].name, p[0].args[0], track(p[0])) not in branch_afx]
             collide(added, remaining)
             collide(added, previous)
             previous.extend(added)
