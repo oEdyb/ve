@@ -16,8 +16,10 @@ from vedit import media
 
 from .core.audio import RATE
 from .core.comments import Comment, position
+from .core.flow import Repair, analyze_joins
+from .core.ops import apply_ops, parse_op
 from .core.schema import Refused
-from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, resolve
+from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, compile_timeline, resolve
 from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
 from .render import render
@@ -369,3 +371,63 @@ def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, obj
             draw.text((x + 5, y + 3), kept, fill="black")
     sheet.save(path, quality=94, subsampling=0)
     return {"path": str(path), "source": key, "from": a, "to": b, "step_s": step, "tiles": count}
+
+
+def listen_variants(t: CompiledTimeline, folder: Path, target: str | None) -> dict[str, object]:
+    if not target or not re.fullmatch(r"j[1-9][0-9]{0,9}", target) or int(target[1:]) >= len(t.shots):
+        raise Refused("Expected a specific join", "ve listen join j1 --variants")
+    i = int(target[1:])
+    words = read_words(t.doc)
+    row = analyze_joins(t, words)[i - 1]
+    choices = {r.label: r for r in row.repairs}
+    candidates = [("A", Repair("current", ()))]
+    if "finish" in choices:
+        candidates.append(("B", choices["finish"]))
+    elif not row.issue or row.issue.startswith("incoming"):
+        candidates.append(("B", Repair("air", (f"air {row.left} 0.25s",))))
+    if "back_out" in choices:
+        candidates.append(("C", choices["back_out"]))
+    elif row.tight:
+        candidates.append(("C", Repair("tight", (row.tight,))))
+
+    folder /= f"join-{target}-variants"
+    folder.mkdir(parents=True, exist_ok=True)
+    index, reel = folder / "index.json", folder / "reel.wav"
+    variants: list[dict[str, object]] = []
+    seen: set[float] = set()
+    n = round(0.06 * RATE)
+    pip = (np.sin(np.arange(n) * 2 * np.pi * 880 / RATE) * np.hanning(n) * 3000).astype("<i2").repeat(2).tobytes()
+    with wave.open(str(reel), "wb") as out:
+        out.setparams((2, 2, RATE, 0, "NONE", ""))
+        for letter, repair in candidates:
+            candidate = t
+            if repair.ops:
+                try:
+                    doc, _ = apply_ops(t.doc, [parse_op(line) for line in repair.ops], words=words)
+                    candidate = compile_timeline(doc, words)
+                except Refused:
+                    continue
+                if any(f.sev == "hard" for f in candidate.findings):
+                    continue
+            edge = candidate.shots[i - 1].end_s
+            if edge in seen:
+                continue
+            seen.add(edge)
+            at = candidate.shots[i].start_frame / candidate.fps
+            start, end = max(0.0, at - 2), min(candidate.frames / candidate.fps, at + 2)
+            path = folder / letter / "out.wav"
+            path.parent.mkdir(exist_ok=True)
+            try:
+                render(candidate, path, backend="ffmpeg", start=start * candidate.fps, end=end * candidate.fps)
+            except Refused:
+                if repair.label != "air":
+                    raise
+                # A take may have picture headroom but no usable quiet room tone.
+                continue
+            with wave.open(str(path), "rb") as wav:
+                if variants:
+                    out.writeframes(bytes(round(0.35 * RATE) * 4) + pip)
+                out.writeframes(wav.readframes(wav.getnframes()))
+            variants.append(dict(id=letter, label=repair.label, intent=repair.label, ops=repair.ops, wav=str(path), window_s=[start, end]))
+    atomic(index, variants)
+    return dict(dir=str(folder), reel=str(reel), index=str(index), variants=variants)

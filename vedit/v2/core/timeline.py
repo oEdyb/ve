@@ -174,7 +174,9 @@ def compile_timeline(
         if len(buses) < 2:
             for duck in doc.tracks.audio_fx:
                 if duck.name == "duck":
-                    findings.append(Finding("DUCK_NOOP", "advisory", duck.id, "Duck has no system or voice track to process", "ve show status"))
+                    findings.append(
+                        Finding("DUCK_NOOP", "advisory", duck.id, "Duck has no system or voice track to process", "ve show status")
+                    )
     for field in sorted(set(FIELDS.values())):
         ops: tuple[Op, ...] = getattr(doc.tracks, field)
         for op in ops:
@@ -248,12 +250,17 @@ def compile_timeline(
                         )
                     )
             pins.append((op, lo, hi))
-    return CompiledTimeline(
-        doc,
-        t.shots,
-        tuple(f for f in findings if f.sev == "hard" or not any((a.code, a.at) == (f.code, f.at) for a in doc.accepted)),
-        tuple(pins),
-    )
+    from .flow import finding_fingerprint, flow_findings
+
+    t = msgspec.structs.replace(t, pins=tuple(pins))
+    findings.extend(flow_findings(t, words))
+
+    def accepted(f: Finding) -> bool:
+        return any(
+            (a.code, a.at) == (f.code, f.at) and (not a.fingerprint or a.fingerprint == finding_fingerprint(t, f)) for a in doc.accepted
+        )
+
+    return msgspec.structs.replace(t, findings=tuple(f for f in findings if f.sev == "hard" or not accepted(f)))
 
 
 def audio_window(shot: Shot, src: SourceTrack, fps: float, left: float, right: float) -> tuple[float, float, float]:

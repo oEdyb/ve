@@ -31,12 +31,12 @@ def parse() -> argparse.Namespace:
         "mode",
         nargs="?",
         default="status",
-        choices=["unused", "comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"],
+        choices=["joins", "unused", "comments", "map", "status", "words", "cuts", "tracks", "findings", "at", "schema"],
     )
     show.add_argument("target", nargs="?")
     show.add_argument("--min", help="Minimum unused gap duration (default 2s)")
     show.add_argument("--search", help="Find a phrase in kept words or unused footage")
-    show.add_argument("--full", action="store_true", help="Include complete source records in status")
+    show.add_argument("--full", action="store_true", help="Include complete source records or clean joins")
     show.add_argument("--span")
     show.add_argument("--limit", type=int, help="Maximum rows to return")
     show.add_argument("--rev", type=int)
@@ -85,7 +85,8 @@ def parse() -> argparse.Namespace:
     look = verbs.add_parser("look")
     look.add_argument("mode", choices=["source", "storyboard", "join", "at", "strip", "span", "clip", "wave"])
     listen = verbs.add_parser("listen")
-    listen.add_argument("mode", choices=["joins", "at"])
+    listen.add_argument("mode", choices=["join", "joins", "at"])
+    listen.add_argument("--variants", action="store_true")
     look.add_argument("target", nargs="?")
     listen.add_argument("target", nargs="?", help="joins accepts jN or N, omit for all joins. at takes a timeline span")
     check = verbs.add_parser("check")
@@ -119,8 +120,8 @@ def parse() -> argparse.Namespace:
     if hasattr(args, "msg"):
         args.msg = clean_msg(args.msg)
     if args.verb == "show":
-        if args.full and args.mode != "status":
-            raise Refused("--full requires status", "ve show status --full")
+        if args.full and args.mode not in ("status", "joins"):
+            raise Refused("--full requires status or joins", "ve show status --full")
         if args.mode != "unused" and args.min is not None:
             raise Refused("--min requires unused", "ve show unused --help")
         if args.mode not in ("unused", "words") and args.search is not None:

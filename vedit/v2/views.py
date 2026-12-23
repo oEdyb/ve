@@ -7,6 +7,7 @@ import msgspec
 
 from . import comments, inspect
 from .core.comments import Comment
+from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS
 from .core.schema import Finding, Refused, SourceTrack
@@ -19,9 +20,7 @@ def missing_files(t: CompiledTimeline, root: Path | None = None) -> list[Finding
     base = root or Path.cwd()
     doc = t.doc
     found = [
-        Finding("MISSING_SOURCE", "hard", s.id, s.media, "ve show status")
-        for s in doc.sources.values()
-        if not (base / s.media).is_file()
+        Finding("MISSING_SOURCE", "hard", s.id, s.media, "ve show status") for s in doc.sources.values() if not (base / s.media).is_file()
     ]
     for op, _, _ in t.pins:
         if op.name not in ("place", "music", "sfx"):
@@ -151,6 +150,23 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 track_syntax="OP PIN_OR_CUT VALUE...",
                 pins="c0.0 c0.0< c0.0> c0.0-c0.1 L1 f30 1s c0@1s",
             )
+        case "joins":
+            joins = analyze_joins(t, words)
+            if args.target and not any(j.join == args.target for j in joins):
+                raise Refused("Unknown join", "ve show joins --full")
+            selected = [
+                j
+                for j, s in zip(joins, t.shots[1:], strict=True)
+                if first <= s.start_frame < last and (not args.target or args.target == j.join)
+            ]
+            flagged = [j for j in selected if j.continues or issues(t, j)]
+            visible = selected if args.full or args.target else flagged
+            return dict(
+                joins=[join_data(t, j) for j in visible[:limit]],
+                clean_count=len(selected) - len(flagged),
+                total=len(selected),
+                truncated=len(visible) > limit,
+            )
         case "words":
             kept = [
                 (s, i, w, at)
@@ -209,7 +225,13 @@ def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Co
         return inspect.look_source(t, args.target or "", folder)
     if args.mode == "storyboard":
         return dict(path=str(inspect.storyboard(t, folder)))
-    if args.mode == "joins":
+    if args.verb == "listen" and args.variants:
+        if args.mode not in ("join", "joins"):
+            raise Refused("Variants require a join", "ve listen join j1 --variants")
+        return inspect.listen_variants(t, folder, args.target)
+    if args.verb == "listen" and args.mode in ("join", "joins"):
+        if args.mode == "join" and not args.target:
+            raise Refused("Missing join", "ve listen join j1")
         return inspect.listen_joins(t, folder / "joins", args.target)
     target = args.target
     if not target:

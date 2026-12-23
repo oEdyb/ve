@@ -149,6 +149,7 @@ class VersionPatch(msgspec.Struct, frozen=True):
 class AcceptedFinding(msgspec.Struct, frozen=True):
     code: str
     at: str
+    fingerprint: str = ""
 
 
 class Finding(msgspec.Struct, frozen=True):

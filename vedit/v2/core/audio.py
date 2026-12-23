@@ -4,7 +4,8 @@ from fractions import Fraction
 
 import msgspec
 
-from .schema import SourceTrack
+from .ops import duration, matches_track, options, track
+from .schema import Op, SourceTrack
 from .timeline import CompiledTimeline, Shot, audio_sources
 
 RATE = 48000
@@ -31,10 +32,15 @@ class AudioSpan(msgspec.Struct, frozen=True):
     incoming: SystemBlend | None = None
     outgoing: SystemBlend | None = None
 
-    def window(self, first: int, last: int) -> tuple[int, int, int, int] | None:
-        """Full envelope bounds and visible bounds, all on the same sample clock."""
+    @property
+    def envelope(self) -> tuple[int, int]:
         lo = self.incoming.join - self.incoming.half if self.incoming else self.start
         hi = self.outgoing.join + self.outgoing.half if self.outgoing else self.end
+        return lo, hi
+
+    def window(self, first: int, last: int) -> tuple[int, int, int, int] | None:
+        """Full envelope bounds and visible bounds, all on the same sample clock."""
+        lo, hi = self.envelope
         left, right = max(first, lo), min(last, hi)
         return (lo, hi, left, right) if left < right else None
 
@@ -77,3 +83,59 @@ def audio_plan(t: CompiledTimeline) -> tuple[AudioSpan, ...]:
                 spans[j] = msgspec.structs.replace(b, incoming=blend, fade_in=2 * half)
         previous = current
     return tuple(spans)
+
+
+class AppliedEffect(msgspec.Struct, frozen=True):
+    op: Op
+    start: int
+    end: int
+    soft: int = 0
+
+
+class PlannedAudio(msgspec.Struct, frozen=True):
+    span: AudioSpan
+    effects: tuple[AppliedEffect, ...] = ()
+
+
+def source_time_at(span: AudioSpan, sample: int) -> float:
+    return span.src.offset_s + (sample - span.origin) * span.shot.speed / RATE
+
+
+def sample_for_source(span: AudioSpan, source_s: float) -> int:
+    return span.origin + round((source_s - span.src.offset_s) * RATE / span.shot.speed)
+
+
+def planned_audio(t: CompiledTimeline) -> tuple[PlannedAudio, ...]:
+    c = t.doc.canvas
+
+    def sample(frame: int) -> int:
+        return sample_at(frame, c.fps_num, c.fps_den)
+
+    ids = {s.id for s in t.shots}
+    pins = [(op, sample(a), sample(b), options(op.args), track(op)) for op, a, b in t.pins if op.name in ("mute", "audio-fx")]
+    plans: list[PlannedAudio] = []
+    for span in audio_plan(t):
+        shot = span.shot
+        lo, hi = span.envelope
+        active: list[AppliedEffect] = []
+        for op, a, b, opts, target in pins:
+            if not matches_track(span.src, target):
+                continue
+            whole = op.args[0] in ids and not opts.keys() & {"dur", "to"}
+            owner = op.args[0] if whole else ""
+            if op.name == "mute":
+                owner = opts.get("cut", owner)
+            if owner and owner != shot.id:
+                continue
+            soft = 0
+            if op.name == "mute":
+                soft = min(hi - lo, round(duration(opts.get("soft", "12ms"), zero=True) * RATE))
+                if owner and b >= sample(shot.end_frame):
+                    b = hi
+            # Ramps retain their picture anchor even across audio handles.
+            if whole and "ramp" not in opts:
+                a, b = lo, hi
+            if a < hi and b > lo:
+                active.append(AppliedEffect(op, a, b, soft))
+        plans.append(PlannedAudio(span, tuple(active)))
+    return tuple(plans)

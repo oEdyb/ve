@@ -358,7 +358,17 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
             raise Refused("Reserved version name: main", "ve do --help")
         return replace(doc, versions={key: VersionPatch(), **doc.versions})
     if name == "accept":
-        return replace(doc, accepted=tuple(dict.fromkeys((*doc.accepted, AcceptedFinding(*a)))))
+        from .flow import finding_fingerprint
+        from .timeline import compile_timeline
+
+        fp = op.id
+        if not fp and (a[1].startswith("j") or key == "MUTED_SPEECH"):
+            timeline = compile_timeline(replace(doc, accepted=()), words or {})
+            finding = next((f for f in timeline.findings if (f.code, f.at) == a), None)
+            if finding:
+                fp = finding_fingerprint(timeline, finding)
+        accepted = AcceptedFinding(key, a[1], fp)
+        return replace(doc, accepted=tuple(dict.fromkeys((*doc.accepted, accepted))))
     if name == "remove":
         for field in set(FIELDS.values()):
             entries: tuple[Op, ...] = getattr(doc.tracks, field)

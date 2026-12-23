@@ -19,6 +19,7 @@ from . import comments, inspect, play_cache
 from .arguments import Help, parse
 from .cache import Cache
 from .core.comments import ID, Comment, find_comment
+from .core.flow import flow_receipt
 from .core.ops import apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
@@ -111,12 +112,18 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
             raise Refused("Use a standalone branch operation on main", "ve do --help")
         updated, changes = integrate(doc, ops[0], read_words(doc))
     else:
+        flow_edit = any(o.name in ("keep", "skip", "edge", "drop", "move", "pace", "air", "mute", "remove") for o in ops)
+        transcript = {**read_words(head), **attached} if flow_edit or any(o.name == "accept" for o in ops) else None
         updated, changes = apply_ops(
             head,
             ops,
             alt + ":" if alt else "",
-            words={**read_words(head), **attached} if any(o.name in ("skip", "air", "edge") for o in ops) else None,
+            words=transcript,
         )
+        if flow_edit and changes and transcript is not None:
+            receipt = flow_receipt(compile_timeline(head, transcript), compile_timeline(updated, transcript), transcript)
+            if receipt:
+                data["flow"] = receipt[:20]
     if args.scope:
         words = read_words(head)
         check_scope(args.scope, ops, compile_timeline(head, words), compile_timeline(updated, words), words, result.assets)
@@ -128,6 +135,9 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
     if alt and not changes:
         updated = doc
     elif alt:
+        # Branches replay without transcripts. Store each acceptance at its original edges.
+        fingerprints = {(a.code, a.at): a.fingerprint for a in updated.accepted}
+        ops = tuple(replace(o, id=fingerprints[o.args[0], o.args[1]]) if o.name == "accept" else o for o in ops)
         updated = replace(
             doc,
             rev=updated.rev,

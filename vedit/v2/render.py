@@ -12,10 +12,10 @@ from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt
-from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
+from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
-from .core.audio import RATE, AudioSpan, audio_plan, sample_at
-from .core.ops import duration, focus, gain_db, matches_track, options, track, zoom_follow
+from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
+from .core.ops import duration, focus, gain_db, options, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot
@@ -213,8 +213,7 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
 
 
 def _bus(
-    spans: list[AudioSpan],
-    effects: list[Effect],
+    spans: list[PlannedAudio],
     first: int,
     last: int,
     filters: list[str],
@@ -222,12 +221,11 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
-    cut_ids: set[str],
-    sample: Callable[[float], int],
 ) -> None:
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
-    for span in spans:
+    for plan in spans:
+        span = plan.span
         shot, src = span.shot, span.src
         window = span.window(first, last)
         if window is None:
@@ -245,36 +243,15 @@ def _bus(
         if tempo != 1:
             chain.append(f"atempo={tempo}")
         chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
-        active: list[Effect] = []
-        for op, a, b in effects:
-            if op.name == "duck" or not matches_track(src, track(op)):
-                continue
-            opts = options(op.args)
-            direct = op.args[0] in cut_ids
-            whole = direct and not opts.keys() & {"dur", "to"}
-            if op.name == "mute":
-                owner = opts.get("cut", op.args[0] if whole else "")
-                if owner and owner != shot.id:
-                    continue
-                if whole:
-                    a, b = lo, hi
-                elif owner and b >= sample(shot.end_frame):
-                    b = hi
-                soft = round(min(duration(opts.get("soft", "12ms"), zero=True), (hi - lo) / RATE) * RATE)
-                if a - soft >= right or b + soft <= left:
-                    continue
-            elif whole and op.args[0] != shot.id:
-                continue
-            if a < hi and b > lo:
-                active.append((op, a, b))
-        mutes = [x for x in active if x[0].name == "mute"]
+        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < right and e.end + e.soft > left]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["asetpts=N/SR/TB"]
         else:
             idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
-        for op, a, b in active:
+        for effect in plan.effects:
+            op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
                 chain.append(_gain_filter(op, a, b, lo, shot))
         for kind, size, offset, blend in (
@@ -305,16 +282,15 @@ def _audio_master(
 
     first, last = sample(start), sample(stop)
     samples = last - first
-    spans = list(audio_plan(t))
-    effects = [(op, sample(a), sample(b)) for op, a, b in t.pins if op.name in ("audio-fx", "mute", "duck")]
-    cut_ids = {s.id for s in t.shots}
-    max_release = max((duration(options(op.args).get("release", "350ms")) for op, _, _ in effects if op.name == "duck"), default=0.0)
+    spans = list(planned_audio(t))
+    effects = [(op, sample(a), sample(b)) for op, a, b in t.pins if op.name == "duck"]
+    max_release = max((duration(options(op.args).get("release", "350ms")) for op, _, _ in effects), default=0.0)
     preroll = round(min(first / RATE, max(1.0, 3 * max_release)) * RATE)
-    ducks = [x for x in effects if x[0].name == "duck" and x[1] < last and x[2] > first - preroll]
-    system = [s for s in spans if s.src.role == "system"]
-    voices = [s for s in spans if s.src.role != "system"]
+    ducks = [x for x in effects if x[1] < last and x[2] > first - preroll]
+    system = [s for s in spans if s.span.src.role == "system"]
+    voices = [s for s in spans if s.span.src.role != "system"]
     if not ducks or not system or not voices:
-        _bus(spans, effects, first, last, filters, add, folder, cache, "audio", cut_ids, sample)
+        _bus(spans, first, last, filters, add, folder, cache, "audio")
         return samples
 
     begin = (first - preroll) // HOP * HOP
@@ -328,12 +304,12 @@ def _audio_master(
         _input(inputs, src, at, length)
         return idx
 
-    _bus(voices, effects, begin, finish, graph, add_voice, folder, cache, "voice", cut_ids, sample)
+    _bus(voices, begin, finish, graph, add_voice, folder, cache, "voice")
     script = folder / "voice.filters"
     script.write_text(";\n".join(graph))
     media.run([*FF, *inputs, "-/filter_complex", script, "-map", "[voice]", *PCM, voice], timeout=7200, nice=True)
-    gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[0].name == "duck" and x[1] < finish and x[2] > begin])
-    _bus(system, effects, first, last, filters, add, folder, cache, "system", cut_ids, sample)
+    gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
+    _bus(system, first, last, filters, add, folder, cache, "system")
     vi = add(voice, 0, (finish - begin) / RATE)
     gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"

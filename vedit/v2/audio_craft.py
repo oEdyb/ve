@@ -11,7 +11,7 @@ import numpy.typing as npt
 from vedit import media
 
 from .cache import Cache
-from .core.audio import RATE, AudioSpan
+from .core.audio import RATE, AppliedEffect, AudioSpan
 from .core.ops import duration, options
 from .core.schema import Op, Refused, SourceTrack
 
@@ -118,7 +118,7 @@ def room(src: SourceTrack, levels: FloatArray, need: int, start: float, end: flo
     return result
 
 
-def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Effect], folder: Path, cache: Cache | None) -> Path:
+def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[AppliedEffect], folder: Path, cache: Cache | None) -> Path:
     src = span.src
     levels = envelope(src, folder, cache)
     path = folder / f"{uuid4()}.pcm"
@@ -127,8 +127,8 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Effe
     audio = np.memmap(path, dtype="<f4", mode="r+", shape=(hi - lo, 2))
     # Merge touching holds, then take the maximum of intersecting soft edges.
     regions: list[tuple[int, int, int, int]] = []
-    for op, a, b in mutes:
-        d = round(min(duration(options(op.args).get("soft", "12ms"), zero=True), (hi - lo) / RATE) * RATE)
+    for effect in mutes:
+        a, b, d = effect.start, effect.end, effect.soft
         a, b = max(lo, a), min(hi, b)
         regions.append((max(lo, a - d), a, b, min(hi, b + d)))
     regions.sort(reverse=True)
