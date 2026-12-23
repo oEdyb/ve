@@ -170,6 +170,7 @@ def run(ctx,p):
     for name, kind, body in [
         ("audit", "check", 'return Result({}, findings=(Finding("AUDIT","advisory","k1","ok",""),))'),
         ("future", "check", "return None"),
+        ("typo", "Check", "return None"),
         ("attach", "analyzer", 'return Result({},ops=(Op("index",("c4","events.json")),))'),
         ("mutate", "check", 'return Result({},ops=(Op("drop",("k1",)),))'),
         (
@@ -183,6 +184,7 @@ def run(ctx,p):
         )
     trust = "--trust-project-tools"
     tools = ve("tools", trust)
+    assert any(f["code"] == "BROKEN_TOOL" and "typo.py" in f["at"] for f in tools["findings"])
     assert any(f["code"] == "BROKEN_TOOL" for f in tools["findings"])
     assert any(t["name"] == "audit" and t["kind"] == "check" and t["api_version"] == 1 for t in tools["data"]["tools"])
     calls = []
@@ -221,3 +223,41 @@ def test_index_validation_and_group_privacy(ve, tmp_path):
     ve("do", "index sys events.json", "section private k1 raw=c4@594s-596s:camera,microphone")
     assert "IS IT MORNING?" not in json.dumps(ve("show", "digest"))
     assert "IS IT MORNING?" not in json.dumps(ve("show", "index"))
+
+
+def test_private_words_and_plugin_index(ve, tmp_path):
+    from vedit.v2.core.index import IndexEvent, allowed_event
+    from vedit.v2.ingest import read_index
+    from vedit.v2.snapshot import absolute_sources
+
+    assert not allowed_event(IndexEvent(591, 592, "subtitle"), ("camera", "microphone"))
+    path = tmp_path / "events.json"
+    payload = json.loads(path.read_text())
+    payload["events"].append(dict(start=591, end=592, kind="secret"))
+    path.write_text(json.dumps(payload))
+    assert read_index(path).events[-1].roles == ("screen",)
+    ve("do", "index c4 events.json", "words c4 words.json", "section cam k1 raw=c4@590s-600s:camera")
+    assert not ve("review", "section", "cam", "--full")["data"]["sources"][0]["transcript"]
+    rows = ve("show", "index")["data"]["events"]
+    assert rows and all(not row["context"] and row["roles"] == ["camera"] for row in rows)
+    folder = tmp_path / ".ve/tools"
+    folder.mkdir()
+    (folder / "safe.py").write_text("""from vedit.v2.tools.registry import ToolSpec,Result
+def run(ctx,p):
+    return Result({"roles":[e.roles for e in ctx.services.indexes()["c4"].events]})
+TOOL=ToolSpec("safe","test",{},run,kind="check")
+""")
+    assert ve("run", "safe", "--trust-project-tools")["data"]["roles"] == [["camera"]] * 8
+    doc = ProjectDoc(sources={"s": SourceTrack("s", "screen", "video", index_path="events.json")})
+    assert absolute_sources(doc, tmp_path).sources["s"].index_path == str(path)
+
+
+def test_section_endpoints(ve):
+    ve("do", "keep c4@610s c4@611s", "section both k1-k3 k1", "section tail k2-k3", "section bad k99")
+    assert any(f["code"] == "SECTION_DRIFT" and f["at"] == "bad" for f in ve("show", "findings")["data"]["findings"])
+    ve("do", "drop k1")
+    assert ve("show", "sections")["data"]["sections"][0]["spans"] == ["k2-k3"]
+    ve("do", "move k3 0")
+    assert ve("review", "section", "both")["data"]["duration_s"] == 3
+    ve("do", "drop k3")
+    assert ve("show", "sections")["data"]["sections"][1]["spans"] == ["k2"]

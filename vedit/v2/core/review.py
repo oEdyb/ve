@@ -6,30 +6,33 @@ import msgspec
 
 from .comments import Comment, position
 from .flow import Words, midpoint
-from .index import Hit, Interval, SourceIndex, allowed_event, hits, kept, omitted, raw_pin
+from .index import Hit, Interval, SourceIndex, allowed_event, hits, kept, omitted, raw_pin, visible_words
 from .ops import CUT_ID, CUT_RANGE, split_range
 from .schema import Refused, ReviewSpan, Section
 from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
+
+
+def section_span(t: CompiledTimeline, token: str, words: Words) -> tuple[int, int] | None:
+    try:
+        if CUT_ID.fullmatch(token):
+            a = b = token
+        elif m := CUT_RANGE.fullmatch(token):
+            a, b = m[1], m[2]
+            if resolve(t, a, words) > resolve(t, b, words):
+                a, b = b, a
+        else:
+            a, b = split_range(token)
+        lo, hi = max(0, resolve(t, a, words)), min(t.frames, resolve(t, b, words, True))
+        return (lo, hi) if lo < hi else None
+    except Refused:
+        return None
 
 
 def section_frames(t: CompiledTimeline, name: str, words: Words) -> list[tuple[int, int]]:
     section = next((x for x in t.doc.sections if x.name == name), None)
     if not section:
         raise Refused("Unknown section", "ve show sections")
-    frames: list[tuple[int, int]] = []
-    for token in section.spans:
-        if CUT_ID.fullmatch(token):
-            a = b = token
-        elif m := CUT_RANGE.fullmatch(token):
-            a, b = m[1], m[2]
-        else:
-            a, b = split_range(token)
-        try:
-            lo, hi = max(0, resolve(t, a, words)), min(t.frames, resolve(t, b, words, True))
-        except Refused:
-            continue
-        if lo < hi:
-            frames.append((lo, hi))
+    frames = [span for token in section.spans if (span := section_span(t, token, words))]
     merged: list[tuple[int, int]] = []
     for lo, hi in sorted(frames):
         if merged and merged[-1][1] >= lo:
@@ -44,10 +47,10 @@ def same_take(t: CompiledTimeline, left: str, right: str) -> bool:
     return a.id == b.id or bool(a.group and a.group == b.group) or a.id.startswith(b.id + ".") or b.id.startswith(a.id + ".")
 
 
-def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex]) -> list[Hit]:
+def visible_indexes(t: CompiledTimeline, indexes: dict[str, SourceIndex]) -> dict[str, SourceIndex]:
     restrictions = [r for x in t.doc.sections for r in x.sources if r.roles]
     # Enforce every overlapping restriction, including events straddling a boundary.
-    safe = {
+    return {
         src: msgspec.structs.replace(
             idx,
             events=tuple(
@@ -62,7 +65,10 @@ def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceInd
         )
         for src, idx in indexes.items()
     }
-    return hits(t, words, safe)
+
+
+def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex]) -> list[Hit]:
+    return hits(t, words, visible_indexes(t, indexes))
 
 
 def speech(r: ReviewSpan, words: Words, intervals: list[Interval]) -> list[str]:
@@ -152,6 +158,7 @@ def _review(
     sources: list[dict[str, object]] = []
     continuations: list[dict[str, object]] = []
     for r in x.sources:
+        permitted = visible_words(t, r.source, words.get(r.source, []))
         intervals = kept(t, r.source)
         gaps = omitted(intervals, r.start_s, r.end_s)
         tracks, hidden = tracks_for(t, r)
@@ -165,10 +172,10 @@ def _review(
             omitted=[dict(start_s=a, end_s=b) for a, b in gaps],
         )
         if full:
-            row["transcript"] = speech(r, words, intervals)
+            row["transcript"] = speech(r, {r.source: permitted}, intervals)
         sources.append(row)
         for a, b in gaps:
-            if any(a <= midpoint(w) < b for w in words.get(r.source, [])):
+            if any(a <= midpoint(w) < b for w in permitted):
                 continuations.append(dict(code="OMITTED_CONTINUATION", op=f've do "keep {raw_pin(r.source, a, b)}"'))
     for e in events:
         if e.kind in ("subtitle", "reversal", "reaction") and any(

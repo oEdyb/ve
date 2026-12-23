@@ -424,3 +424,16 @@ def test_subframe_owned_mute_dropped(tmp_path):
     doc = edit(doc, "edge k1 end c0@2s", "air k1 500ms", "edge k1 end c0@2.017s")
     assert not doc.tracks.audio_fx
     assert not compile_timeline(doc, {}).findings
+
+
+def test_spliced_system_gain_chain(tmp_path):
+    # Use the take with a quiet tail so the splice has room tone.
+    base = take(tmp_path)
+    doc = edit(
+        replace(base, sources={"c0": replace(base.sources["c0"], role="system")}),
+        "mute 1s-1.5s track=system",
+        "audio-fx 0.5s-2s gain=-6 track=system",
+        "audio-fx 2s gain=-12 track=system ramp=1s",
+    )
+    x = pcm(doc, tmp_path)
+    assert tone(x, 400, 0.7) == pytest.approx(tone(x, 400, 0.2) - 6, abs=0.1)

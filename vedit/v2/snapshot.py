@@ -21,7 +21,13 @@ def absolute_sources(doc: ProjectDoc, root: Path) -> ProjectDoc:
         return value if value is None or Path(value).is_absolute() else str(root / value)
 
     sources = {
-        k: replace(s, path=fix(s.path) or s.path, normalized_path=fix(s.normalized_path), words_path=fix(s.words_path))
+        k: replace(
+            s,
+            path=fix(s.path) or s.path,
+            normalized_path=fix(s.normalized_path),
+            words_path=fix(s.words_path),
+            index_path=fix(s.index_path),
+        )
         for k, s in doc.sources.items()
     }
     return replace(doc, sources=sources)

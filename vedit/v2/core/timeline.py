@@ -148,21 +148,6 @@ def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[S
             yield shot, left, right, [op for op, lo, hi in t.pins if lo <= left < hi]
 
 
-def covers_camera(t: CompiledTimeline, lo: int, hi: int) -> bool:
-    for shot, a, b, active in segments(t, lo, hi):
-        layout = next((x.args[1] for x in reversed(active) if x.name in ("layout", "cam")), str(t.doc.over.get("layout")))
-        if layout.startswith("inset") and any(
-            src.role == "camera"
-            and src.width > 0
-            and src.height > 0
-            and shot.source_at(a, t.fps) < src.offset_s + src.duration_s
-            and shot.source_at(b, t.fps) > src.offset_s
-            for src in t.tracks(shot)
-        ):
-            return True
-    return False
-
-
 def compile_timeline(
     doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_audio: frozenset[str] = frozenset()
 ) -> CompiledTimeline:
@@ -317,17 +302,11 @@ def compile_timeline(
     from .flow import finding_fingerprint, flow_findings
 
     t = msgspec.structs.replace(t, pins=tuple(pins))
-    for op, lo, hi in pins:
-        if op.name == "place" and options(op.args).get("depth", "front") == "front" and covers_camera(t, lo, hi):
-            findings.append(
-                Finding(
-                    "CAM_COVERED",
-                    "advisory",
-                    op.id,
-                    "Foreground plate covers active webcam inset",
-                    f'Use depth=screen on {op.id} or ve do "accept CAM_COVERED {op.id}"',
-                )
-            )
+    from .review import section_span
+
+    for sec in doc.sections:
+        if any(section_span(t, token, words) is None for token in sec.spans):
+            findings.append(Finding("SECTION_DRIFT", "advisory", sec.name, "Section span no longer resolves", "ve show sections"))
     findings.extend(flow_findings(t, words))
     retained = beat_status(t, words)
     for beat in doc.beats:
@@ -349,7 +328,7 @@ def compile_timeline(
 
     def accepted(f: Finding) -> bool:
         return any(
-            (a.code, a.at) == (f.code, f.at) and (not a.fingerprint or a.fingerprint == finding_fingerprint(t, f)) for a in doc.accepted
+            a.code == f.code and (a.fingerprint == finding_fingerprint(t, f) if a.fingerprint else a.at == f.at) for a in doc.accepted
         )
 
     return msgspec.structs.replace(t, findings=tuple(f for f in findings if f.sev == "hard" or not accepted(f)))

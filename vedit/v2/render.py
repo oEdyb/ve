@@ -36,13 +36,18 @@ def _camera_crop(op: Op | None, inset: bool) -> str:
     )
 
 
-def _inset(i: int, w: int, h: int, layout: str, filters: list[str]) -> tuple[int, int, str]:
+def inset_box(w: int, h: int, layout: str) -> tuple[int, int, int, int]:
     iw = max(2, round(w * 0.25 / 2) * 2)
     ih = max(2, min(h // 2, round(iw * 9 / 32)) * 2)
     gap = max(0, min(round(h * 20 / 1080), (w - iw) // 2, (h - ih) // 2)) * 2
     corner = layout.partition("-")[2] or "br"
     x = gap if corner.endswith("l") else (w - iw) // 2 * 2 - gap
     y = gap if corner.startswith("t") else (h - ih) // 2 * 2 - gap
+    return x, y, iw, ih
+
+
+def _inset(i: int, w: int, h: int, layout: str, filters: list[str]) -> tuple[int, int, str]:
+    x, y, iw, ih = inset_box(w, h, layout)
     r = ih * 0.3
     dx, dy = (f"max(abs({a}+0.5-{n / 2})-{n / 2 - r},0)/{r}" for a, n in (("X", iw), ("Y", ih)))
     # One mask frame, looped. A fourth-power corner is the squircle; the distance in pixels gives a 1 px soft edge.
@@ -257,7 +262,7 @@ def _bus(
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
-            chain = ["asetpts=N/SR/TB"]
+            chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
             idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:

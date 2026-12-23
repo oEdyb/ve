@@ -1,21 +1,107 @@
+import hashlib
 import math
 import re
 from argparse import Namespace
+from io import BytesIO
 from pathlib import Path
 
 import msgspec
+from PIL import Image
+
+from vedit import media
 
 from . import audio_analysis, comments, inspect
 from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
-from .core.ops import ARITY, FIELDS, LAYOUTS
+from .core.ops import ARITY, FIELDS, LAYOUTS, duration, options
 from .core.review import visible_hits
 from .core.schema import Finding, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status
+from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, screen_plate, segments
 from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
 from .ingest import read_indexes
+from .render import inset_box
 from .signals import analyze_timeline, cached_loud_peaks
+from .store import atomic
+
+
+def covers_inset(root: Path, path: Path, layout: str, w: int, h: int, cue: float) -> bool:
+    if not path.is_file() or path.suffix.lower() in (".html", ".htm"):
+        return False
+    stat = path.stat()
+    key = hashlib.sha256(msgspec.json.encode((str(path.resolve()), stat.st_size, stat.st_mtime_ns, layout, w, h, cue))).hexdigest()
+    cached = root / ".ve/cache" / f"inset-{key}.json"
+    try:
+        return msgspec.json.decode(cached.read_bytes(), type=bool)
+    except (OSError, msgspec.DecodeError):
+        pass
+    try:
+        source: Path | BytesIO = path
+        if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+            source = BytesIO(
+                media.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-ss",
+                        str(cue),
+                        "-i",
+                        path,
+                        "-frames:v",
+                        "1",
+                        "-pix_fmt",
+                        "rgba",
+                        "-c:v",
+                        "png",
+                        "-f",
+                        "image2pipe",
+                        "-",
+                    ],
+                    nice=True,
+                ).stdout
+            )
+        with Image.open(source) as image:
+            height = max(2, round(image.height * w / image.width / 2) * 2)
+            alpha = image.convert("RGBA").getchannel("A").resize((w, height))
+    except (OSError, media.ToolFailed):
+        return False
+    x, y, iw, ih = inset_box(w, h, layout)
+    y -= (h - height) // 2
+    histogram = alpha.crop((x, y, x + iw, y + ih)).histogram()
+    covered = sum(histogram[128:]) * 2 >= iw * ih
+    atomic(cached, covered)
+    return covered
+
+
+def camera_findings(t: CompiledTimeline, root: Path) -> tuple[Finding, ...]:
+    found: list[Finding] = []
+    canvas = t.doc.canvas
+    for op, lo, hi in t.pins:
+        if op.name != "place" or screen_plate(op) or any(a.code == "CAM_COVERED" and a.at == op.id for a in t.doc.accepted):
+            continue
+        name = op.args[1]
+        path = root / (t.doc.assets[name].path if name in t.doc.assets else name)
+        cue = duration(options(op.args).get("cue", "0s"), zero=True)
+        for shot, a, b, active in segments(t, lo, hi):
+            layout = next((x.args[1] for x in reversed(active) if x.name in ("layout", "cam")), str(t.doc.over.get("layout")))
+            if not layout.startswith("inset"):
+                continue
+            cam = next((s for s in t.tracks(shot) if s.role == "camera" and s.width and s.height), None)
+            if not cam or shot.source_at(a, t.fps) >= cam.offset_s + cam.duration_s or shot.source_at(b, t.fps) <= cam.offset_s:
+                continue
+            if covers_inset(root, path, layout, canvas.width, canvas.height, cue):
+                found.append(
+                    Finding(
+                        "CAM_COVERED",
+                        "advisory",
+                        op.id,
+                        "Foreground plate covers active webcam inset",
+                        f'Use depth=screen on {op.id} or ve do "accept CAM_COVERED {op.id}"',
+                    )
+                )
+                break
+    return tuple(found)
 
 
 def missing_files(t: CompiledTimeline, root: Path | None = None) -> list[Finding]:
@@ -228,8 +314,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 if first <= s.start_frame < last and (not args.target or args.target == j.join)
             ]
             records, jumps = audio_analysis.analyze(t, words, root, args.analyze, {j.join for j in selected})
-            flagged = [j for j in selected if j.continues or issues(t, j) or j.join in jumps]
-            visible = selected if args.full or args.target or args.analyze else flagged
+            flagged = [j for j in selected if j.urgent or issues(t, j) or j.join in jumps]
+            visible = selected if args.full or args.target else flagged
             join_rows: list[dict[str, object]] = []
             for j in visible[:limit]:
                 row = join_data(t, j, jumps.get(j.join))

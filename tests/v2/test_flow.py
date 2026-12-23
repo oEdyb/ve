@@ -196,3 +196,49 @@ def test_air_with_ambience(tmp_path):
     doc = replace(DOC, sources={"c0": replace(DOC.sources["c0"], path=str(path), words_path=str(transcript))})
     result = listen_variants(compile_timeline(doc, {}), tmp_path, "j1")
     assert [v["label"] for v in result["variants"]] == ["current", "air", "tight"]
+
+
+def test_shift_and_promote_acceptance(ve):
+    ve("do", "version trial")
+    ve("do", "skip k1 c0@2s c0@6s", "accept BROKEN_THOUGHT j1", "--alt", "trial")
+    ve("do", "promote trial")
+    assert not ve("show", "joins", "j1")["joins"][0]["issues"]
+    ve("do", "keep c0@7s c0@8s before=k1")
+    assert not ve("show", "joins", "j2")["joins"][0]["issues"]
+    ve("do", "edge k1 end c0@2.1s")
+    assert ve("show", "joins", "j2")["joins"][0]["issues"] == ["BROKEN_THOUGHT"]
+
+
+def test_drop_inherited_issue():
+    from vedit.v2.core.flow import flow_receipt
+
+    before = edit(DOC, "keep c0@7s c0@8s")
+    after = edit(before, "drop k2")
+    row = flow_receipt(compile_timeline(before, WORDS), compile_timeline(after, WORDS), WORDS)[0]
+    assert row["issues"] == ["BROKEN_THOUGHT"] and row["status"] == "changed"
+
+
+@pytest.mark.parametrize(("delay", "phrase", "visible"), [(1.8, "Okay it flies", True), (2.1, "Okay it flies", False), (1, "Uh", False)])
+def test_join_exceptions(ve, delay, phrase, visible):
+    Path("words.json").write_text(json.dumps(dict(words=[dict(startSec=2 + delay, endSec=2.2 + delay, text=phrase)])))
+    ve("do", "skip k1 c0@2s c0@6s")
+    assert ve("show", "joins")["clean_count"] == int(not visible)
+    assert phrase in ve("show", "joins", "--full")["joins"][0]["continues"]
+
+
+def test_summary_priority():
+    from vedit.v2.cli import success
+    from vedit.v2.core.schema import Finding
+
+    extra = tuple(Finding("SHORT_SHOT", "advisory", "k1", "short", "") for _ in range(6))
+    assert success(DOC, {}, extra=extra, compiled=compile_timeline(DOC, WORDS))["findings"][0].code == "BROKEN_THOUGHT"
+
+
+def test_promote_branch_mute(ve):
+    ve("do", "version trial")
+    ve("do", "skip k1 c0@3s c0@6s", "mute trial:k1", "--alt", "trial")
+    rows = ve("show", "findings", "--alt", "trial")["findings"]
+    at = next(f["at"] for f in rows if f["code"] == "MUTED_SPEECH")
+    ve("do", f"accept MUTED_SPEECH {at}", "--alt", "trial")
+    ve("do", "promote trial")
+    assert not any(f["code"] == "MUTED_SPEECH" for f in ve("show", "findings")["findings"])

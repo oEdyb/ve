@@ -34,7 +34,7 @@ class SourceIndex(msgspec.Struct, frozen=True):
 
 
 def allowed_event(ev: IndexEvent, allowed_roles: tuple[str, ...]) -> bool:
-    return not allowed_roles or set(ev.roles).issubset(allowed_roles)
+    return not allowed_roles or (bool(ev.roles) and set(ev.roles) <= set(allowed_roles))
 
 
 def merge(intervals: Iterable[Interval]) -> list[Interval]:
@@ -92,11 +92,23 @@ class Hit(msgspec.Struct, frozen=True):
     context: str
 
 
+def visible_words(t: CompiledTimeline, src: str, words: list[WordTiming]) -> list[WordTiming]:
+    from .review import same_take
+
+    hidden = [
+        r
+        for x in t.doc.sections
+        for r in x.sources
+        if r.roles and not {"microphone", "dialogue"}.intersection(r.roles) and same_take(t, src, r.source)
+    ]
+    return [w for w in words if not any(w.start_s < r.end_s and w.end_s >= r.start_s for r in hidden)] if hidden else words
+
+
 def hits(t: CompiledTimeline, words: dict[str, list[WordTiming]], indexes: dict[str, SourceIndex]) -> list[Hit]:
     rows: list[Hit] = []
     for src, index in sorted(indexes.items()):
         intervals = kept(t, src)
-        transcript = sorted(words.get(src, []), key=lambda w: w.start_s + w.end_s)
+        transcript = sorted(visible_words(t, src, words.get(src, [])), key=lambda w: w.start_s + w.end_s)
         midpoints = [(w.start_s + w.end_s) / 2 for w in transcript]
         edges = [(p, s.id, i + j) for i, s in enumerate(t.shots) if s.source == src for j, p in enumerate((s.start_s, s.end_s))]
         for ev in sorted(index.events, key=lambda e: (e.start, e.end, e.kind)):

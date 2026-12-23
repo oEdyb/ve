@@ -35,6 +35,7 @@ class JoinFlow(msgspec.Struct, frozen=True):
     continues: str
     repairs: tuple[Repair, ...]
     tight: str = ""
+    urgent: bool = False
 
 
 def midpoint(w: WordTiming) -> float:
@@ -85,6 +86,7 @@ def _analyze(t: CompiledTimeline, words: Words, bounds: dict[str, tuple[float, f
         gap = round(c - b, 5) if left_shot.source == r.source else None
         forward = gap is not None and gap >= 0
         limit = u if forward else len(left)
+        urgent = False
         outgoing = incoming = preview = tight = ""
         repairs: list[Repair] = []
 
@@ -102,7 +104,10 @@ def _analyze(t: CompiledTimeline, words: Words, bounds: dict[str, tuple[float, f
                 end = y + 1
                 while end < limit and not boundary(left[end - 1], left[end]):
                     end += 1
-                preview = f'{max(0, left[y].start_s - left_shot.end_s):.1f}s later: "' + " ".join(w.text for w in left[y:end]) + '"'
+                phrase = " ".join(w.text for w in left[y:end])
+                delay = max(0, left[y].start_s - left_shot.end_s)
+                urgent = delay <= 1.85 + 1e-8 and len(phrase.split()) >= 2
+                preview = f'{delay:.1f}s later: "{phrase}"'
             if outgoing:
                 end = k + 1
                 while end < limit and not boundary(left[end - 1], left[end]):
@@ -129,6 +134,7 @@ def _analyze(t: CompiledTimeline, words: Words, bounds: dict[str, tuple[float, f
                 preview,
                 tuple(repairs),
                 tight,
+                urgent,
             )
         )
     return tuple(rows)
@@ -283,6 +289,15 @@ def flow_receipt(before: CompiledTimeline, after: CompiledTimeline, words: Words
         prev = previous.get(pair)
         prior = issues(before, prev) if prev else []
         current = issues(after, j)
+        if not prev and j.left in old and j.right in old:
+            # Only carry forward issues that still occur on a surviving edge.
+            inherited = Counter(
+                (f.code, f.msg)
+                for other in previous.values()
+                if other.left == j.left or other.right == j.right
+                for f in issues(before, other)
+            )
+            prior = [f for f in current if inherited[(f.code, f.msg)]]
         if (
             prev
             and abs(old[j.left][1] - new[j.left][1]) < 1 / RATE

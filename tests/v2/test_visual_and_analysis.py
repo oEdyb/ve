@@ -13,6 +13,7 @@ from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.ingest import read_index
 from vedit.v2.render import render
 from vedit.v2.store import load
+from vedit.v2.views import camera_findings
 
 
 @pytest.fixture
@@ -51,13 +52,14 @@ def test_webcam(doc, tmp_path):
     for depth in ("", " depth=screen"):
         edited, _ = apply_ops(doc, [parse_op("layout k1 inset-br"), parse_op("place k1 red.png" + depth)])
         t = compile_timeline(edited, {})
-        assert any(f.code == "CAM_COVERED" for f in t.findings) == (not depth)
+        assert not any(f.code == "CAM_COVERED" for f in t.findings)
+        assert bool(camera_findings(t, tmp_path)) == (not depth)
         im = Image.open(render(t, tmp_path / f"{bool(depth)}.png", start=4, end=5, backend="ffmpeg")).convert("RGB")
         assert im.getpixel((20, 20))[0] > 220
         assert im.getpixel((270, 150))[2 if depth else 0] > 220
         if not depth:
             accepted, _ = apply_ops(edited, [parse_op("accept CAM_COVERED ov1")])
-            assert not any(f.code == "CAM_COVERED" for f in compile_timeline(accepted, {}).findings)
+            assert not camera_findings(compile_timeline(accepted, {}), tmp_path)
     with pytest.raises(Refused, match="requires a video"):
         compile_timeline(apply_ops(doc, [parse_op("place k1 red.png cue=500ms")])[0], {})
 
@@ -146,13 +148,16 @@ def test_acoustic(ve, voice, room, excited, monkeypatch):
         )
     ve("init", "0.mkv", "1.mkv", "--preset", "short")
     assert ve("show", "joins", "j1")["data"]["joins"][0]["acoustic"] == "not_run"
-    result = ve("show", "joins", "--analyze")
+    result = ve("show", "joins", "--analyze", "--full")
     info = result["data"]["joins"][0]["acoustic"]
     assert info["voice_step_db"] == pytest.approx(voice, abs=0.2)
     assert info["room_step_db"] == pytest.approx(room, abs=0.2)
-    assert any(f["code"] == "SOUND_JUMP" for f in result["findings"]) == (not excited)
+    assert any(f["code"] == "SOUND_JUMP" for f in result["findings"]) == bool(voice)
     if voice:
         assert info["repair"] == "audio-fx k2 gain=-7dB track=microphone"
+
+    if room:
+        assert not info["repair"]
 
     def forbidden(*args, **kwargs):
         pytest.fail("decoded again")
@@ -166,11 +171,14 @@ def test_acoustic(ve, voice, room, excited, monkeypatch):
     ve("do", "text k1 Hi")
     assert ve("show", "joins", "j1")["data"]["joins"][0]["acoustic"] == info
     check = ve("check", "--audio")["data"]
-    assert check["audio_analyzed"] and check["analyzed_joins"] == 1 and check["sound_jumps"] == int(not excited)
+    assert check["audio_analyzed"] and check["analyzed_joins"] == 1 and check["sound_jumps"] == int(bool(voice))
     assert before == stamps() and len(before) == 1
     if voice:
         ve("do", info["repair"])
         assert ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]["voice_step_db"] == pytest.approx(0, abs=0.2)
+        ve("do", "audio-fx k2 gain=8dB track=microphone")
+        updated = ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]
+        assert updated["repair"] == "audio-fx k2 gain=-7dB track=microphone"
 
 
 def test_analyzer(project, ve):
@@ -250,3 +258,27 @@ def test_overlapping_privacy(project, ve):
     assert result["frames"]
     for e in read_index(project / ".ve/cache/index-c0.json").events:
         assert 1 <= e.start < e.end <= 2 or 3 <= e.start < e.end <= 4
+
+
+def test_alpha_boundary(doc, tmp_path, ve):
+    from vedit.v2.core.schema import CommitInfo
+    from vedit.v2.store import save
+
+    save(tmp_path, doc, CommitInfo("init", "2026-01-01T00:00:00Z"))
+    ve("do", "layout k1 inset-br", "place k1 overlay.png")
+    # At 320x180 the inset is 80x44, with a six-pixel margin.
+    for width in (39, 40):
+        image = Image.new("RGBA", (320, 180))
+        image.paste("red", (234, 130, 234 + width, 174))
+        image.save("overlay.png")
+        for result in (ve("show", "findings")["data"], ve("check")):
+            assert any(f["code"] == "CAM_COVERED" for f in result["findings"]) == (width == 40)
+
+
+def test_manifest_preserved_privacy(project, ve):
+    Path("old.json").write_text(json.dumps([dict(start=i, end=i + 0.2, kind="subtitle") for i in (0, 1, 2, 4)]))
+    ve("run", "analyze", "from_json=old.json", "frames=false")
+    ve("do", "section open k1 raw=c0@1s-4s", "section hidden k1 raw=c0@2s-3s:camera")
+    ve("run", "analyze", "section=open", "frames=false")
+    events = read_index(project / ".ve/cache/index-c0.json").events
+    assert [e.start for e in events if e.kind == "subtitle"] == [1]

@@ -25,7 +25,7 @@ from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
 from .core.ops import apply_ops, parse_op, versioned
 from .core.otio import to_otio
-from .core.review import digest, review_section
+from .core.review import digest, review_section, visible_indexes
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
 from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
@@ -35,7 +35,7 @@ from .render import render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
-from .views import inspect_view, missing_files, show, span_frames
+from .views import camera_findings, inspect_view, missing_files, show, span_frames
 
 
 def success(
@@ -55,7 +55,10 @@ def success(
         rev=doc.rev,
         state=doc.state,
         data=data,
-        findings=[*extra, *t.findings, *missing][:5],
+        findings=sorted(
+            [*extra, *t.findings, *missing],
+            key=lambda f: 0 if f.code in ("MUTED_SPEECH", "BROKEN_THOUGHT", "BEAT_LOST", "PAYOFF_WITHOUT_SETUP") else 1,
+        )[:5],
         findings_total=len(t.findings) + len(missing) + len(extra),
         next="ve show findings" if t.findings or missing else "ve show status",
     )
@@ -233,7 +236,7 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
     compiled = compile_timeline(doc, words())
     services = ToolServices(
         words,
-        cache(lambda: read_indexes(doc)),
+        cache(lambda: visible_indexes(compiled, read_indexes(doc))),
         cache(lambda: planned_audio(compiled)),
         cache(lambda: analyze_joins(compiled, words())),
         cache(lambda: doc.sections),
@@ -410,11 +413,13 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
                 data = digest(t, words, indexes, notes, limit=args.limit or 20)
         return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show sections")
     if verb == "show":
+        if args.mode == "findings":
+            t = replace(t, findings=(*t.findings, *camera_findings(t, root)))
         data = show(t, args, words, root)
         extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()
         if args.mode == "joins":
             extra = tuple(msgspec.convert(data["sound_jumps"], type=list[Finding]))
-        return success(doc, data, args.alt, extra)
+        return success(doc, data, args.alt, extra, compiled=t)
     if verb in ("look", "listen"):
         return success(doc, inspect_view(t, args, root / ".ve/inspect", comment), args.alt)
     if any(f.sev == "hard" for f in t.findings):
@@ -459,7 +464,7 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
-        return success(doc, data, args.alt, tuple(jumps.values()))
+        return success(doc, data, args.alt, (*jumps.values(), *camera_findings(t, root)), compiled=t)
     start = end = None
     if verb == "render" and args.span is not None:
         if not args.proxy:

@@ -69,6 +69,8 @@ def discover(root: Path, trust: bool = False, findings: list[Finding] | None = N
                 tool = runpy.run_path(str(path)).get("TOOL")
                 if not isinstance(tool, ToolSpec) or not callable(tool.run) or not all(valid_param(p) for p in tool.params.values()):
                     raise ValueError("Invalid TOOL")
+                if tool.kind not in ("recipe", "analyzer", "check", "generator"):
+                    raise ValueError(f"Invalid tool kind {tool.kind}")
                 if tool.api_version != 1:
                     raise ValueError(f"Unsupported api_version {tool.api_version}")
                 tools[tool.name] = tool

@@ -149,11 +149,18 @@ def analyze(
             )
             atomic(path, record)
             cache.register(key, "join", path)
-        for label, step, threshold in (("Voice", record.voice_step_db, 5), ("Room", record.room_step_db, 7)):
-            if step is not None and abs(step) >= threshold:
-                repair = f"audio-fx {right.id} gain={round(-step)}dB track=microphone"
-                record = msgspec.structs.replace(record, repair=repair)
-                findings[join] = Finding("SOUND_JUMP", "advisory", join, f"{label} level changes by {step:+.1f} dB", repair)
-                break
+        step = record.voice_step_db
+        if step is not None and abs(step) >= 5:
+            existing = next(
+                (
+                    gain_db(op)
+                    for op in t.doc.tracks.audio_fx
+                    if op.name == "audio-fx" and op.args[0] == right.id and options(op.args).get("track") == "microphone"
+                ),
+                0.0,
+            )
+            repair = f"audio-fx {right.id} gain={round(existing - step, 1):g}dB track=microphone"
+            record = msgspec.structs.replace(record, repair=repair)
+            findings[join] = Finding("SOUND_JUMP", "advisory", join, f"Voice level changes by {step:+.1f} dB", repair)
         records[join] = record
     return records, findings

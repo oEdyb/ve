@@ -657,6 +657,26 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
         if a[1] not in ("start", "end") or source_name(a[2]) != cut.source:
             raise Refused("Invalid edge or source", "ve show cuts")
         cut = replace(cut, **{a[1]: a[2]})
+    if name == "drop" and doc.sections:
+        positions = {c.id: i for i, c in enumerate(doc.cuts)}
+
+        def shrink(token: str) -> str | None:
+            if token == key:
+                return None
+            m = CUT_RANGE.fullmatch(token)
+            if not m or key not in m.groups():
+                return token
+            other = m[2] if m[1] == key else m[1]
+            if other == key or other not in positions:
+                return None if other == key else token
+            neighbor = doc.cuts[index + (1 if positions[other] > index else -1)].id
+            if neighbor == other:
+                return other
+            return f"{neighbor}-{other}" if m[1] == key else f"{other}-{neighbor}"
+
+        doc = replace(
+            doc, sections=tuple(replace(sec, spans=tuple(s for token in sec.spans if (s := shrink(token)))) for sec in doc.sections)
+        )
     if name in ("edge", "drop"):
         kept: list[Op] = []
         for fx in doc.tracks.audio_fx:
@@ -711,6 +731,13 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
                     rest[i] = ids.get(arg, arg)
         if op.name == "accept":
             rest[0] = ids.get(rest[0], rest[0])
+            if key == "MUTED_SPEECH":
+                # Both the owner and the mute can have namespaced IDs.
+                for cut in branch.cuts:
+                    if rest[0].startswith(cut.id + ":"):
+                        mute = rest[0][len(cut.id) + 1 :]
+                        rest[0] = f"{ids.get(cut.id, cut.id)}:{ids.get(mute, mute)}"
+                        break
         if op.name in ("keep", "beat"):
             for i, arg in enumerate(rest):
                 if arg.startswith(("before=", "after=")):
@@ -721,6 +748,18 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
                 flag, value = arg.split("=", 1)
                 rest[i] = f"{flag}={ids.get(value, value)}"
         mapped = replace(op, args=(ids.get(key, key), *rest))
+        if op.name == "accept" and op.id and ids:
+            from .flow import finding_fingerprint
+            from .timeline import compile_timeline
+
+            # Recompute only a still-valid acceptance. A stale patch must never
+            # accept an unrelated edge that now occupies the same join number.
+            timeline = compile_timeline(replace(branch, accepted=()), words or {})
+            for finding in timeline.findings:
+                if finding.code == key and finding_fingerprint(timeline, finding) == op.id:
+                    target = finding.at if key != "MUTED_SPEECH" else rest[0]
+                    mapped = replace(mapped, args=(key, target), id="")
+                    break
         previous = branch
         branch = _apply(branch, op, name + ":", words=words)
         if branch == previous:

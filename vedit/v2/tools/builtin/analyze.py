@@ -14,7 +14,6 @@ from vedit.v2.core.index import IndexEvent, Interval, SourceIndex, allowed_event
 from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.review import same_take
 from vedit.v2.core.schema import Op, Refused, SourceTrack
-from vedit.v2.ingest import read_index
 from vedit.v2.store import atomic
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec
 
@@ -185,8 +184,13 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             if path:
                 frames.append(str(path))
                 artifacts[path.stem] = str(path)
-        old = read_index(Path(src.index_path)).events if src.index_path else ()
-        preserved = [e for e in old if not any(n.kind == e.kind and n.start < e.end and n.end > e.start for n in fresh)]
+        old = ctx.services.indexes()[src.id].events if src.index_path and ctx.services else ()
+        preserved = [
+            e
+            for e in old
+            if any(a <= e.start and e.end <= b for a, b in allowed)
+            and not any(n.kind == e.kind and n.start < e.end and n.end > e.start for n in fresh)
+        ]
         events = tuple(sorted(dict.fromkeys([*preserved, *fresh]), key=lambda e: (e.start, e.end, e.kind)))
         manifest = ctx.root / ".ve/cache" / f"index-{src.id}.json"
         atomic(manifest, SourceIndex(1, src.sha256, "take_seconds", "ve analyze", events))

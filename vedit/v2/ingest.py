@@ -172,7 +172,7 @@ def read_index(path: Path) -> SourceIndex:
             or any(not (0 <= e.start < e.end < float("inf") and e.kind and 0 <= e.confidence <= 1) for e in index.events)
         ):
             raise ValueError
-        return index
+        return replace(index, events=tuple(e if e.roles else replace(e, roles=("screen",)) for e in index.events))
     except (OSError, ValueError, msgspec.DecodeError) as exc:
         raise Refused("Invalid source index", "Provide a v1 take_seconds manifest") from exc
 
