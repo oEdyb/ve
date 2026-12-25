@@ -437,3 +437,22 @@ def test_spliced_system_gain_chain(tmp_path):
     )
     x = pcm(doc, tmp_path)
     assert tone(x, 400, 0.7) == pytest.approx(tone(x, 400, 0.2) - 6, abs=0.1)
+
+
+def test_mutes_decode_shared_room_once_per_take(tmp_path, monkeypatch):
+    # Only the last 110 ms are quiet. Both holds must loop the same 100 ms
+    # recording, even though their replacement lengths differ.
+    reads = []
+    run = media.run
+
+    def record(args, **kwargs):
+        if "-ss" in args and "-t" in args and args[-1] == "-":
+            reads.append(args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", record)
+    doc = edit(take(tmp_path, pause=0.11), "mute 1s dur=300ms soft=10ms", "mute 2s dur=500ms soft=10ms")
+    x = pcm(doc, tmp_path)
+    assert np.array_equal(x[SR : SR + 12000], x[2 * SR : 2 * SR + 12000])
+    assert level(x[2 * SR : 2 * SR + 24000]) == pytest.approx(-53.5, abs=1)
+    assert len(reads) == 1
