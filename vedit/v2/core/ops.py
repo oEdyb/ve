@@ -1,9 +1,10 @@
 import math
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from functools import cached_property
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -479,6 +480,80 @@ class Unaccepted:
         return finding_fingerprint(self.timeline, finding, self.plans if finding.code == "MUTED_SPEECH" else ())
 
 
+def _timing(a: tuple[str, ...]) -> dict[str, float]:
+    return {
+        dict(speed="speed", lead="audio_lead_s", trail="audio_trail_s")[k]: float(v.removesuffix("s"))
+        for k, v in options(a).items()
+        if k in ("lead", "trail", "speed")
+    }
+
+
+def _keep_runs(ops: Sequence[Op]) -> Iterator[Op | list[Op]]:
+    def append(op: Op) -> bool:
+        return op.name == "keep" and not any(arg.startswith(("before=", "after=")) for arg in op.args[2:])
+
+    for consecutive, group in groupby(ops, append):
+        if not consecutive:
+            yield from group
+        else:
+            run = list(group)
+            yield run[0] if len(run) == 1 else run
+
+
+def _keeps(doc: ProjectDoc, ops: Sequence[Op], ns: str, *, replaying: bool = False) -> tuple[ProjectDoc, list[Op]]:
+    cuts = list(doc.cuts)
+    prefix = ns + "k"
+    num = doc.counters.get(prefix, 1) if ns else doc.next_id
+    used: set[str] | None = None
+    existing = ((c.source, c.start, c.end) for c in doc.cuts if c.id.startswith(ns))
+    seen: set[tuple[str, str, str]] = set()
+
+    def duplicate(span: tuple[str, str, str]) -> bool:
+        if len(ops) == 1:
+            return span in existing
+        if span in seen:
+            return True
+        for prior in existing:
+            seen.add(prior)
+            if prior == span:
+                return True
+        seen.add(span)
+        return False
+
+    added: list[Op] = []
+    for op in ops:
+        a = op.args
+        timing = _timing(a)
+        source = source_name(a[0])
+        if source not in doc.sources:
+            raise Refused(f"Unknown source {source}", "ve show status")
+        pos = len(cuts)
+        for arg in a[2:]:
+            if arg.startswith(("before=", "after=")):
+                side, anchor = arg.split("=", 1)
+                index = next((i for i, c in enumerate(cuts) if c.id == anchor), None)
+                if index is None:
+                    raise Refused(f"Unknown cut {anchor}", "ve show cuts")
+                pos = index + int(side == "after")
+        span = source, a[0], a[1]
+        if not replaying and duplicate(span):
+            continue
+        if len(ops) == 1:
+            while any(c.id == f"{prefix}{num}" for c in cuts):
+                num += 1
+        else:
+            if used is None:
+                used = {c.id for c in cuts}
+            while f"{prefix}{num}" in used:
+                num += 1
+        cuts.insert(pos, replace(CutItem(f"{prefix}{num}", *span, by=op.by), **timing))
+        added.append(op)
+        num += 1
+    if not added:
+        return doc, added
+    return replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num, counters={**doc.counters, prefix: num}), added
+
+
 def _apply(
     doc: ProjectDoc,
     op: Op,
@@ -576,12 +651,10 @@ def _apply(
         return replace(
             doc, counters={**doc.counters, prefix: num + 1}, tracks=replace(doc.tracks, **{field: (*items, replace(op, id=item_id))})
         )
+    if name == "keep":
+        return _keeps(doc, (op,), ns, replaying=replaying)[0]
     cuts = list(doc.cuts)
-    timing = {
-        dict(speed="speed", lead="audio_lead_s", trail="audio_trail_s")[k]: float(v.removesuffix("s"))
-        for k, v in options(a).items()
-        if k in ("lead", "trail", "speed")
-    }
+    timing = _timing(a)
 
     def next_cut_number() -> int:
         num = doc.counters.get(ns + "k", 1) if ns else doc.next_id
@@ -589,24 +662,6 @@ def _apply(
             num += 1
         return num
 
-    if name == "keep":
-        source = source_name(key)
-        if source not in doc.sources:
-            raise Refused(f"Unknown source {source}", "ve show status")
-        pos = len(cuts)
-        for arg in a[2:]:
-            if arg.startswith(("before=", "after=")):
-                side, anchor = arg.split("=", 1)
-                index = next((i for i, c in enumerate(cuts) if c.id == anchor), None)
-                if index is None:
-                    raise Refused(f"Unknown cut {anchor}", "ve show cuts")
-                pos = index + int(side == "after")
-        if not replaying and any(c.id.startswith(ns) and (c.source, c.start, c.end) == (source, key, a[1]) for c in cuts):
-            return doc
-        num = next_cut_number()
-        cut = replace(CutItem(f"{ns}k{num}", source, key, a[1], by=op.by), **timing)
-        cuts.insert(pos, cut)
-        return replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1})
     index = next((i for i, c in enumerate(cuts) if c.id == key), None)
     if index is None:
         raise Refused("Unknown cut", "ve show cuts")
@@ -853,7 +908,13 @@ def _apply_ordered(
     recorded: list[Op] = []
     changes: list[str] = []
     unaccepted: Unaccepted | None = None
-    for op in ops:
+    for op in _keep_runs(ops):
+        if isinstance(op, list):
+            unaccepted = None
+            current, added = _keeps(current, op, namespace)
+            recorded.extend(op)
+            changes.extend(["keep"] * len(added))
+            continue
         # An accept changes nothing but the acceptance list, so a run of them shares one compile. Any other op ends the run.
         unaccepted = (unaccepted or Unaccepted(current, words)) if op.name == "accept" else None
         updated = _apply(current, op, namespace, words=words, unaccepted=unaccepted)
@@ -879,7 +940,14 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
     branch = doc
     ids: dict[str, str] = {}
 
-    for op in doc.versions[name].ops:
+    for op in _keep_runs(doc.versions[name].ops):
+        if isinstance(op, list):
+            branch, added = _keeps(branch, op, name + ":")
+            if added:
+                main, _ = _keeps(main, added, "", replaying=True)
+                for local, promoted in zip(branch.cuts[-len(added) :], main.cuts[-len(added) :], strict=True):
+                    ids[local.id] = promoted.id
+            continue
         key, *rest = op.args
         if op.name == "section":
             for i, arg in enumerate(rest):

@@ -7,9 +7,9 @@ from msgspec.structs import replace
 
 from vedit.v2.core.audio import planned_audio
 from vedit.v2.core.flow import JoinFlow, flow_receipt, issues
-from vedit.v2.core.ops import apply_batch
+from vedit.v2.core.ops import apply_batch, replay, versioned
 from vedit.v2.core.review import digest, review_section
-from vedit.v2.core.schema import Beat, Canvas, CutItem, Finding, Op, ProjectDoc, ReviewSpan, Section, SourceTrack, Tracks
+from vedit.v2.core.schema import Beat, Canvas, CutItem, Finding, Op, ProjectDoc, ReviewSpan, Section, SourceTrack, Tracks, VersionPatch
 from vedit.v2.core.timeline import CompiledTimeline, Shot, WordTiming, compile_timeline, resolve, segments
 
 
@@ -95,9 +95,26 @@ def removing(n):
     return lambda: apply_batch(doc, ops)
 
 
+def alternative(n):
+    ops = tuple(Op("keep", (f"c0@{i}s", f"c0@{i + 1}s")) for i in range(n))
+    return replace(make([]), versions={"alt": VersionPatch((*ops, Op("text", ("alt:k1", "first"))))})
+
+
+def opening(n):
+    doc = alternative(n)
+    return lambda: versioned(doc, "alt")
+
+
+def promoting(n):
+    doc = alternative(n)
+    return lambda: replay(doc, "alt", doc)
+
+
 # Four times the cuts is 4x the work when linear and 16x when quadratic. A digest still scans the shots
 # once per section and beat, so it only has to stay clear of cubic (64x).
-@pytest.mark.parametrize(("job", "limit"), [(removing, 7), (compiling, 7), (receipting, 7), (reviewing, 7), (digesting, 25)])
+@pytest.mark.parametrize(
+    ("job", "limit"), [(opening, 7), (promoting, 7), (removing, 7), (compiling, 7), (receipting, 7), (reviewing, 7), (digesting, 25)]
+)
 def test_work_follows_project_size(job, limit):
     small, large = opcodes(job(40)), opcodes(job(160))
     assert large < limit * small
