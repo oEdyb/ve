@@ -14,6 +14,8 @@ from pathlib import Path
 import msgspec
 from msgspec.structs import replace
 
+from vedit import media
+
 from . import klippt
 from .core.ops import versioned, zoom_follow
 from .core.scene import prefers_native
@@ -48,8 +50,8 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
     if root is not None:
         paths = {asset.path for asset in effective.assets.values()}
         paths.update(asset_refs(effective) - effective.assets.keys())
-        paths = {str(opened_media(name)) for name in paths}
-        paths.update(map(str, overlay_files(effective)))
+        # Separate previews made before plate_input preserved explicit local paths.
+        paths = {name if media.literal_protocol_path(name) else str(opened_media(name)) for name in paths}
         # Stage state for the current edit skips digest verification, even for hashed sources.
         paths.update(s.media for s in effective.sources.values())
         paths.update(s.words_path for s in effective.sources.values() if s.words_path)
@@ -73,17 +75,6 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
 def asset_refs(doc: ProjectDoc) -> set[str]:
     tracks = doc.tracks
     return {op.args[1] for op in (*tracks.overlays, *tracks.sfx, *tracks.music) if op.name in ("place", "sfx", "music")}
-
-
-def overlay_file(doc: ProjectDoc, name: str) -> Path:
-    # plate_input passes a Path to FFmpeg. It strips ./ before URL handling,
-    # whereas music and mattes pass the original string and may share the same asset.
-    return opened_media(Path(doc.assets[name].path if name in doc.assets else name))
-
-
-def overlay_files(doc: ProjectDoc) -> set[Path]:
-    names = {op.args[1] for op in doc.tracks.overlays if op.name == "place"}
-    return {overlay_file(doc, name) for name in names}
 
 
 def artifact(root: Path, key: str, *, storyboard: bool = False) -> Path:

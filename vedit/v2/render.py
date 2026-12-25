@@ -836,7 +836,6 @@ def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
     doc = t.doc
     paths = {play_cache.opened_media(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
-    paths.update(play_cache.overlay_files(doc))
     paths.update(play_cache.opened_media(s.media) for s in doc.sources.values())
     if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
         paths.update(play_cache.opened_media(a.path) for a in doc.assets.values() if a.kind == "alpha")
@@ -1040,7 +1039,10 @@ def _chunk_key(
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(play_cache.file_stamp(play_cache.overlay_file(t.doc, name)))
+            raw = t.doc.assets[name].path if name in t.doc.assets else name
+            if media.literal_protocol_path(raw):
+                stamps.append("literal")  # Older chunks could contain the URL target instead.
+            stamps.append(play_cache.file_stamp(play_cache.opened_media(raw)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
             stamps.append((play_cache.file_stamp(play_cache.opened_media(matte)), origin - start))
