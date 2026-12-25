@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal
 
@@ -67,9 +67,12 @@ def omitted(intervals: list[Interval], a: float, b: float) -> list[Interval]:
 
 
 def fraction(intervals: list[Interval], a: float, b: float) -> float:
+    # Kept intervals are merged, so at most one earlier start can overlap.
+    first = max(0, bisect_right(intervals, (a, float("inf"))) - 1)
     if a == b:
-        return float(any(lo <= a < hi for lo, hi in intervals))
-    return min(1.0, sum(max(0.0, min(hi, b) - max(lo, a)) for lo, hi in intervals) / (b - a))
+        return float(bool(intervals) and intervals[first][0] <= a < intervals[first][1])
+    last = bisect_left(intervals, (b,), lo=first)
+    return min(1.0, sum(max(0.0, min(hi, b) - max(lo, a)) for lo, hi in intervals[first:last]) / (b - a))
 
 
 def raw_pin(src: str, a: float, b: float) -> str:
@@ -104,18 +107,47 @@ def visible_words(t: CompiledTimeline, src: str, words: list[WordTiming]) -> lis
     return [w for w in words if not any(w.start_s < r.end_s and w.end_s >= r.start_s for r in hidden)] if hidden else words
 
 
+# Take time, edit order, cut or join label.
+Edge = tuple[float, int, str]
+
+
+def nearest_edge(edges: list[Edge], event: IndexEvent) -> str | None:
+    # Distance increases away from the event in either direction. Keep all
+    # ties (including edges inside the event) in original timeline order.
+    pivot = bisect_left(edges, (event.start,))
+    best: tuple[float, int, str] | None = None
+    for side in (range(pivot - 1, -1, -1), range(pivot, len(edges))):
+        for i in side:
+            at, order, label = edges[i]
+            distance = max(0.0, event.start - at, at - event.end)
+            if best is not None and distance > best[0]:
+                break
+            candidate = (distance, order, label)
+            if best is None or candidate < best:
+                best = candidate
+    return best[2] if best else None
+
+
 def hits(t: CompiledTimeline, words: dict[str, list[WordTiming]], indexes: dict[str, SourceIndex]) -> list[Hit]:
     rows: list[Hit] = []
     for src, index in sorted(indexes.items()):
         intervals = kept(t, src)
         transcript = sorted(visible_words(t, src, words.get(src, [])), key=lambda w: w.start_s + w.end_s)
         midpoints = [(w.start_s + w.end_s) / 2 for w in transcript]
-        edges = [(p, s.id, i + j) for i, s in enumerate(t.shots) if s.source == src for j, p in enumerate((s.start_s, s.end_s))]
+        cuts: list[Edge] = []
+        joins: list[Edge] = []
+        for i, shot in enumerate(t.shots):
+            if shot.source != src:
+                continue
+            for j, at in enumerate((shot.start_s, shot.end_s)):
+                cuts.append((at, i, shot.id))
+                if 0 < i + j < len(t.shots):
+                    joins.append((at, i + j, f"j{i + j}"))
+        cuts.sort()
+        joins.sort()
         for ev in sorted(index.events, key=lambda e: (e.start, e.end, e.kind)):
             pct = fraction(intervals, ev.start, ev.end)
             state = "unused" if not pct else "used" if pct >= 1 - 1e-9 else "partial"
-            nearest = sorted(edges, key=lambda edge, e=ev: max(0.0, e.start - edge[0], edge[0] - e.end))
-            join = next((f"j{i}" for _, _, i in nearest if 0 < i < len(t.shots)), None)
             first, last = bisect_left(midpoints, ev.start - 2), bisect_left(midpoints, ev.end + 2)
             context = " ".join(w.text for w in transcript[first:last])
             rows.append(
@@ -130,8 +162,8 @@ def hits(t: CompiledTimeline, words: dict[str, list[WordTiming]], indexes: dict[
                     state,
                     pct,
                     raw_pin(src, ev.start, ev.end),
-                    nearest[0][1] if nearest else None,
-                    join,
+                    nearest_edge(cuts, ev),
+                    nearest_edge(joins, ev),
                     context,
                 )
             )
