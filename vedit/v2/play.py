@@ -23,7 +23,7 @@ from vedit import media
 
 from . import comments, inspect, play_cache
 from .cache import Cache
-from .core.comments import MissingComment
+from .core.comments import MissingComment, Words
 from .core.diff import diff_timelines
 from .core.map import timeline_map
 from .core.ops import FIELDS, op_label, options, versioned
@@ -115,24 +115,26 @@ def _preflight(root: Path, cache: Cache, doc: ProjectDoc) -> None:
         _verify(root, cache, asset.path if asset else name, asset.sha256 if asset else "")
 
 
-def _compile(root: Path, snap: Snapshot, *, check: bool = True) -> CompiledTimeline:
+def _compile(root: Path, snap: Snapshot, *, check: bool = True) -> tuple[CompiledTimeline, Words]:
     doc = absolute_sources(versioned(snap.doc, snap.alt), root)
     if not check:
-        return compile_timeline(doc, read_words(doc))
+        words = read_words(doc)
+        return compile_timeline(doc, words), words
     cache = Cache(root)
     with contextlib.closing(cache.db):
         _preflight(root, cache, doc)
-        timeline = compile_timeline(doc, read_words(doc))
+        words = read_words(doc)
+        timeline = compile_timeline(doc, words)
         for op, lo, hi in timeline.pins:
             opts = options(op.args)
             if opts.get("depth") == "behind":
                 path, _ = matte_for(timeline, opts.get("matte", ""), lo, hi)
                 item = next(a for a in reversed(list(doc.assets.values())) if a.kind == "alpha" and a.path == path)
                 _verify(root, cache, path, item.sha256)
-    return timeline
+    return timeline, words
 
 
-def _finding_time(t: CompiledTimeline, at: str) -> float | None:
+def _finding_time(t: CompiledTimeline, at: str, words: Words) -> float | None:
     if not at:
         return None
     for shot in t.shots:
@@ -146,7 +148,7 @@ def _finding_time(t: CompiledTimeline, at: str) -> float | None:
         if shot.id == target:
             return shot.start_frame / t.fps
     try:
-        return resolve(t, target, read_words(t.doc)) / t.fps
+        return resolve(t, target, words) / t.fps
     except (Refused, ValueError, KeyError, IndexError):
         return None
 
@@ -156,7 +158,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
     root = root.resolve()
     snap = load_snapshot(root, alt, rev)
     stored = snap.doc
-    t = _compile(root, snap, check=rev is not None)
+    t, words = _compile(root, snap, check=rev is not None)
     doc, fps = t.doc, t.fps
     cuts = {c.id: c for c in doc.cuts}
     shots: list[dict[str, object]] = [
@@ -190,7 +192,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
     droughts = [dict(start_s=d["from_s"], end_s=d["to_s"], duration_s=d["duration_s"]) for d in raw]
     count = comments.open_count(root)
     findings = [
-        dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at))
+        dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at, words))
         for f in (*t.findings, *comments.count_findings(count))
     ]
     query = snap.query()
@@ -227,7 +229,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
 def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: CurveWorker | None = None) -> Path:
     target = play_cache.artifact(root, snap.key, storyboard=storyboard)
     with _inside(root):
-        t = _compile(root, snap)
+        t = _compile(root, snap)[0]
         with play_cache.locked(root):
             cached = target.is_file()
             if cached:
@@ -479,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
     def _diff(self) -> None:
         root = self.stage.root
         a, b = (load_snapshot(root, *_target(self._param(name))) for name in ("a", "b"))
-        left, right = _compile(root, a), _compile(root, b)
+        left, right = _compile(root, a)[0], _compile(root, b)[0]
 
         def info(snap: Snapshot, t: CompiledTimeline) -> dict[str, object]:
             return dict(alt=snap.alt, rev=snap.doc.rev, key=snap.key, duration_s=t.frames / t.fps)
