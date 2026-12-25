@@ -155,6 +155,8 @@ class Cache:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             size = self.status()["size_bytes"]
+            if size <= max_bytes:
+                return removed
             for k, p, n in self.db.execute("SELECT key,path,size_bytes FROM artifacts WHERE pinned=0 ORDER BY last_used_at").fetchall():
                 if size <= max_bytes:
                     break

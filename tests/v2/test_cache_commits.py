@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from vedit.v2 import render as renderer
@@ -179,6 +181,30 @@ def test_chunk_that_keeps_vanishing_stops_the_render(chunks, timeline, monkeypat
     with pytest.raises(FileNotFoundError):
         chunks()
     assert chunks.spans == [timeline.shots[0].start_frame] * 3
+
+
+def test_gc_skips_eviction_order_when_cache_fits(tmp_path):
+    cache = Cache(tmp_path)
+    for key in "abc":
+        path = cache.root / key
+        path.write_bytes(b"1")
+        cache.register(key, "chunk", path, pinned=key == "a")
+
+    reads = []
+
+    def record(action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table == "artifacts":
+            reads.append(column)
+        return sqlite3.SQLITE_OK
+
+    cache.db.set_authorizer(record)
+    try:
+        assert cache.evict_lru(3) == []
+        assert "last_used_at" not in reads
+        assert cache.evict_lru(2) == ["b"]
+        assert [p for p in "abc" if (cache.root / p).exists()] == ["a", "c"]
+    finally:
+        cache.db.close()
 
 
 def test_touch_keeps_pins_and_sets_lru_order(tmp_path):
