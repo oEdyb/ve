@@ -22,7 +22,6 @@ from PIL import Image
 from vedit import media
 
 from . import comments, inspect, play_cache
-from . import render as renderer
 from .cache import Cache
 from .core.comments import MissingComment, Words
 from .core.diff import diff_timelines
@@ -32,7 +31,7 @@ from .core.schema import Conflict, ProjectDoc, Refused, valid_agent
 from .core.timeline import CompiledTimeline, compile_timeline, resolve
 from .ingest import read_words
 from .layers import matte_for
-from .render import render
+from .render import auto_klippt, render
 from .signals import CurveWorker, analyze_timeline
 from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
 from .store import history, load
@@ -247,7 +246,7 @@ def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: Cur
                         render(t, out, proxy=True, backend=backend)
 
             with curves.paused() if curves else contextlib.nullcontext():
-                if renderer.auto_klippt(t):
+                if auto_klippt(t, available=snap.native_available):
                     try:
                         publish(target, "klippt")
                     except Refused:

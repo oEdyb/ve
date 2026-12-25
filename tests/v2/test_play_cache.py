@@ -231,9 +231,9 @@ def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypa
     (project / "ve.json").write_bytes(msgspec.json.encode(doc))
     path = project / "a.mp4.cursor.json"
     path.write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
     key = play_cache.render_key(doc, root=project)
     target = play_cache.artifact(project, key)
-    monkeypatch.setattr(render, "auto_klippt", lambda t: False)
     monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
     read = Path.read_bytes
     attempts = 0
@@ -360,3 +360,19 @@ def test_stage_retries_native_after_fallback(server, project, monkeypatch):
     assert request(server, "GET", fallback["video_url"])[2][4:8] == b"ftyp"
     second = request(server, "GET", board)
     assert second[0] == 200 and first[2] != second[2]
+
+
+def test_native_disappears_after_stage_snapshot(project, monkeypatch):
+    from vedit.v2 import render
+
+    doc = load(project, 1)
+    zoom = Op("zoom", ("k1", "2"))
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="c0@0.3s"),), tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    snap = play.load_snapshot(project, None, None)
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    path, key = play._ensure(project, snap)
+    assert path.is_file() and key != snap.key
+    assert not play_cache.artifact(project, snap.key).exists()
