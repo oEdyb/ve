@@ -1,5 +1,6 @@
 import struct
 import wave
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 
 import pytest
@@ -261,7 +262,17 @@ def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, mon
     stat = SimpleNamespace(st_dev=1, st_ino=2, st_size=path.stat().st_size, st_mtime_ns=3, st_ctime_ns=4)
     monkeypatch.setattr(renderer, "os", SimpleNamespace(fstat=lambda _: stat))
     pcm = Stream("audio", codec_name="pcm_s16le")
-    answers = iter([media.ToolStopped(), media.ToolFailed(), [pcm], [pcm, pcm], [Stream("audio", codec_name="aac")], [pcm]])
+    answers = iter(
+        [
+            media.ToolStopped(),
+            media.ToolFailed(),
+            TimeoutExpired("ffprobe", 1),
+            [pcm],
+            [pcm, pcm],
+            [Stream("audio", codec_name="aac")],
+            [pcm],
+        ]
+    )
 
     def probe(_path):
         result = next(answers)
@@ -273,6 +284,7 @@ def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, mon
     with pytest.raises(media.ToolStopped):
         renderer._seekable_pcm(path, 100)
     assert not renderer._seekable_pcm(path, 100)
+    assert not renderer._seekable_pcm(path, 100)  # Timeout also falls back without caching the failure.
     assert renderer._seekable_pcm(path, 100)
     assert renderer._seekable_pcm(path, 200)
     stat.st_ctime_ns += 1

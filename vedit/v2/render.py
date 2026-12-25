@@ -16,6 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 from stat import S_ISLNK
 from statistics import median
+from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from uuid import uuid4
@@ -331,7 +332,7 @@ def _seekable_pcm(path: Path, end: int) -> bool:
         return _pcm_codec(path.absolute(), stamp, _executable("ffprobe"))
     except media.ToolStopped:
         raise
-    except (OSError, struct.error, media.ToolFailed, msgspec.DecodeError):
+    except (OSError, struct.error, media.ToolFailed, msgspec.DecodeError, TimeoutExpired):
         return False
 
 
