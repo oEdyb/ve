@@ -105,20 +105,32 @@ def gpu_format(path: str) -> str:
         return ""
 
 
+def _microseconds(value: object) -> int | Fraction:
+    # ffprobe prints six decimal places. Keep other precisions exact too.
+    text = str(value)
+    whole, _, part = text.partition(".")
+    if len(part) == 6 and part.isdigit() and whole.removeprefix("-").isdigit():
+        return int(whole + part)
+    return Fraction(text) * 1_000_000
+
+
 def grid(path: Path, v: Stream) -> tuple[int, bool]:
     raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "json", path]).stdout
     try:
         packets = msgspec.json.decode(raw, type=dict[str, list[dict[str, object]]])["packets"]
-        pts = sorted(Fraction(str(p["pts_time"])) for p in packets)
+        pts = sorted(_microseconds(p["pts_time"]) for p in packets)
         if not pts or (v.nb_frames.isdigit() and int(v.nb_frames) != len(pts)):
             raise ValueError
-        step = 1 / Fraction(v.r_frame_rate)
+        step = 1_000_000 / Fraction(v.r_frame_rate)
         if step <= 0:
             raise ValueError
-        tolerance = max(Fraction(v.time_base), Fraction(1, 1000000))
+        tolerance = max(Fraction(v.time_base) * 1_000_000, 1)
     except (ValueError, KeyError, ZeroDivisionError, msgspec.DecodeError) as e:
         raise Refused("Incomplete packet grid or invalid frame rate", "ve init --help") from e
-    return len(pts), any(abs(p - pts[0] - i * step) > tolerance for i, p in enumerate(pts))
+    # Compare in a shared unit so even fractional frame rates need no rounding.
+    scale = math.lcm(step.denominator, tolerance.denominator)
+    stride, limit = int(step * scale), int(tolerance * scale)
+    return len(pts), any(abs((p - pts[0]) * scale - i * stride) > limit for i, p in enumerate(pts))
 
 
 @lru_cache(maxsize=256)
