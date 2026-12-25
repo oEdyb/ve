@@ -329,11 +329,17 @@ def test_segment_past_the_last_frame_renders_whole(tmp_path, rendered, rate, cut
     assert rendered == [(a, t.frames)]
 
 
-@pytest.mark.parametrize("broken", ["bytes", "audio", "folder"])
+@pytest.mark.parametrize("broken", ["bytes", "audio", "folder", "url"])
 def test_broken_matte_between_tiles_reports_the_whole_render_error(tmp_path, footage, broken, monkeypatch):
     matte = tmp_path / "matte.mkv"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=320x180:r=30:d=1,format=gray", "-c:v", "ffv1", matte])
-    assets = {"red": AssetItem(str(footage / "plate.png"), "png", ""), "alpha-1-400-420": AssetItem(str(matte), "alpha", "", "400-420")}
+    name = str(matte)
+    if broken == "url":
+        # FFmpeg opens ./file:matte.mkv literally, but Path drops the ./ and FFprobe would read file:matte.mkv as matte.mkv.
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "file:matte.mkv").write_bytes(matte.read_bytes())
+        name = "./file:matte.mkv"
+    assets = {"red": AssetItem(str(footage / "plate.png"), "png", ""), "alpha-1-400-420": AssetItem(name, "alpha", "", "400-420")}
     t = project(tmp_path, [footage / "a30.mp4"])
     # Two cutouts share one matte, which is read once.
     places = [parse_op("place f400 red depth=behind to=f410"), parse_op("place f410 red depth=behind to=f420")]
@@ -342,9 +348,12 @@ def test_broken_matte_between_tiles_reports_the_whole_render_error(tmp_path, foo
     probes = []
     real = tiles.probe
     monkeypatch.setattr(tiles, "probe", lambda path: probes.append(path) or real(path))
-    assert tiles._plan(t, 0, t.frames)
-    assert probes.count(matte) == 1
-    if broken == "audio":
+    if broken != "url":
+        assert tiles._plan(t, 0, t.frames)
+        assert probes.count(matte) == 1
+    if broken == "url":
+        (tmp_path / "file:matte.mkv").write_bytes(b"bad")
+    elif broken == "audio":
         audio_only(matte)
     elif broken == "folder":
         matte.unlink()
@@ -401,3 +410,15 @@ def test_stopped_tile_render_stops_look_span(tmp_path, footage, monkeypatch):
     with pytest.raises(media.ToolStopped):
         inspect.look_span(t, 0, 40, tmp_path / "out")
     assert not whole_renders and not list((tmp_path / "out").glob("*.png"))
+
+
+def test_plate_name_ffmpeg_reads_as_a_url_reports_the_whole_render_error(tmp_path, footage, monkeypatch):
+    # FFmpeg opens x:plate.png with protocol x, not the local file of that name. Only the whole render would notice.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "x:plate.png").write_bytes((footage / "plate.png").read_bytes())
+    t = project(tmp_path, [footage / "a30.mp4"], "place f400 x:plate.png to=f420")
+    assert not any(400 <= f < 420 for f in tiles.sampled(t.frames))
+    with pytest.raises(media.ToolFailed):
+        whole(t, 0, t.frames, tmp_path / "whole.png")
+    with pytest.raises(media.ToolFailed):
+        inspect.look_span(t, 0, 40, tmp_path / "out")

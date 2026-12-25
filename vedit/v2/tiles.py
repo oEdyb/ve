@@ -16,7 +16,7 @@ from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, screen_plate, segments
 from .layers import caption, matte_for
 from .probe import probe
-from .render import render
+from .render import _ffmpeg_url, render  # pyright: ignore[reportPrivateUsage]
 
 COUNT = 12
 PREROLL = 5
@@ -134,6 +134,9 @@ def _has_video(path: Path) -> bool:
 
 def _renders_alone(path: Path) -> bool:
     """Whether a plate shows the same picture from any start. Raises when it cannot be read, so the whole render reports it."""
+    if _ffmpeg_url(str(path)):
+        # FFmpeg would open another input than the file read here.
+        return False
     if path.suffix.lower() not in STILLS:
         return _has_video(path)
     with Image.open(path) as im:
@@ -177,7 +180,8 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
             matte = Path(matte_for(t, options(op.args).get("matte", ""), lo, hi)[0])
             # Read the header even where no tile shows the cutout, so a broken matte fails as the whole render does.
             if matte not in mattes:
-                mattes[matte] = matte.is_file() and _has_video(matte)
+                # Path drops a leading ./, so FFprobe could read a matte name as a URL that FFmpeg opens literally.
+                mattes[matte] = not _ffmpeg_url(str(matte)) and matte.is_file() and _has_video(matte)
             if not mattes[matte]:
                 return None
 
