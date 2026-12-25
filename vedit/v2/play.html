@@ -344,6 +344,8 @@ class Pane {
     this.notesToken = 0;   // bumped whenever the snapshot on screen changes, so late comment lists are dropped
     this.retargeting = false; // new target chosen, old picture still on screen
     this.held = false;     // newer render waiting for the comment draft
+    this.rendering = false; // a render request is in flight
+    this.queued = null;    // newest snapshot waiting for it
     this.message = null;
     this.pinKey = "";
     this.el = el("section", "pane");
@@ -396,6 +398,7 @@ class Pane {
   }
 
   destroy() {
+    this.queued = null;
     this.token++;
     this.notesToken++;
     this.drop();
@@ -405,6 +408,7 @@ class Pane {
   async load() {
     const token = ++this.token;
     this.held = false;
+    this.queued = null;
     const target = name(this.target);
     if (!this.video) this.wait("loading");
     const data = await api("/api/state?" + this.query());
@@ -427,11 +431,18 @@ class Pane {
     this.veil(button(`Render r${data.rev}`, () => this.render(data)));
   }
 
+  // The server renders one snapshot at a time, so snapshots in between are skipped instead of queued there.
   async render(data) {
     const token = ++this.token;
     if (!this.video) this.wait(`rendering r${data.rev}`);
     this.say(`r${data.rev}`, "busy");
+    if (this.rendering) { this.queued = data; return; }
+    this.rendering = true;
     const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST");
+    this.rendering = false;
+    const next = this.queued;
+    this.queued = null;
+    if (next) { await this.render(next); return; }
     if (token !== this.token) return;
     if (res.ok) await this.mount(res.video_url, data, token, true);
     else if (res.code === "STALE_TARGET") await this.load();
