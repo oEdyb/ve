@@ -10,7 +10,7 @@ from vedit import media
 from vedit.v2.core.ops import parse_op
 from vedit.v2.core.schema import AssetItem, Canvas, CutItem, ProjectDoc, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
-from vedit.v2.layers import _text_font
+from vedit.v2.layers import _text_font, plate_input
 from vedit.v2.render import render
 from vedit.v2.tools import _animation
 
@@ -571,3 +571,51 @@ def test_font_inventory_tracks_locale_and_replaced_files(tmp_path, monkeypatch):
         assert restart() != second
     finally:
         font_rules._inventory.cache_clear()
+
+
+def test_still_fade_holds_one_scaled_frame(doc, tmp_path):
+    plate = tmp_path / "plate.png"
+    Image.new("RGBA", (90, 50), (255, 0, 0, 127)).save(plate)
+    op = parse_op("place f0 p to=f30 fade=0.1s")
+    t = compile_timeline(replace(doc, assets={"p": AssetItem(str(plate), "png", "")}, tracks=Tracks(overlays=(op,))), {})
+    _, _, _, chain = plate_input(t, op, 0, 30, 6, 24, 360, "30/1")
+    # The entire window is between the fades. Overlay holds the first frame until the window ends.
+    frames = media.run(["ffmpeg", "-v", "error", "-i", plate, "-vf", chain, "-fps_mode", "passthrough", "-f", "framemd5", "-"])
+    assert len([line for line in frames.stdout.splitlines() if not line.startswith(b"#")]) == 1
+
+
+@pytest.mark.parametrize("fade", ["0.13", "0.0000001"])
+def test_still_fade_matches_dense_overlay(doc, tmp_path, fade):
+    plate = tmp_path / "plate.png"
+    Image.new("RGBA", (90, 50), (255, 0, 0, 127)).save(plate)
+    op = parse_op(f"place f3 p to=f57 fade={fade}s,0.17s")
+    t = compile_timeline(replace(doc, assets={"p": AssetItem(str(plate), "png", "")}, tracks=Tracks(overlays=(op,))), {})
+    _, _, _, chain = plate_input(t, op, 3, 57, 0, 60, 360, "30/1")
+
+    def composite(filters):
+        graph = f"[1:v]{filters}[p];[0:v][p]overlay=0:(H-h)/2:enable='between(n,3,56)'"
+        return media.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=360x200:r=30:d=2",
+                "-i",
+                plate,
+                "-filter_complex",
+                graph,
+                "-f",
+                "framemd5",
+                "-",
+            ]
+        ).stdout
+
+    # Reference: loop and process all 54 frames, including every frame at constant opacity.
+    dense = (
+        "loop=loop=-1:size=1:start=0,trim=end_frame=54,format=rgba,settb=expr=1/30,setpts=N+1,"
+        f"fade=t=in:st=0.033333333:d={fade}:alpha=1,fade=t=out:st=1.663333333:d=0.17:alpha=1,setpts=N+3,scale=360:-2"
+    )
+    assert composite(chain) == composite(dense)
