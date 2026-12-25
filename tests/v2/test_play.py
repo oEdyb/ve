@@ -144,3 +144,32 @@ def test_events_push_rev(server, project: Path):
     payload2 = json.loads(second[1].removeprefix("data: "))
     assert payload2["rev"] == 3 and payload2["fp"] != fp1
     conn.close()
+
+
+def test_finding_times_do_not_rescan_shots_and_pins(project, monkeypatch):
+    from msgspec.structs import replace
+
+    class Counted(tuple):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    timeline, words = play._compile(project, play.load_snapshot(project, None, None))
+    shots = Counted(timeline.shots)
+    text = timeline.pins[0][0]
+    pins = Counted(((text, 15, 20), (text, 30, 40), (replace(text, id="k2"), 45, 50)))
+    timeline = replace(timeline, shots=shots, pins=pins)
+    monkeypatch.setattr(play, "_compile", lambda *a, **kw: (timeline, words))
+    monkeypatch.setattr(play, "analyze_timeline", lambda *a: dict(audio=[], motion=[], bucket_s=0.5))
+
+    def times(n):
+        shots.scans = pins.scans = 0
+        findings = tuple(Finding("TEST", "advisory", pin, "", "") for pin in (text.id, "k2", "cut:k2", "f9", "") * n)
+        monkeypatch.setattr(play.comments, "count_findings", lambda count: findings)
+        state = play.stage_state(project)
+        assert [f["time_s"] for f in state["findings"] if f["code"] == "TEST"] == [0.5, 10, 10, 0.3, None] * n
+        return shots.scans, pins.scans
+
+    assert times(1) == times(40)
