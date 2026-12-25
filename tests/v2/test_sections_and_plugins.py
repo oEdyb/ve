@@ -263,3 +263,14 @@ def test_section_endpoints(ve):
     assert {f["at"] for f in ve("show", "findings")["data"]["findings"] if f["code"] == "SECTION_DRIFT"} == {"both", "tail", "bad"}
     ve("do", "drop k3")
     assert ve("show", "sections")["data"]["sections"][1]["spans"] == ["k2"]
+
+
+def test_review_uses_half_open_gaps_in_transcript_order(ve, tmp_path):
+    entries = [(598, "back"), (593, "out"), (592, "first"), (600, "outside")]
+    (tmp_path / "words.json").write_text(json.dumps(dict(words=[dict(startSec=s - 0.25, endSec=s + 0.25, text=w) for s, w in entries])))
+    ve("do", "words c4 words.json", "section take raw=c4@592s-600s raw=c4@597s-600s")
+    data = ve("review", "section", "take", "--full")["data"]
+    first, second = data["sources"]
+    assert first["transcript"] == ["+ 598.00s back", "- 593.00s out", "+ 592.00s first"]
+    assert second["transcript"] == ["+ 598.00s back"]
+    assert data["decisions"] == [dict(code="OMITTED_CONTINUATION", op='ve do "keep c4@593.00s-c4@598.00s"')]

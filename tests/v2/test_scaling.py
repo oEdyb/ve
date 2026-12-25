@@ -7,7 +7,7 @@ from msgspec.structs import replace
 
 from vedit.v2.core.audio import planned_audio
 from vedit.v2.core.flow import JoinFlow, flow_receipt, issues
-from vedit.v2.core.review import digest
+from vedit.v2.core.review import digest, review_section
 from vedit.v2.core.schema import Beat, Canvas, CutItem, Finding, Op, ProjectDoc, ReviewSpan, Section, SourceTrack, Tracks
 from vedit.v2.core.timeline import CompiledTimeline, Shot, WordTiming, compile_timeline, resolve, segments
 
@@ -73,6 +73,14 @@ def digesting(n):
     return lambda: digest(t, words, {}, [])
 
 
+def reviewing(n):
+    section = Section("take", sources=(ReviewSpan("c0", 0, n + 1),))
+    doc = replace(make([15] * n), sections=(section,))
+    words = {"c0": [WordTiming(i, i + 0.2, "kept") for i in range(1, n + 1)]}
+    t = compile_timeline(doc, words)
+    return lambda: review_section(t, "take", words, {}, [], full=True)
+
+
 def receipting(n):
     doc, words = edited(n)
     before = compile_timeline(doc, words)
@@ -82,7 +90,7 @@ def receipting(n):
 
 # Four times the cuts is 4x the work when linear and 16x when quadratic. A digest still scans the shots
 # once per section and beat, so it only has to stay clear of cubic (64x).
-@pytest.mark.parametrize(("job", "limit"), [(compiling, 7), (receipting, 7), (digesting, 25)])
+@pytest.mark.parametrize(("job", "limit"), [(compiling, 7), (receipting, 7), (reviewing, 7), (digesting, 25)])
 def test_work_follows_project_size(job, limit):
     small, large = opcodes(job(40)), opcodes(job(160))
     assert large < limit * small
