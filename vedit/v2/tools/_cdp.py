@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 
 from vedit import media
 
+# Starting takes over 10 s on a busy machine. A Chrome that exits is still noticed at once.
+START_S = 30
+
 
 class Page:
     def __init__(self, conn: socket.socket, port: int, path: str):
@@ -131,7 +134,7 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
         folder / "chrome.log",
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + START_S
         while True:
             if proc.poll() is not None or time.monotonic() > deadline:
                 log_path = folder / "chrome.log"
