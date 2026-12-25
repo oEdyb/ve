@@ -130,6 +130,8 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
             "--use-gl=angle",
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",
+            # Compositor animations can show a frame from before the seek.
+            "--disable-threaded-animation",
             "--disable-background-networking",
             "--disable-extensions",
             "--no-first-run",

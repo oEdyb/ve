@@ -175,6 +175,19 @@ def test_stored_frames_keep_every_pixel_in_less_space(tmp_path, monkeypatch, alp
     assert _animation.deflate(b"\x89PNG\r\n\x1a\nnot a png") == b"\x89PNG\r\n\x1a\nnot a png"
 
 
+def test_css_animation_starts_at_its_first_frame(tmp_path):
+    # The compositor sometimes showed the first frame of a transform animation from before the seek.
+    page = tmp_path / "a.html"
+    page.write_text(
+        "<style>*{margin:0}div{position:absolute;inset:0;background:#f00;animation:a 2s linear}"
+        "@keyframes a{from{transform:translateX(-100%)}}</style><div></div>"
+    )
+    for k in range(8):
+        plate = tmp_path / f"plate{k}.mkv"
+        _animation.animate(page, plate, W, H, 0.1, 10, dict)
+        assert pixels(plate)[0] == "00000000", k
+
+
 def group_is_gone(pgid):
     for _ in range(100):
         try:
