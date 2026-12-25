@@ -725,7 +725,7 @@ def _audio_key(t: CompiledTimeline, start: int, stop: int, tools: bytes) -> str 
 
 def _tools() -> bytes:
     """FFmpeg's build and numpy's version: an FFmpeg update changes the AAC bytes even when the mix is the same."""
-    return media.run(["ffmpeg", "-version"]).stdout + version("numpy").encode()
+    return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
 def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
