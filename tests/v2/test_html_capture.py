@@ -89,6 +89,19 @@ def test_indirect_signal_reads_are_noticed(tmp_path, name):
     assert (len(calls), data["total_frames"], pixels(plate)[-1]) == (1, 3, "ff0000ff")
 
 
+@pytest.mark.parametrize("reads", [False, True])
+def test_capture_frames_are_removed_once_the_plate_is_made(tmp_path, reads):
+    # A page that reads the signals at its last frame first fills a whole discarded capture.
+    page = tmp_path / "pages" / "a.html"
+    page.parent.mkdir()
+    page.write_text("<script>" + READS["last-frame"].removeprefix("<script>") if reads else "<body>")
+    out = tmp_path / "out"
+    out.mkdir()
+    calls = []
+    _animation.animate(page, out / "plate.mkv", W, H, 0.3, 10, lambda: calls.append(1) or dict(audio=[1.0], bucket_s=0.5))
+    assert (len(calls), sorted(p.name for p in out.iterdir())) == (int(reads), ["plate.mkv"])
+
+
 # What these pages see is the same with or without signals, so they need none.
 SAME = {
     "feature-test": f"const v=typeof self[{NAME}]=='object'&&typeof self['__ve'+'Signal']=='function'?1:0;",
