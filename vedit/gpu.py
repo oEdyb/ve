@@ -125,6 +125,14 @@ def fits(need: Need, grants: list[Grant], memory: tuple[int, int] | None, now: f
     return free - fresh >= need.vram_mb + HEADROOM_MB // 2 or not grants and free >= need.vram_mb
 
 
+def room(vram_mb: int) -> bool:
+    """Whether the GPU has the memory for vram_mb now, beside what running leases hold. Queued work and encoder slots are not counted."""
+    root = lease_dir()
+    with _LOCAL, open(root / "alloc.lock", "a+") as alloc:
+        fcntl.flock(alloc, fcntl.LOCK_EX)
+        return fits(Need("room", vram_mb), _grants(root), _memory(), time.time())
+
+
 def _hold(path: Path, data: dict[str, object]) -> int:
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
