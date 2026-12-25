@@ -253,3 +253,42 @@ def test_indeterminate_limit_keeps_normal_batches(tmp_path):
     with patch.object(inspect.os, "sysconf", return_value=-1), patch.object(media, "run") as run:
         inspect._write_packets([(source, 0, 0.5, tmp_path / f"{i}.wav") for i in range(17)])
     assert [call.args[0].count("-i") for call in run.call_args_list] == [16, 1]
+
+
+def test_packet_batch_recovers_when_ffmpeg_cannot_start_threads(tmp_path, monkeypatch):
+    source = tmp_path / "tone.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", source])
+    packets = [(source, i / 10, 0.5, tmp_path / f"clip{i}.wav") for i in range(3)]
+    run = media.run
+
+    def constrained(args):
+        if args.count("-i") > 1:
+            packets[0][-1].write_bytes(b"partial")
+            raise media.ToolFailed("ffmpeg exited 245: pthread_create() failed: Resource temporarily unavailable")
+        return run(args)
+
+    monkeypatch.setattr(media, "run", constrained)
+    inspect._write_packets(packets)
+    for _, start, _, dest in packets:
+        ref = tmp_path / "solo.wav"
+        run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", source, "-t", "0.5", "-ar", "24000", "-ac", "1", ref])
+        assert dest.read_bytes() == ref.read_bytes()
+
+
+def test_packet_batch_never_retries_cancellation(tmp_path):
+    source = tmp_path / "tone.wav"
+    source.write_bytes(b"RIFF0000WAVE")
+    packets = [(source, 0, 0.5, tmp_path / f"clip{i}.wav") for i in range(2)]
+    with patch.object(media, "run", side_effect=media.ToolStopped("cancelled")) as run, pytest.raises(media.ToolStopped):
+        inspect._write_packets(packets)
+    assert run.call_count == 1
+
+
+def test_packet_failure_stops_at_first_bad_clip(tmp_path):
+    source = tmp_path / "tone.wav"
+    source.write_bytes(b"RIFF0000WAVE")
+    packets = [(source, 0, 0.5, tmp_path / f"clip{i}.wav") for i in range(3)]
+    errors = [media.ToolFailed("batch failed"), media.ToolFailed("bad clip")]
+    with patch.object(media, "run", side_effect=errors) as run, pytest.raises(media.ToolFailed, match="bad clip"):
+        inspect._write_packets(packets)
+    assert run.call_count == 2
