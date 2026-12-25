@@ -357,3 +357,18 @@ def test_broken_matte_between_tiles_reports_the_whole_render_error(tmp_path, foo
         whole(t, 0, t.frames, tmp_path / "whole.png")
     with pytest.raises(media.ToolFailed):
         inspect.look_span(t, 0, 40, tmp_path / "out")
+
+
+def test_camera_without_a_picture_between_tiles_reports_the_whole_render_error(tmp_path, footage):
+    cam = make_video(tmp_path / "cam.mp4")
+    t = project(tmp_path, [footage / "a30.mp4", cam], cuts=[("c0", 0, 13, 1), ("c0", 14, 14.5, 1), ("c0", 15, 39, 1)])
+    sources = {"c0": replace(t.doc.sources["c0"], group="g"), "c1": replace(t.doc.sources["c1"], role="camera", group="g")}
+    doc, _ = apply_ops(replace(t.doc, sources=sources), [parse_op("layout k2 inset-br")], words={})
+    t = compile_timeline(doc, {})
+    # The inset segment f390-f405 holds no tile, so only the whole render opens the camera.
+    assert not any(390 <= f < 405 for f in tiles.sampled(t.frames)) and tiles._plan(t, 0, t.frames)
+    audio_only(cam)
+    with pytest.raises(media.ToolFailed):
+        whole(t, 0, t.frames, tmp_path / "whole.png")
+    with pytest.raises(media.ToolFailed):
+        inspect.look_span(t, 0, 40, tmp_path / "out")
