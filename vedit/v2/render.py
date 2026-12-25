@@ -1,8 +1,10 @@
 import hashlib
 import os
+import shutil
 from collections.abc import Callable
 from contextlib import suppress
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -231,7 +233,7 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
-def _bus(
+def _mix(
     spans: list[PlannedAudio],
     first: int,
     last: int,
@@ -240,7 +242,9 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
+    program: tuple[int, int] | None = None,
 ) -> None:
+    """Mix the samples from first to last. A window of a longer mix passes the whole range as program."""
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
     for plan in spans:
@@ -250,6 +254,9 @@ def _bus(
         if window is None:
             continue
         lo, hi, left, right = window
+        # A span with mutes is read from a spliced file, whose packets place timed gains differently. Every window must choose alike.
+        a, b = program or (first, last)
+        muted_from, muted_to = max(a, lo), min(b, hi)
         length = (hi - lo) * shot.speed / RATE
         chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
         tempo = shot.speed
@@ -262,7 +269,7 @@ def _bus(
         if tempo != 1:
             chain.append(f"atempo={tempo}")
         chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
-        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < right and e.end + e.soft > left]
+        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
@@ -283,6 +290,78 @@ def _bus(
         filters.append(f"[{idx}:a]" + ",".join(chain) + f"[m{idx}]")
         labels.append(f"[m{idx}]")
     filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[{label}]")
+
+
+MIX_SPANS = 16
+
+
+def _doubles(spans: list[PlannedAudio]) -> bool:
+    """Whether FFmpeg may mix in 64-bit floats: a ramp's aeval or a 64-bit source can switch the whole graph, depending on its other spans."""
+    if any("ramp" in options(e.op.args) for p in spans for e in p.effects):
+        return True
+    streams = (s for path in {p.span.src.media for p in spans} for s in probe(Path(path)).streams)
+    return any(s.sample_fmt.startswith(("dbl", "s64")) for s in streams)
+
+
+def _edges(spans: list[PlannedAudio], first: int, last: int) -> list[int]:
+    """Cut a long program into windows of about MIX_SPANS spans. A span that crosses an edge is rendered in both windows.
+
+    One graph grows as spans x duration, because amix visits every input for every sample. Each input also costs a file and threads.
+    """
+    visible = [p for p in spans if p.span.window(first, last)]
+    if len(visible) <= MIX_SPANS or _doubles(visible):
+        return [first, last]
+    edges = [first]
+    for plan in visible[MIX_SPANS::MIX_SPANS]:
+        if edges[-1] < plan.span.start < last:
+            edges.append(plan.span.start)
+    return [*edges, last]
+
+
+def _bus_pcm(spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> Path:
+    """Mix each window in span order, so every sample is the same 32-bit float sum as in one graph."""
+    out = folder / f"{label}.pcm"
+    script = folder / f"{label}.filters"
+    part = folder / f"{label}.part.pcm"
+    for first, last in pairwise(edges):
+        inputs: list[str | Path] = []
+        graph: list[str] = []
+
+        def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
+            idx = inputs.count("-i")
+            _input(inputs, src, at, length)
+            return idx
+
+        _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
+        script.write_text(";\n".join(graph))
+        args = [*FF, "-y", "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, part]
+        media.run(args, timeout=7200, nice=True)
+        if first == edges[0]:
+            part.replace(out)
+        else:
+            with part.open("rb") as stream, out.open("ab") as joined:
+                shutil.copyfileobj(stream, joined, 1 << 20)
+    part.unlink(missing_ok=True)
+    return out
+
+
+def _bus(
+    spans: list[PlannedAudio],
+    first: int,
+    last: int,
+    filters: list[str],
+    add: AddInput,
+    folder: Path,
+    cache: Cache | None,
+    label: str,
+) -> None:
+    edges = _edges(spans, first, last)
+    if len(edges) == 2:
+        _mix(spans, first, last, filters, add, folder, cache, label)
+    else:
+        idx = add(_bus_pcm(spans, edges, folder, cache, label), 0, (last - first) / RATE)
+        # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
+        filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
 
 
 def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: float) -> None:
@@ -314,19 +393,7 @@ def _audio_master(
 
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
-    voice = folder / "voice.pcm"
-    inputs: list[str | Path] = []
-    graph: list[str] = []
-
-    def add_voice(src: SourceTrack | Path, at: float, length: float) -> int:
-        idx = inputs.count("-i")
-        _input(inputs, src, at, length)
-        return idx
-
-    _bus(voices, begin, finish, graph, add_voice, folder, cache, "voice")
-    script = folder / "voice.filters"
-    script.write_text(";\n".join(graph))
-    media.run([*FF, *inputs, "-/filter_complex", script, "-map", "[voice]", *PCM, voice], timeout=7200, nice=True)
+    voice = _bus_pcm(voices, _edges(voices, begin, finish), folder, cache, "voice")
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
     _bus(system, first, last, filters, add, folder, cache, "system")
     vi = add(voice, 0, (finish - begin) / RATE)

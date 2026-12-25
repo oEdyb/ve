@@ -22,6 +22,7 @@ class Stream(msgspec.Struct):
     r_frame_rate: str = "0/0"
     time_base: str = "1/1"
     duration: str = "0"
+    sample_fmt: str = ""
 
 
 class Info(msgspec.Struct):
