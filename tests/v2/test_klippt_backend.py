@@ -165,7 +165,7 @@ def test_warm_worker(worker, tmp_path, backend):
 def test_fallback(worker, tmp_path, monkeypatch):
     # The backend-selection fixture has no media files. Stub the full FFmpeg
     # pass before fingerprinting, and exercise real chunk I/O in test_chunk_render.
-    def ffmpeg(t, out, root, proxy, codec):
+    def ffmpeg(t, out, root, proxy, codec, inputs, **_):
         out.write_bytes(b"cpu")
         return dict(total=len(t.shots), rendered=len(t.shots), reused=0)
 
