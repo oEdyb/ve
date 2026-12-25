@@ -787,7 +787,8 @@ def _executable(name: str) -> tuple[object, ...]:
 @lru_cache(maxsize=4)
 def _ffprobe(identity: tuple[object, ...]) -> bytes:
     """FFprobe's version text, asked again whenever its executable changes."""
-    return media.run(["ffprobe", "-version"], nice=True).stdout
+    # Not under nice: nice reports a missing or unrunnable program as a stop, which would cancel the render.
+    return media.run(["ffprobe", "-version"]).stdout
 
 
 def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> int:

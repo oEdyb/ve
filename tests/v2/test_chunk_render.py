@@ -379,6 +379,35 @@ def test_ffprobe_failure_keeps_the_shot_whole_and_retries(tmp_path, monkeypatch)
         renderer._ffprobe.cache_clear()
 
 
+@pytest.mark.parametrize("program", ["missing", "not executable", "killed"])
+def test_ffprobe_that_cannot_run_keeps_the_shot_whole(tmp_path, monkeypatch, program):
+    path = tmp_path / "source.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
+    src = SourceTrack("c0", "screen", str(path), width=128, height=72, duration_s=35, fps_num=5, fps_den=1)
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "35s"),))
+    t = compile_timeline(doc, {})
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    # nice is on PATH, as on any Linux, so a tool that cannot start would exit 126 or 127 under it.
+    (folder / "nice").symlink_to(shutil.which("nice") or "/usr/bin/nice")
+    if program != "missing":
+        (folder / "ffprobe").write_text("#!/bin/sh\nkill -TERM $$\n")
+        (folder / "ffprobe").chmod(0o755 if program == "killed" else 0o644)
+    monkeypatch.setenv("PATH", str(folder))
+    renderer._ffprobe.cache_clear()
+    cache = Cache(tmp_path)
+    try:
+        if program == "killed":
+            # A stopped FFprobe is a cancellation, not an unproven grid.
+            with pytest.raises(media.ToolStopped):
+                renderer._pieces(t, t.shots[0], cache)
+        else:
+            assert renderer._pieces(t, t.shots[0], cache) == [(0, 175)]
+    finally:
+        cache.db.close()
+        renderer._ffprobe.cache_clear()
+
+
 def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
     path = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
