@@ -238,7 +238,9 @@ def _mix(
     folder: Path,
     cache: Cache | None,
     label: str,
+    program: tuple[int, int] | None = None,
 ) -> None:
+    """Mix the samples from first to last. A window of a longer mix passes the whole range as program."""
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
     for plan in spans:
@@ -248,6 +250,9 @@ def _mix(
         if window is None:
             continue
         lo, hi, left, right = window
+        # A span with mutes is read from a spliced file, whose packets place timed gains differently. Every window must choose alike.
+        a, b = program or (first, last)
+        muted_from, muted_to = max(a, lo), min(b, hi)
         length = (hi - lo) * shot.speed / RATE
         chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
         tempo = shot.speed
@@ -260,7 +265,7 @@ def _mix(
         if tempo != 1:
             chain.append(f"atempo={tempo}")
         chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
-        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < right and e.end + e.soft > left]
+        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
@@ -323,7 +328,7 @@ def _bus_pcm(spans: list[PlannedAudio], edges: list[int], folder: Path, cache: C
             _input(inputs, src, at, length)
             return idx
 
-        _mix(spans, first, last, graph, add, folder, cache, label)
+        _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
         script.write_text(";\n".join(graph))
         args = [*FF, "-y", "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, part]
         media.run(args, timeout=7200, nice=True)

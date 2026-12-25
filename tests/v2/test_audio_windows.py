@@ -81,6 +81,15 @@ def test_windows_match_one_graph(take, tmp_path, monkeypatch, lines):
     assert len(inputs) > 4 and max(inputs) <= 7
 
 
+@pytest.mark.parametrize("spans", [1, 4, 16])
+def test_gain_after_a_mute_in_the_window_before(take, tmp_path, monkeypatch, spans):
+    # The mute ends before the edge, the gain starts at it, and one span holds both. Resampling gives packets that a spliced file lacks.
+    mic = take.sources["mic"]
+    take = replace(take, sources={**take.sources, "sys": replace(mic, id="sys", role="system")})
+    doc = edit(take, "mute 7.5s dur=0.1s track=system", "audio-fx 7.99s gain=-20 dur=0.2s track=system")
+    compare(doc, tmp_path, monkeypatch, spans=spans)
+
+
 @pytest.mark.parametrize("spans", [1, 7, 16])
 def test_any_window_size(take, tmp_path, monkeypatch, spans):
     compare(edit(take, "pace k3 lead=0.3s"), tmp_path, monkeypatch, spans=spans)
