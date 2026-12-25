@@ -1,9 +1,13 @@
 import hashlib
+import math
 import os
 import shutil
+import struct
+from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import suppress
 from fractions import Fraction
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -12,6 +16,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
+import numpy as np
 
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
@@ -25,6 +30,7 @@ from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
 from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
+from .mp4_index import frame_times
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
 
@@ -577,16 +583,91 @@ def _identity(src: SourceTrack) -> tuple[object, ...]:
     return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
 
 
-def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder: str) -> str:
+PIECE_S = 30
+
+
+def _even_ticks(path: str, rate: Fraction) -> int:
+    """Ticks per second when the MP4 index puts every frame exactly on the rate's grid, else 0."""
+    try:
+        with Path(path).open("rb") as f:
+            pts, scale = frame_times(f)
+    except (OSError, struct.error, LookupError, ValueError, ArithmeticError):
+        return 0
+    step = scale / rate
+    return scale if step.denominator == 1 and len(pts) > 1 and bool((np.diff(pts) == step.numerator).all()) else 0
+
+
+def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> int:
+    """Step in program frames, counted from a segment's start, at which a piece may start, or 0 to keep the shot whole.
+
+    Each segment of a shot seeks on its own, and FFmpeg's fps filter picks frames relative to the first one it gets.
+    A piece that starts inside a segment picks the same frames only when the shift is a whole number of source
+    frames, and of time base ticks before and after the speed change, so every rounding repeats exactly.
+    """
+    speed = Fraction(shot.speed)
+    canvas = Fraction(t.doc.canvas.fps_num, t.doc.canvas.fps_den)
+    if speed.denominator > 64:
+        return 0
+    unit = 1
+    for src in (t.doc.sources[shot.source], camera(t, shot)):
+        if not src or not src.width:
+            continue
+        # Black padding and the inset depend on where a segment starts relative to the source.
+        if not src.offset_s <= shot.start_s or src.offset_s + src.duration_s < shot.end_s or not src.fps_num:
+            return 0
+        rate = Fraction(src.fps_num, src.fps_den)
+        measure = partial(_even_ticks, src.media, rate)
+        ticks = cache.frame_grid(Path(src.media), str(rate), measure) if cache else measure()
+        if not ticks:
+            return 0
+        for step in (speed * rate / canvas, ticks / canvas):
+            unit = math.lcm(unit, step.denominator)
+    return unit
+
+
+def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> list[tuple[int, int]]:
+    """Split a long shot near fixed source times, so an edit or trim re-encodes only the pieces it touches.
+
+    Each piece must hold the same frames as that part of the whole shot. Shots where that cannot be shown stay whole.
+    """
+    whole = [(shot.start_frame, shot.end_frame)]
+    if (shot.end_frame - shot.start_frame) * shot.speed <= PIECE_S * t.fps:
+        return whole
+    for op, lo, hi in t.pins:
+        # The focus is the median over a segment, so it would change with where the piece ends.
+        if lo < shot.end_frame and hi > shot.start_frame and op.name == "zoom" and zoom_follow(op) == "cursor":
+            return whole
+    unit = _piece_unit(t, shot, cache)
+    if not unit:
+        return whole
+    starts = [int(left) for _, left, _, _ in segments(t, shot.start_frame, shot.end_frame)] if unit > 1 else []
+    edges = [shot.start_frame]
+    # Anchor on source time, so trimming either end or splitting the shot keeps the pieces between.
+    k = int(shot.start_s // PIECE_S) + 1
+    while True:
+        edge = shot.start_frame + math.ceil((k * PIECE_S - shot.start_s) * t.fps / shot.speed - 1e-9)
+        if unit > 1:
+            i = bisect_right(starts, edge)
+            left = starts[i - 1]
+            edge = min(left + math.ceil((edge - left) / unit) * unit, starts[i] if i < len(starts) else shot.end_frame)
+        if edge >= shot.end_frame:
+            break
+        if edge > edges[-1]:
+            edges.append(edge)
+        k += 1
+    return list(pairwise([*edges, shot.end_frame]))
+
+
+def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder: str, piece: tuple[int, int] | None = None) -> str:
     c = t.doc.canvas
-    start = shot.start_frame
+    start, end = piece or (shot.start_frame, shot.end_frame)
     screen = t.doc.sources[shot.source]
     ops: list[object] = []
     layout = t.doc.over.get("layout")
     layouts = {str(layout)}
     cursor = None
     for op, lo, hi in t.pins:
-        if hi <= start or lo >= shot.end_frame or op.name not in ("layout", "cam", "zoom", "place", "text", "hook", "transition"):
+        if hi <= start or lo >= end or op.name not in ("layout", "cam", "zoom", "place", "text", "hook", "transition"):
             continue
         stamps: list[object] = []
         opts = options(op.args)
@@ -618,10 +699,11 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
         c.fps_den,
         "yuv420p",
         _identity(screen),
-        shot.start_s,
-        shot.end_s,
+        # A whole shot keeps the key it had before shots were split.
+        shot.start_s if start == shot.start_frame else shot.source_at(start, t.fps),
+        shot.end_s if end == shot.end_frame else shot.source_at(end, t.fps),
         shot.speed,
-        shot.end_frame - start,
+        end - start,
         camera,
         cursor,
         ops,
@@ -770,7 +852,7 @@ def _chunks(
     codec: str,
     encoder: str,
     inputs: Stamps | None = None,
-) -> tuple[Path, int]:
+) -> tuple[Path, int, int]:
     inputs = inputs or input_stamps(t)
     rendered = 0
     reused: list[str] = []
@@ -778,9 +860,10 @@ def _chunks(
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
+    pieces = [(shot, piece) for shot in shots for piece in _pieces(t, shot, cache)]
     with listing.open("w") as stream:
-        for i, shot in enumerate(shots):
-            key = _chunk_key(t, shot, proxy, codec, encoder)
+        for i, (shot, (lo, hi)) in enumerate(pieces):
+            key = _chunk_key(t, shot, proxy, codec, encoder, (lo, hi))
             path = cache.chunk(key)
             link = folder / f"{encoder}-{i}.mp4"
             for attempt in range(3):
@@ -790,7 +873,7 @@ def _chunks(
                         cache.touch(reused)
                         reused.clear()
                         fresh = folder / "chunk.mp4"
-                        _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                        _span(t, fresh, lo, hi, proxy, encoder, chunk=True)
                         # Never file a picture under the key of an input it was not made from.
                         if input_stamps(t) != inputs:
                             raise Refused("An input changed while rendering", "Render again")
@@ -810,10 +893,10 @@ def _chunks(
                     link.unlink(missing_ok=True)
                     if attempt == 2:
                         raise
-            us = round(shot.end_frame * tick) - round(shot.start_frame * tick)
+            us = round(hi * tick) - round(lo * tick)
             stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
     cache.touch(reused)
-    return listing, rendered
+    return listing, rendered, len(pieces)
 
 
 def _chunked(
@@ -835,7 +918,7 @@ def _chunked(
             folder = Path(work)
             for encoder in _encoders(codec):
                 try:
-                    listing, rendered = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
+                    listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
                     break
                 except media.ToolFailed:
                     if not encoder.endswith("_nvenc"):
@@ -845,6 +928,6 @@ def _chunked(
             start, stop = shots[0].start_frame, shots[-1].end_frame
             audio = _soundtrack(t, start, stop, proxy, root, cache, folder)
             _mux(t, out, listing, audio)
-            return dict(total=len(shots), rendered=rendered, reused=len(shots) - rendered)
+            return dict(total=total, rendered=rendered, reused=total - rendered)
     finally:
         cache.db.close()
