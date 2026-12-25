@@ -61,6 +61,7 @@ ve init clip1.mp4 clip2.mp4 --preset short   # presets: short | split | youtube
 ve show map
 ve show cuts
 ve look storyboard
+ve look compare main hook-a --at 0s,2s,5s
 
 # 3. Edit declaratively (every command returns structured JSON)
 ve do "edge k1 end c0@12.5s" "text 0s 'Ship faster' dur=2.5s" "zoom k1 1.15 ease=snappy" --msg "Tighten opening"

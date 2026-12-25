@@ -396,6 +396,143 @@ def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, obj
     return {"path": str(path), "source": key, "from": a, "to": b, "step_s": step, "tiles": count}
 
 
+def _compare_tile_box(left: CompiledTimeline, right: CompiledTimeline) -> tuple[int, int]:
+    w = max(left.doc.canvas.width, right.doc.canvas.width, 1)
+    h = max(left.doc.canvas.height, right.doc.canvas.height, 1)
+    return (240, 426) if h > w else (480, 270)
+
+
+def _fit_tile(path: Path, box: tuple[int, int]) -> Image.Image:
+    tile = Image.new("RGB", box, "#0f172a")
+    with Image.open(path) as raw:
+        im = raw.convert("RGB")
+        im.thumbnail(box)
+        tile.paste(im, ((box[0] - im.width) // 2, (box[1] - im.height) // 2))
+    return tile
+
+
+def _ended_tile(box: tuple[int, int], text: str) -> Image.Image:
+    tile = Image.new("RGB", box, "#1f1215")
+    draw = ImageDraw.Draw(tile)
+    draw.rectangle((1, 1, box[0] - 2, box[1] - 2), outline="#ef4444", width=2)
+    draw.text((14, box[1] // 2 - 8), text, fill="#fca5a5")
+    return tile
+
+
+def _frame_diff(left_im: Image.Image, right_im: Image.Image) -> tuple[float, float, bool]:
+    a = np.asarray(left_im, dtype=np.int16)
+    b = np.asarray(right_im, dtype=np.int16)
+    diff = np.abs(a - b)
+    mean_diff = float(diff.mean() / 255.0)
+    changed_pct = float((diff.max(axis=2) > 8).mean() * 100.0)
+    return changed_pct, mean_diff, changed_pct > 0.0
+
+
+def look_compare(
+    left: CompiledTimeline,
+    right: CompiledTimeline,
+    left_label: str,
+    right_label: str,
+    folder: Path,
+    *,
+    timestamps_s: list[float],
+    left_meta: dict[str, object],
+    right_meta: dict[str, object],
+    backend: str = "auto",
+) -> dict[str, object]:
+    if not timestamps_s:
+        raise Refused("No timestamps to compare", "ve look compare --help")
+    if left.frames == 0 and right.frames == 0:
+        raise Refused("Both timelines are empty", "ve show cuts")
+
+    pairs: list[tuple[float, int | None, int | None]] = []
+    for t_s in timestamps_s:
+        lf = math.floor(t_s * left.fps + 1e-9)
+        rf = math.floor(t_s * right.fps + 1e-9)
+        pairs.append((t_s, lf if 0 <= lf < left.frames else None, rf if 0 <= rf < right.frames else None))
+
+    left_frames = list(dict.fromkeys(lf for _, lf, _ in pairs if lf is not None))
+    right_frames = list(dict.fromkeys(rf for _, _, rf in pairs if rf is not None))
+    box = _compare_tile_box(left, right)
+    tw, th = box
+    gap = 8
+    header_h = 36
+    row_bar_h = 24
+    row_h = row_bar_h + th + 6
+    width = tw * 2 + gap * 3
+    height = header_h + len(pairs) * row_h + 6
+
+    sheet = Image.new("RGB", (width, height), "#0b1120")
+    draw = ImageDraw.Draw(sheet)
+    draw.rectangle((0, 0, width, header_h), fill="#111827")
+    draw.text((gap, 11), f"A: {left_label}", fill="#38bdf8")
+    draw.text((gap * 2 + tw, 11), f"B: {right_label}", fill="#f472b6")
+
+    rows: list[dict[str, object]] = []
+    folder.mkdir(parents=True, exist_ok=True)
+    digest_input = f"{left_label}:{right_label}:{left_meta}:{right_meta}:{[round(t, 4) for t in timestamps_s]}:{box}"
+    digest = hashlib.sha256(digest_input.encode()).hexdigest()[:16]
+    out_path = folder / f"compare-{digest}.png"
+
+    with TemporaryDirectory(dir=folder) as tmp:
+        tmp_dir = Path(tmp)
+        left_dir, right_dir = tmp_dir / "left", tmp_dir / "right"
+        left_dir.mkdir()
+        right_dir.mkdir()
+        left_stills = dict(zip(left_frames, _stills(left, left_frames, left_dir, backend), strict=True)) if left_frames else {}
+        right_stills = dict(zip(right_frames, _stills(right, right_frames, right_dir, backend), strict=True)) if right_frames else {}
+
+        for idx, (t_s, lf, rf) in enumerate(pairs):
+            y0 = header_h + idx * row_h
+            im_l = _fit_tile(left_stills[lf], box) if lf is not None else _ended_tile(box, f"A ended ({left.frames / left.fps:.2f}s)")
+            im_r = _fit_tile(right_stills[rf], box) if rf is not None else _ended_tile(box, f"B ended ({right.frames / right.fps:.2f}s)")
+            if lf is None and rf is None:
+                diff_pct, mean_diff, changed = 0.0, 0.0, False
+                badge, badge_color = "OUT OF RANGE", "#94a3b8"
+            elif lf is None or rf is None:
+                diff_pct, mean_diff, changed = 100.0, 1.0, True
+                badge, badge_color = "ONE SIDE ENDED", "#f87171"
+            else:
+                diff_pct, mean_diff, changed = _frame_diff(im_l, im_r)
+                pct_label = "<0.1%" if 0 < diff_pct < 0.1 else f"{diff_pct:.1f}%"
+                badge = f"CHANGED {pct_label}" if changed else "SAME"
+                badge_color = "#fbbf24" if changed else "#94a3b8"
+
+            draw.rectangle((0, y0, width, y0 + row_bar_h), fill="#1e293b" if changed else "#131c2e")
+            l_tag = f"f{lf}" if lf is not None else "-"
+            r_tag = f"f{rf}" if rf is not None else "-"
+            draw.text((gap, y0 + 5), f"t={t_s:.2f}s   A:{l_tag}  B:{r_tag}", fill="#e2e8f0")
+            draw.text((width - 150, y0 + 5), badge, fill=badge_color)
+
+            img_y = y0 + row_bar_h
+            sheet.paste(im_l, (gap, img_y))
+            sheet.paste(im_r, (gap * 2 + tw, img_y))
+            if changed:
+                draw.rectangle((gap, img_y, gap + tw - 1, img_y + th - 1), outline="#f59e0b", width=2)
+                draw.rectangle((gap * 2 + tw, img_y, gap * 2 + tw * 2 - 1, img_y + th - 1), outline="#f59e0b", width=2)
+
+            rows.append(
+                dict(
+                    at_s=round(t_s, 3),
+                    left_frame=lf,
+                    right_frame=rf,
+                    changed=changed,
+                    changed_pct=round(diff_pct, 2),
+                    mean_diff=round(mean_diff, 4),
+                )
+            )
+
+    sheet.save(out_path)
+    return dict(
+        path=str(out_path),
+        left=left_meta,
+        right=right_meta,
+        rows=rows,
+        changed_rows=sum(1 for r in rows if r["changed"]),
+        total_rows=len(rows),
+    )
+
+
 def listen_variants(t: CompiledTimeline, folder: Path, target: str | None) -> dict[str, object]:
     if not target or not re.fullmatch(r"j[1-9][0-9]{0,9}", target) or int(target[1:]) >= len(t.shots):
         raise Refused("Expected a specific join", "ve listen join j1 --variants")

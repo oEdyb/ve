@@ -109,11 +109,15 @@ def parse() -> argparse.Namespace:
         p.add_argument("--rev", type=int)
         p.add_argument("--merge", action="store_true")
     look = verbs.add_parser("look")
-    look.add_argument("mode", choices=["source", "storyboard", "join", "at", "strip", "span", "clip", "wave"])
+    look.add_argument("mode", choices=["source", "storyboard", "join", "at", "strip", "span", "clip", "wave", "compare"])
     listen = verbs.add_parser("listen")
     listen.add_argument("mode", choices=["join", "joins", "at"])
     listen.add_argument("--variants", action="store_true")
     look.add_argument("target", nargs="?")
+    look.add_argument("other", nargs="?")
+    look.add_argument("--at", help="Comma-separated timestamps, frames or pins to compare")
+    look.add_argument("--span", help="Timeline span to compare, e.g. 0s-30s or k1-k5")
+    look.add_argument("--count", type=int, help="Number of sampled timestamp pairs (1–12, default 6)")
     listen.add_argument("target", nargs="?", help="joins accepts jN or N, omit for all joins. at takes a timeline span")
     check = verbs.add_parser("check")
     check.add_argument("--final", action="store_true")
@@ -167,6 +171,20 @@ def parse() -> argparse.Namespace:
             raise Refused("--rev is only supported with ve show comments", "ve show comments --rev N")
         if args.span is not None and args.mode == "comments":
             raise Refused("--span is unsupported with ve show comments", "ve show comments --help")
+    if args.verb == "look":
+        if args.mode != "compare" and (args.other is not None or args.at is not None or args.span is not None or args.count is not None):
+            raise Refused("Option is only supported with ve look compare", "ve look compare --help")
+        if args.mode == "compare":
+            if not args.target:
+                raise Refused("Expected at least one compare target", "ve look compare main alt")
+            if args.alt_explicit and args.other is not None:
+                raise Refused("Pass explicit targets without --alt", "ve look compare A B")
+            if args.at is not None and args.span is not None:
+                raise Refused("Use either --at or --span with ve look compare", "ve look compare --help")
+            if args.at is not None and args.count is not None:
+                raise Refused("Use either --at or --count with ve look compare", "ve look compare --help")
+            if args.count is not None and not 1 <= args.count <= 12:
+                raise Refused("Expected --count 1..12", "ve look compare --help")
     if args.verb in ("run", "do"):
         args.by = args.by or ""
         if args.merge and args.rev is None:

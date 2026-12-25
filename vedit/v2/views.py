@@ -14,16 +14,16 @@ from . import audio_analysis, comments, inspect
 from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
-from .core.ops import ARITY, FIELDS, LAYOUTS, duration, options
+from .core.ops import ARITY, FIELDS, LAYOUTS, duration, options, versioned
 from .core.review import visible_hits
-from .core.schema import Finding, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, screen_plate, segments
+from .core.schema import Finding, ProjectDoc, Refused, SourceTrack
+from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, compile_timeline, screen_plate, segments
 from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
 from .core.word_windows import word_windows
-from .ingest import read_indexes
+from .ingest import read_indexes, read_words
 from .render import inset_box
 from .signals import analyze_timeline, cached_loud_peaks
-from .store import atomic
+from .store import atomic, load
 
 
 def covers_inset(root: Path, path: Path, layout: str, w: int, h: int, cue: float) -> bool:
@@ -272,6 +272,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                     "ve show beats",
                     "ve show digest",
                     "ve review section intro --full --pack",
+                    "ve look compare A B [--at 0s,2s,5s | --span 0s-30s] [--count 6]",
                 ],
                 transition="transition jN|kL:kR dip or transition kN fade-in|fade-out [dur=0.4s] [color=black|white|#RRGGBB]",
                 place="place PIN FILE [fade=IN[,OUT]] [depth=screen|front|behind] [cue=DURATION]",
@@ -383,6 +384,137 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 versions=list(d.versions)[:limit],
                 versions_total=len(d.versions),
             )
+
+
+def _resolve_compare_side(root: Path, doc: ProjectDoc, spec: str) -> tuple[CompiledTimeline, str, dict[str, object]]:
+    side_doc = doc
+    side_alt: str | None = None
+    if spec == "main":
+        pass
+    elif spec in doc.versions:
+        side_alt = spec
+    elif spec.startswith("rev:"):
+        parts = spec.split(":")
+        if len(parts) not in (2, 3) or not re.fullmatch(r"[1-9][0-9]*", parts[1]) or (len(parts) == 3 and not parts[2]):
+            raise Refused(f"Invalid revision spec {spec}", "Use rev:N or rev:N:branch")
+        rev = int(parts[1])
+        if rev > doc.rev:
+            raise Refused(f"Unavailable revision {rev}", "ve log")
+        side_doc = doc if rev == doc.rev else load(root, rev)
+        if side_doc.rev != rev:
+            raise Refused(f"Unavailable revision {rev}", "ve log")
+        if len(parts) == 3 and parts[2] != "main":
+            side_alt = parts[2]
+    elif spec.startswith("alt:"):
+        name = spec[4:]
+        if not name:
+            raise Refused("Missing branch name after alt:", "ve show status")
+        side_alt = None if name == "main" else name
+    elif match := re.fullmatch(r"r([1-9][0-9]*)(?::(.+))?", spec):
+        rev = int(match[1])
+        if rev > doc.rev:
+            raise Refused(f"Unavailable revision {rev}", "ve log")
+        side_doc = doc if rev == doc.rev else load(root, rev)
+        if side_doc.rev != rev:
+            raise Refused(f"Unavailable revision {rev}", "ve log")
+        if match[2] and match[2] != "main":
+            side_alt = match[2]
+    else:
+        raise Refused(f"Unknown compare target {spec}", "Use main, branch name, or rN")
+
+    resolved = versioned(side_doc, side_alt)
+    compiled = compile_timeline(resolved, read_words(resolved))
+    label_alt = side_alt or "main"
+    label = f"{label_alt} (r{side_doc.rev})"
+    meta: dict[str, object] = dict(
+        spec=spec,
+        label=label,
+        rev=side_doc.rev,
+        alt=side_alt,
+        frames=compiled.frames,
+        dur_s=round(compiled.frames / compiled.fps, 3),
+    )
+    return compiled, label, meta
+
+
+def _parse_compare_time(token: str, left: CompiledTimeline, right: CompiledTimeline) -> float:
+    bare = token[:-1] if token.endswith("s") else token
+    try:
+        value = float(bare)
+    except ValueError:
+        base = left if left.frames > 0 else right
+        f = inspect.frame(base, token)
+        if f < 0:
+            raise Refused(f"Negative timestamp {token}", "ve look compare --help") from None
+        return f / base.fps
+    if not math.isfinite(value) or value < 0:
+        raise Refused(f"Invalid timestamp {token}", "Use non-negative finite seconds like 0s,2.5s")
+    return value
+
+
+def _compare_span_seconds(left: CompiledTimeline, right: CompiledTimeline, value: str) -> tuple[float, float]:
+    a, sep, b = value.partition("-")
+    if sep:
+        try:
+            lo_s = float(a[:-1] if a.endswith("s") else a)
+            hi_s = float(b[:-1] if b.endswith("s") else b)
+        except ValueError:
+            pass
+        else:
+            if not (math.isfinite(lo_s) and math.isfinite(hi_s)) or lo_s < 0 or hi_s <= lo_s:
+                raise Refused("Empty or invalid span", "ve look compare A B --span 0s-2s")
+            return lo_s, hi_s
+    base = left if left.frames > 0 else right
+    return span(base, value)
+
+
+def _compare_timestamps(
+    left: CompiledTimeline, right: CompiledTimeline, at: str | None, span_arg: str | None, count: int | None
+) -> list[float]:
+    if left.frames == 0 and right.frames == 0:
+        raise Refused("Both timelines are empty", "ve show cuts")
+    if at is not None:
+        raw = [part.strip() for part in at.split(",") if part.strip()]
+        if not 1 <= len(raw) <= 12:
+            raise Refused("Expected 1..12 timestamps for --at", "ve look compare A B --at 0s,2s,5s")
+        return [_parse_compare_time(token, left, right) for token in raw]
+
+    n = 6 if count is None else count
+    active_fps = [t.fps for t in (left, right) if t.frames > 0]
+    step_end = 1.0 / min(active_fps)
+    if span_arg is not None:
+        lo_s, hi_s = _compare_span_seconds(left, right, span_arg)
+        last_s = max(lo_s, hi_s - step_end)
+    else:
+        max_dur = max(left.frames / left.fps, right.frames / right.fps)
+        lo_s = 0.0
+        last_s = max(0.0, max_dur - step_end)
+
+    if n == 1:
+        return [(lo_s + last_s) / 2.0]
+    step = (last_s - lo_s) / (n - 1)
+    return [lo_s + i * step for i in range(n)]
+
+
+def compare_view(root: Path, doc: ProjectDoc, args: Namespace, folder: Path) -> dict[str, object]:
+    if args.other is None:
+        left_spec = f"alt:{args.alt}" if args.alt else "main"
+        right_spec = args.target
+    else:
+        left_spec, right_spec = args.target, args.other
+    left_t, left_label, left_meta = _resolve_compare_side(root, doc, left_spec)
+    right_t, right_label, right_meta = _resolve_compare_side(root, doc, right_spec)
+    timestamps = _compare_timestamps(left_t, right_t, args.at, args.span, args.count)
+    return inspect.look_compare(
+        left_t,
+        right_t,
+        left_label,
+        right_label,
+        folder,
+        timestamps_s=timestamps,
+        left_meta=left_meta,
+        right_meta=right_meta,
+    )
 
 
 def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Comment | None = None) -> dict[str, object]:

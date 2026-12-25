@@ -37,7 +37,7 @@ from .render import input_stamps, keep_sources, render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
-from .views import camera_findings, inspect_view, missing_files, show, span_frames
+from .views import camera_findings, compare_view, inspect_view, missing_files, show, span_frames
 
 
 def success(
@@ -431,6 +431,8 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         if args.mode == "joins":
             extra = tuple(msgspec.convert(data["sound_jumps"], type=list[Finding]))
         return success(doc, data, args.alt, extra, compiled=t)
+    if verb == "look" and args.mode == "compare":
+        return success(doc, compare_view(root, doc, args, root / ".ve/inspect"), args.alt)
     if verb in ("look", "listen"):
         return success(doc, inspect_view(t, args, root / ".ve/inspect", comment), args.alt)
     if any(f.sev == "hard" for f in t.findings):
