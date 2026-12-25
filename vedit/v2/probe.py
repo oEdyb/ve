@@ -12,7 +12,6 @@ from vedit.v2.core.schema import BackendUnavailable
 
 from .cache import Cache
 from .core.schema import Refused, SourceTrack
-from .mp4_index import indexed_grid
 
 
 class Stream(msgspec.Struct):
@@ -217,6 +216,8 @@ def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, grou
     rate = Fraction(0)
     normalized = None
     if video:
+        from .mp4_index import indexed_grid
+
         # Rendered files keep the full packet scan: it also proves that every frame can be read back.
         frames, vfr = indexed_grid(path, video.r_frame_rate, video.time_base, video.nb_frames) or grid(path, video)
         if vfr:

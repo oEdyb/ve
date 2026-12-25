@@ -56,14 +56,16 @@ def during(monkeypatch):
     """Call hook(pass number) after encoding, before the output is published."""
     calls = []
 
+    original_render = renderer.render
+
     def install(hook):
         def render(*args, **kwargs):
-            result = renderer.render(*args, **kwargs)
+            result = original_render(*args, **kwargs)
             calls.append(kwargs)
             hook(len(calls))
             return result
 
-        monkeypatch.setattr(cli, "render", render)
+        monkeypatch.setattr(renderer, "render", render)
         return calls
 
     return install
