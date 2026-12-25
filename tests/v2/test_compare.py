@@ -132,3 +132,25 @@ def test_look_compare_validation_refusals(project, monkeypatch, capsys):
     res_empty = _run_ve(monkeypatch, capsys, "look", "compare", "main", "main", expect_code=2)
     assert res_empty["ok"] is False
     assert res_empty["code"] == "REFUSED"
+
+
+def test_equal_compare_tiles_skip_numeric_diff(monkeypatch):
+    from vedit.v2 import inspect
+
+    tile = Image.new("RGB", (480, 270), "#123456")
+    monkeypatch.setattr(inspect.np, "abs", lambda *_: pytest.fail("equal tiles need no difference array"))
+    assert inspect._frame_diff(tile, tile.copy()) == (0.0, 0.0, False)
+
+
+@pytest.mark.parametrize("channel", range(3))
+@pytest.mark.parametrize("delta", [8, 9, 255])
+def test_compare_threshold_and_mean(channel, delta):
+    from vedit.v2.inspect import _frame_diff
+
+    a = Image.new("RGB", (2, 1))
+    b = a.copy()
+    pixel = [0, 0, 0]
+    pixel[channel] = delta
+    b.putpixel((1, 0), tuple(pixel))
+    expected = (50.0 if delta > 8 else 0.0, delta / 6 / 255, delta > 8)
+    assert _frame_diff(a, b) == _frame_diff(b, a) == expected

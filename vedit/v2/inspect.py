@@ -420,11 +420,17 @@ def _ended_tile(box: tuple[int, int], text: str) -> Image.Image:
 
 
 def _frame_diff(left_im: Image.Image, right_im: Image.Image) -> tuple[float, float, bool]:
-    a = np.asarray(left_im, dtype=np.int16)
-    b = np.asarray(right_im, dtype=np.int16)
-    diff = np.abs(a - b)
+    # Both tiles are packed RGB at the same size. Unedited rows need no per-channel arithmetic.
+    left, right = left_im.tobytes(), right_im.tobytes()
+    if left == right:
+        return 0.0, 0.0, False
+
+    a = np.frombuffer(left, dtype=np.uint8)
+    b = np.frombuffer(right, dtype=np.uint8)
+    diff = np.abs(np.subtract(a, b, dtype=np.int16))
     mean_diff = float(diff.mean() / 255.0)
-    changed_pct = float((diff.max(axis=2) > 8).mean() * 100.0)
+    red, green, blue = diff.reshape(-1, 3).T
+    changed_pct = float((np.maximum(np.maximum(red, green), blue) > 8).mean() * 100.0)
     return changed_pct, mean_diff, changed_pct > 0.0
 
 
