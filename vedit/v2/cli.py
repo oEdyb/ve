@@ -19,7 +19,7 @@ from msgspec.structs import replace
 from vedit import media
 from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
-from . import audio_analysis, comments, inspect, play_cache
+from . import comments, play_cache
 from .arguments import Help, parse
 from .cache import Cache
 from .core.audio import planned_audio
@@ -33,7 +33,6 @@ from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import grid, probe
-from .render import input_stamps, keep_sources, render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
@@ -315,6 +314,8 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
                     x, y = map(float, args.xy.split(","))
             except ValueError as e:
                 raise Refused("Invalid coordinates", "Use --xy 0.62,0.31") from e
+            from . import inspect
+
             book, c = comments.create_comment(root, t, words, snap.fp, inspect.frame(t, args.target), args.text, args.by, alt, x, y)
         elif args.mode == "reply":
             book, c = comments.mutate_reply(root, args.target, args.text, args.by, args.if_version)
@@ -443,6 +444,8 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         data = dict(final=args.final, render_verified=False)
         jumps: dict[str, Finding] = {}
         if args.audio:
+            from . import audio_analysis
+
             records, jumps = audio_analysis.analyze(t, words, root, True)
             data.update(audio_analyzed=True, sound_jumps=len(jumps), analyzed_joins=len(records))
         receipt = root / ".ve/last_render.json"
@@ -504,6 +507,8 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
     if otio:
         atomic(out, to_otio(t, t.findings))
     else:
+        from .render import input_stamps, keep_sources, render
+
         # Encode the loaded snapshot without blocking edits. Publish it only if every file it read is unchanged.
         keep_sources(t, out)
         inputs = input_stamps(t)

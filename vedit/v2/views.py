@@ -6,11 +6,10 @@ from io import BytesIO
 from pathlib import Path
 
 import msgspec
-from PIL import Image
 
 from vedit import media
 
-from . import audio_analysis, comments, inspect
+from . import comments
 from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.map import timeline_map
@@ -21,12 +20,14 @@ from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, comp
 from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
 from .core.word_windows import word_windows
 from .ingest import read_indexes, read_words
-from .render import inset_box
-from .signals import analyze_timeline, cached_loud_peaks
 from .store import atomic, load
 
 
 def covers_inset(root: Path, path: Path, layout: str, w: int, h: int, cue: float) -> bool:
+    from PIL import Image
+
+    from .render import inset_box
+
     if not path.is_file() or path.suffix.lower() in (".html", ".htm"):
         return False
     stat = path.stat()
@@ -124,6 +125,8 @@ def missing_files(t: CompiledTimeline, root: Path | None = None) -> list[Finding
 
 
 def span_frames(t: CompiledTimeline, value: str) -> tuple[int, int]:
+    from . import inspect
+
     a, _, b = value.partition("-")
     start = inspect.frame(t, a)
     end = next((s.end_frame for s in t.shots if s.id == (b or a)), None)
@@ -234,6 +237,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
         cap = args.limit or 100
         return dict(events=rows[:cap], total=len(rows), unused_total=unused, truncated=len(rows) > cap)
     if args.mode == "unused":
+        from .signals import cached_loud_peaks
+
         minimum = "2s" if args.min is None else args.min
         if not re.fullmatch(r"\d+(?:\.\d+)?s?", minimum) or not math.isfinite(float(minimum.removesuffix("s"))):
             raise Refused("Invalid minimum duration", "ve show unused --min 2s")
@@ -255,6 +260,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
     shots = [s for s in t.shots if s.start_frame < last and s.end_frame > first]
     match args.mode:
         case "map":
+            from .signals import analyze_timeline
+
             return timeline_map(t, limit, analyze_timeline(t, root))
         case "schema":
             return dict(
@@ -309,6 +316,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 pins="c0.0 c0.0< c0.0> c0.0-c0.1 L1 f30 1s c0@1s",
             )
         case "joins":
+            from . import audio_analysis
+
             joins = analyze_joins(t, words)
             if args.target and not any(j.join == args.target for j in joins):
                 raise Refused("Unknown join", "ve show joins --full")
@@ -362,6 +371,8 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             all_findings = (*t.findings, *missing_files(t, root))
             return dict(findings=all_findings[:limit], total=len(all_findings), truncated=len(all_findings) > limit)
         case "at":
+            from . import inspect
+
             if not args.target:
                 raise Refused("Missing target", "ve show at 1s")
             f = inspect.frame(t, args.target)
@@ -438,6 +449,8 @@ def _resolve_compare_side(root: Path, doc: ProjectDoc, spec: str) -> tuple[Compi
 
 
 def _parse_compare_time(token: str, left: CompiledTimeline, right: CompiledTimeline) -> float:
+    from . import inspect
+
     bare = token[:-1] if token.endswith("s") else token
     try:
         value = float(bare)
@@ -497,6 +510,8 @@ def _compare_timestamps(
 
 
 def compare_view(root: Path, doc: ProjectDoc, args: Namespace, folder: Path) -> dict[str, object]:
+    from . import inspect
+
     if args.other is None:
         left_spec = f"alt:{args.alt}" if args.alt else "main"
         right_spec = args.target
@@ -518,6 +533,8 @@ def compare_view(root: Path, doc: ProjectDoc, args: Namespace, folder: Path) -> 
 
 
 def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Comment | None = None) -> dict[str, object]:
+    from . import inspect
+
     if args.mode == "source":
         return inspect.look_source(t, args.target or "", folder)
     if args.mode == "storyboard":

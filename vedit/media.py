@@ -15,12 +15,13 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
-from typing import TypeVar
-
-import numpy as np
-import numpy.typing as npt
+from typing import TYPE_CHECKING, TypeVar
 
 from vedit import gpu
+
+if TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
 
 TIMEOUT_S = 900
 SR = 48000
@@ -219,6 +220,8 @@ def sha256(path: Path) -> str:
 
 
 def decode_mono(path: Path, rate: int = SR, *, nice: bool = False) -> npt.NDArray[np.float32]:
+    import numpy as np
+
     out = run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"], nice=nice).stdout
     return np.frombuffer(out, np.float32)
 
