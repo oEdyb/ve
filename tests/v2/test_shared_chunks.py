@@ -135,7 +135,14 @@ def test_waits_once_for_stuck_owners(root, monkeypatch):
     t = timeline(root / "source.mp4", SHOTS)
     monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
     monkeypatch.setattr(renderer, "CLAIM_WAIT_S", 0.2)
-    keys = [renderer._chunk_key(t, t.shots[i], True, "h264", "libx264") for i in (2, 7)]
+    # File timestamps change the keys. Pick two distinct lock stripes even when two shots collide.
+    by_stripe = {}
+    for shot in t.shots:
+        key = renderer._chunk_key(t, shot, True, "h264", "libx264")
+        by_stripe.setdefault(key[-2:], key)
+        if len(by_stripe) == 2:
+            break
+    keys = list(by_stripe.values())
     assert keys[0][-2:] != keys[1][-2:]
     owners = [stopped_owner(root, key) for key in keys]
     waits = []
