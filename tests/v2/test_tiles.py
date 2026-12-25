@@ -401,3 +401,15 @@ def test_stopped_tile_render_stops_look_span(tmp_path, footage, monkeypatch):
     with pytest.raises(media.ToolStopped):
         inspect.look_span(t, 0, 40, tmp_path / "out")
     assert not whole_renders and not list((tmp_path / "out").glob("*.png"))
+
+
+def test_plate_name_ffmpeg_reads_as_a_url_reports_the_whole_render_error(tmp_path, footage, monkeypatch):
+    # FFmpeg opens x:plate.png with protocol x, not the local file of that name. Only the whole render would notice.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "x:plate.png").write_bytes((footage / "plate.png").read_bytes())
+    t = project(tmp_path, [footage / "a30.mp4"], "place f400 x:plate.png to=f420")
+    assert not any(400 <= f < 420 for f in tiles.sampled(t.frames))
+    with pytest.raises(media.ToolFailed):
+        whole(t, 0, t.frames, tmp_path / "whole.png")
+    with pytest.raises(media.ToolFailed):
+        inspect.look_span(t, 0, 40, tmp_path / "out")

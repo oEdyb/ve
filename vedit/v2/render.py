@@ -321,7 +321,7 @@ def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) 
 
 def _seekable_pcm(path: Path, end: int) -> bool:
     """Accept only a single native PCM format and a complete, final data chunk."""
-    if _ffmpeg_url(str(path)) or path.suffix.lower() != ".wav" or not path.is_file():
+    if ffmpeg_url(str(path)) or path.suffix.lower() != ".wav" or not path.is_file():
         return False
     try:
         with path.open("rb") as wav:
@@ -1114,13 +1114,13 @@ def _self_contained(stream: BinaryIO) -> bool:
     )
 
 
-def _ffmpeg_url(path: str) -> bool:
+def ffmpeg_url(path: str) -> bool:
     # FFmpeg opens mic.wav for file:mic.wav, not a local file literally named file:mic.wav.
     return ":" in path.partition("/")[0]
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
-    if _ffmpeg_url(path) or not Path(path).is_file():
+    if ffmpeg_url(path) or not Path(path).is_file():
         return None
     links = [x for s in _links(Path(path)) for x in (s.st_ino, s.st_ctime_ns)]
     with Path(path).open("rb") as stream:
@@ -1143,7 +1143,7 @@ PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text",
 def _absolute(path: str) -> str:
     # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
     # A name that FFmpeg reads as a URL stays as it is, and _file_state refuses it.
-    return path if _ffmpeg_url(path) else str(Path.cwd() / path)
+    return path if ffmpeg_url(path) else str(Path.cwd() / path)
 
 
 def _located(plan: PlannedAudio) -> PlannedAudio:
