@@ -25,7 +25,7 @@ from .core.ops import duration, focus, gain_db, options, transition_color, zoom_
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
-from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
+from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack, text_lines
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
 
@@ -117,7 +117,7 @@ def render(
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)
-            scene = compile_scene(t, proxy)
+            scene = compile_scene(t, proxy, wrap=text_lines)
             kind = "still" if still else "audio" if audio_only else "video"
             interval = (int(start), int(start) + 1 if still else int(stop)) if still or start or stop != t.frames else None
             out.parent.mkdir(parents=True, exist_ok=True)

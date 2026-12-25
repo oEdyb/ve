@@ -8,6 +8,7 @@ from vedit import media
 
 from .core.audio import sample_at
 from .core.ops import duration, fades, options, text_content
+from .core.scene import text_height
 from .core.schema import BackendUnavailable, Op, Refused
 from .core.timeline import CompiledTimeline, screen_plate, span_fingerprint
 from .core.timeline import segments as segments
@@ -100,13 +101,18 @@ def _font(charset: str) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, 1000)
 
 
-def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
+def _text_font(text: str) -> ImageFont.FreeTypeFont:
+    return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
+
+
+def text_lines(text: str) -> list[str]:
     """Wrap where ve-render wraps: at 90% of the canvas width minus 0.2 em on each side. One em is 1/18 of the width."""
+    font = _text_font(text)
     room = (0.9 * 18 - 0.4) * 1000
     lines: list[str] = []
     for paragraph in text.splitlines():
         line = ""
-        for word in re.split(r"(?<=\s)(?=\S)|(?<=\w-)(?=[^\W\d])", paragraph):
+        for word in re.split(r"(?<=\s)(?=\S)|(?<=\w-)(?=[^\W\d])|(?<=/)(?=[^/])", paragraph):
             if line and font.getlength((line + word).rstrip()) > room:
                 lines.append(line.rstrip())
                 line = ""
@@ -121,14 +127,13 @@ def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
 
 def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
     """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
-    font = _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
-    lines = text_lines(text, font)
+    font = _text_font(text)
+    lines = text_lines(text)
     size = width / 18
     step = 1.4 * size
     ascent, descent = (x / 1000 for x in font.getmetrics())
     block = len(lines) * step
-    # Up to 0.4 of the height is centred, as in ve-render. More starts at the same place and moves up to stay in the picture.
-    top = max(0, min(max(0.8 * height - block / 2, 0.6 * height), height - block + 0.2 * size))
+    top = max(0, height * (1 - text_height(len(lines), width, height) / 2) - block / 2)
     baseline = top + (step + (ascent - descent) * size) / 2
     filters: list[str] = []
     for i, line in enumerate(lines):

@@ -1,6 +1,8 @@
 """Translate frozen timeline data to openscreen-compositor Scene v1."""
 
+from collections.abc import Callable
 from math import ceil
+from unicodedata import category
 
 from .audio import audio_plan
 from .ops import focus, gain_db, options, text_content, zoom_ease, zoom_follow
@@ -78,21 +80,32 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
     return reasons
 
 
+def _needs_font_fallback(text: str) -> bool:
+    return any(ord(c) > 0x2FFF or category(c) == "So" for c in text)
+
+
 def needs_klippt(t: CompiledTimeline) -> bool:
     """True when FFmpeg would draw it worse.
 
     FFmpeg jumps to a zoom in one frame, draws no webcam for two cam modes, and draws each text with one font, so
-    emoji become empty boxes and East Asian text can lose its bold. Both start above U+2FFF.
+    emoji become empty boxes and East Asian text can lose its bold.
     """
     return any(
         op.name == "zoom"
         or (op.name == "cam" and op.args[1] in ("fullscreen", "emphasis"))
-        or (op.name in ("text", "hook") and any(ord(c) > 0x2FFF for c in text_content(op)))
+        or (op.name in ("text", "hook") and _needs_font_fallback(text_content(op)))
         for op, _, _ in t.pins
     )
 
 
-def compile_scene(compiled: CompiledTimeline, proxy: bool = False) -> dict[str, object]:
+def text_height(lines: int, width: int, height: int) -> float:
+    """Bottom-aligned box, tall enough for each 1.4 em line at the shared font size."""
+    return min(1.0, max(0.4, lines * 1.4 * width / (18 * height)))
+
+
+def compile_scene(
+    compiled: CompiledTimeline, proxy: bool = False, *, wrap: Callable[[str], list[str]] = str.splitlines
+) -> dict[str, object]:
     t = compiled
     if reasons := klippt_unsupported(t):
         raise BackendUnavailable(", ".join(reasons), FALLBACK)
@@ -170,6 +183,9 @@ def compile_scene(compiled: CompiledTimeline, proxy: bool = False) -> dict[str, 
                 cameras.append(dict(**region, mode="emphasis" if op.args[1] == "emphasis" else "fullscreen"))
             elif op.name in ("text", "hook"):
                 content = text_content(op)
+                # Leave mixed fonts and bitmap emoji to the native text layout engine.
+                lines = content.splitlines() if _needs_font_fallback(content) else wrap(content)
+                height = text_height(len(lines), c.width, c.height)
                 annotations.append(
                     dict(
                         **region,
@@ -177,11 +193,11 @@ def compile_scene(compiled: CompiledTimeline, proxy: bool = False) -> dict[str, 
                         kind="text",
                         x=0.05,
                         # ve-render centres the text in this box and cuts off what does not fit.
-                        y=0.6,
+                        y=1 - height,
                         w=0.9,
-                        h=0.4,
+                        h=height,
                         text=dict(
-                            content=content,
+                            content="\n".join(lines),
                             color="#ffffff",
                             backgroundColor="#00000000",
                             fontSizeRel=c.width / (18 * c.height),
