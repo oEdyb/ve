@@ -107,7 +107,9 @@ def render(
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
     partial_proxy = proxy and not full and project_dir is not None and not video_filter
-    if backend == "klippt" or (backend == "auto" and not partial_proxy and klippt.available()):
+    # A preview video reuses every unchanged shot from the chunk cache. ve-render would encode all of it again.
+    chunked_proxy = partial_proxy or (proxy and full and not still and not audio_only)
+    if backend == "klippt" or (backend == "auto" and not chunked_proxy and klippt.available()):
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)

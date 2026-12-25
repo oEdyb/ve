@@ -190,6 +190,29 @@ def test_fallback(worker, tmp_path, monkeypatch):
         render(timeline(), out, backend="klippt")
 
 
+def test_preview_uses_chunks(worker, tmp_path, monkeypatch):
+    # A whole preview must keep unchanged shots, so auto skips ve-render for it. Finals, stills and --backend klippt do not.
+    chunked = []
+
+    def ffmpeg(t, out, root, proxy, codec, inputs, **_):
+        chunked.append(proxy)
+        out.write_bytes(b"cpu")
+        return dict(total=len(t.shots), rendered=len(t.shots), reused=0)
+
+    monkeypatch.setattr("vedit.v2.render._chunked", ffmpeg)
+    out = tmp_path / "proxy.mp4"
+    assert render(timeline(), out, proxy=True, project_dir=tmp_path).read_bytes() == b"cpu"
+    assert render(timeline(), out, proxy=True).read_bytes() == b"cpu"
+    assert chunked == [True, True] and not worker.requests
+    assert render(timeline(), out, proxy=True, backend="klippt").read_bytes() == b"gpu"
+    assert worker.requests[-1]["output"]["profile"] == "proxy"
+    assert render(timeline(), tmp_path / "final.mp4").read_bytes() == b"gpu"
+    assert worker.requests[-1]["output"]["profile"] == "master"
+    assert render(timeline(), tmp_path / "f.png", proxy=True, start=12, end=13).read_bytes() == b"gpu"
+    assert worker.requests[-1]["output"]["kind"] == "still"
+    assert chunked == [True, True]
+
+
 def test_disconnect_and_connect_retry(worker, tmp_path, monkeypatch):
     worker.error = "disconnect"
     with pytest.raises(BackendUnavailable, match="after send"):
