@@ -282,3 +282,36 @@ def test_manifest_preserved_privacy(project, ve):
     ve("run", "analyze", "section=open", "frames=false")
     events = read_index(project / ".ve/cache/index-c0.json").events
     assert [e.start for e in events if e.kind == "subtitle"] == [1]
+
+
+def test_preserve_analysis_events_by_kind_and_strict_overlap():
+    from vedit.v2.core.index import IndexEvent
+    from vedit.v2.tools.builtin.analyze import preserved_events
+
+    left = IndexEvent(0, 1, "scene")
+    right = IndexEvent(6, 7, "scene")
+    motion = IndexEvent(2, 3, "motion")
+    old = (left, IndexEvent(4, 5, "scene"), motion, right, IndexEvent(7, 9, "scene"))
+    fresh = [IndexEvent(2, 3, "scene"), IndexEvent(1, 6, "scene")]
+    assert preserved_events(old, fresh, [(0, 8)]) == [left, motion, right]
+    assert preserved_events(old, [], [(0, 8)]) == list(old[:-1])
+
+
+def test_analysis_refresh_does_not_compare_every_pair():
+    from vedit.v2.core.index import IndexEvent
+    from vedit.v2.tools.builtin.analyze import preserved_events
+
+    comparisons = 0
+
+    class Start(float):
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    # Every old event falls in a gap. A linear search per event takes n² comparisons.
+    n = 512
+    old = tuple(IndexEvent(i + 0.25, i + 1, "scene") for i in range(n))
+    fresh = [IndexEvent(Start(i), i + 0.25, "scene") for i in reversed(range(n))]
+    assert preserved_events(old, fresh, [(0, n)]) == list(old)
+    assert comparisons < 4 * n * n.bit_length()

@@ -1,6 +1,7 @@
 """Offline screen evidence on the take clock."""
 
 import math
+from bisect import bisect_left
 from pathlib import Path
 
 import msgspec
@@ -144,6 +145,27 @@ def extract(src: SourceTrack, event: IndexEvent, folder: Path) -> Path | None:
     return out
 
 
+def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allowed: list[Interval]) -> list[IndexEvent]:
+    if not old:
+        return []
+    by_kind: dict[str, list[Interval]] = {}
+    for event in fresh:
+        by_kind.setdefault(event.kind, []).append((event.start, event.end))
+    coverage = {kind: merge(spans) for kind, spans in by_kind.items()}
+
+    result: list[IndexEvent] = []
+    for event in old:
+        if not any(a <= event.start and event.end <= b for a, b in allowed):
+            continue
+        spans = coverage.get(event.kind, [])
+        # Disjoint intervals have increasing ends. Only the last start before
+        # this event's end can matter, and touching edges do not overlap.
+        pos = bisect_left(spans, (event.end,))
+        if not pos or spans[pos - 1][1] <= event.start:
+            result.append(event)
+    return result
+
+
 def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     section = params.get("section")
     if section and not any(x.name == section for x in ctx.doc.sections):
@@ -185,12 +207,7 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
                 frames.append(str(path))
                 artifacts[path.stem] = str(path)
         old = ctx.services.indexes()[src.id].events if src.index_path and ctx.services else ()
-        preserved = [
-            e
-            for e in old
-            if any(a <= e.start and e.end <= b for a, b in allowed)
-            and not any(n.kind == e.kind and n.start < e.end and n.end > e.start for n in fresh)
-        ]
+        preserved = preserved_events(old, fresh, allowed)
         events = tuple(sorted(dict.fromkeys([*preserved, *fresh]), key=lambda e: (e.start, e.end, e.kind)))
         manifest = ctx.root / ".ve/cache" / f"index-{src.id}.json"
         atomic(manifest, SourceIndex(1, src.sha256, "take_seconds", "ve analyze", events))
