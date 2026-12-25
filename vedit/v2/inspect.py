@@ -103,33 +103,51 @@ def look_wave(project: CompiledTimeline, start_s: float, end_s: float, out_dir: 
     return out
 
 
-def _packet_audio(source: Path, start: float, duration: float, dest: Path) -> str:
-    media.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-y",
-            "-ss",
-            str(start),
-            "-i",
-            source,
-            "-t",
-            str(duration),
-            "-vn",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            dest,
-        ]
-    )
+_Packet = tuple[Path, float, float, Path]
+
+
+def _packet_audio(packets: list[_Packet], source: Path, start: float, duration: float, dest: Path) -> str:
+    packets.append((source, start, duration, dest))
     return str(dest)
 
 
-def _raw_side(t: CompiledTimeline, shot: Shot, edge: float, side: str, dest: Path) -> dict[str, object]:
+def _write_packets(packets: list[_Packet]) -> None:
+    def write(batch: list[_Packet]) -> None:
+        args: list[str | Path] = ["ffmpeg", "-v", "error", "-y", "-filter_threads", "1"]
+        for source, start, _, _ in batch:
+            args.extend(["-ss", str(start), "-i", source])
+        for i, (_, _, duration, dest) in enumerate(batch):
+            if len(batch) > 1:
+                args.extend(["-map", f"{i}:a:0", "-map_metadata", str(i), "-map_chapters", str(i)])
+            args.extend(["-t", str(duration), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", dest])
+        media.run(args)
+
+    def is_wave(source: Path) -> bool:
+        try:
+            if not source.is_file():
+                return False
+            with source.open("rb") as stream:
+                head = stream.read(12)
+        except OSError:
+            return False  # Let FFmpeg report inaccessible inputs as usual.
+        return head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:] == b"WAVE"
+
+    # Independent seeks and resamplers, bounded open files. Only map streams
+    # explicitly for WAV so other containers keep automatic track selection.
+    batch: list[_Packet] = []
+    for packet in packets:
+        if not is_wave(packet[0]):
+            write([packet])
+            continue
+        batch.append(packet)
+        if len(batch) == 16:
+            write(batch)
+            batch.clear()
+    if batch:
+        write(batch)
+
+
+def _raw_side(t: CompiledTimeline, shot: Shot, edge: float, side: str, dest: Path, packets: list[_Packet]) -> dict[str, object]:
     priority = {"microphone": 0, "dialogue": 1}
     src = min(audio_sources(t, shot), key=lambda s: priority.get(s.role, 2), default=None)
     path = None
@@ -140,7 +158,7 @@ def _raw_side(t: CompiledTimeline, shot: Shot, edge: float, side: str, dest: Pat
         end = min(src.duration_s, cut + (7 if side == "left" else 2))
         offset = cut - start
         if end > start:
-            path = _packet_audio(Path(src.media), start, end - start, dest)
+            path = _packet_audio(packets, Path(src.media), start, end - start, dest)
     return {
         f"{side}_raw_wav": path,
         f"{side}_edge_s": cut,
@@ -190,6 +208,7 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
                 render(t, master, backend="ffmpeg")
                 wav = stack.enter_context(wave.open(str(master), "rb"))
 
+        packets: list[_Packet] = []
         for i in numbers:
             left, right = t.shots[i - 1 : i + 1]
             name = f"j{i}"
@@ -197,7 +216,7 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
             start, end = max(0.0, at - 3), min(duration, at + 2)
             if target is not None:
                 render(t, master, backend="ffmpeg", start=start * t.fps, end=end * t.fps)
-            clip = _packet_audio(master, start if wav else 0, end - start, folder / f"{name}.wav")
+            clip = _packet_audio(packets, master, start if wav else 0, end - start, folder / f"{name}.wav")
 
             # Convert J/L boundaries to source time before selecting tracks and words.
             left_edge = left.end_s + (left.audio_end_s - at) * left.speed
@@ -228,8 +247,8 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
                 clip_dur_s=end - start,
                 words=dict(kept_left=kept_left, cut_after=after, cut_before=before, kept_right=kept_right),
             )
-            row.update(_raw_side(t, left, left_edge, "left", folder / f"{name}-left.wav"))
-            row.update(_raw_side(t, right, right_edge, "right", folder / f"{name}-right.wav"))
+            row.update(_raw_side(t, left, left_edge, "left", folder / f"{name}-left.wav", packets))
+            row.update(_raw_side(t, right, right_edge, "right", folder / f"{name}-right.wav", packets))
             if reel and wav:
                 if rows:
                     reel.writeframes(bytes(RATE * 4 // 5))
@@ -239,6 +258,7 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
                 row.update(dur_s=(last - first) / RATE, reel_start_s=reel.tell() / RATE)
                 reel.writeframes(wav.readframes(last - first))
             rows.append(row)
+        _write_packets(packets)
 
     index = folder / "index.json"
     atomic(index, rows)
