@@ -109,7 +109,6 @@ def _curve(
     tile: int | None,
     *,
     missing: dict[str, Job] | None = None,
-    stop: threading.Event | None = None,
 ) -> list[float] | None:
     """Read a curve, decoding it on a cache miss. With `missing`, record the miss there instead of decoding."""
     path = root / src.media
@@ -127,9 +126,9 @@ def _curve(
                 return None
             try:
                 values: list[float] | None = _decode(path, tile, src.duration_s)
-            except (OSError, ValueError, media.ToolFailed, TimeoutExpired):
-                if stop and stop.is_set():
-                    return None  # Shutdown killed the decoder. Caching this would mark good footage as unreadable.
+            except (media.ToolStopped, TimeoutExpired):
+                return None  # Caching this would mark good footage as unreadable for good.
+            except (ValueError, media.ToolFailed):
                 values = None
             atomic(file, values)
             cache.register(key, "signals", file)
@@ -246,7 +245,7 @@ class CurveWorker:
         def read(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
             found: dict[str, Job] = {}
             values = _curve(cache, root, src, kind, tile, missing=found)
-            missing[kind].update({key: job for key, job in found.items() if time.monotonic() >= self.failed.get(key, 0) + RETRY_S})
+            missing[kind].update({key: job for key, job in found.items() if time.monotonic() >= self.failed.get(key, -math.inf) + RETRY_S})
             return values
 
         signals = analyze_timeline(t, self.root, curve=read)
@@ -320,7 +319,7 @@ class CurveWorker:
         try:
             cache = Cache(self.root)
             with contextlib.closing(cache.db), self.tools.owns():
-                _curve(cache, self.root, *job, stop=self.stop)
+                _curve(cache, self.root, *job)
                 _curve(cache, self.root, *job, missing=left)
         except Exception:  # noqa: BLE001 - a page waits for every job to finish, whatever went wrong
             return False

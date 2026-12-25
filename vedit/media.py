@@ -67,6 +67,15 @@ class ToolFailed(Exception):
     pass
 
 
+class ToolStopped(ToolFailed):
+    """Someone stopped the tool, or it never started. That says nothing about its input."""
+
+
+# Ended by SIGHUP, SIGINT, SIGKILL or SIGTERM. FFmpeg handles all but SIGKILL itself and then exits with 255.
+# nice exits with 126 or 127 when it cannot start the tool.
+STOPPED = frozenset({-1, -2, -9, -15, 126, 127, 255})
+
+
 class Owner:
     """Tools started inside `owns()`, so they can be cancelled without touching anyone else's."""
 
@@ -142,7 +151,7 @@ def run(
                 if owner:
                     owner.pgids.add(proc.pid)
                     if owner.cancelled:
-                        raise ToolFailed(f"{argv[0]} cancelled")
+                        raise ToolStopped(f"{argv[0]} cancelled")
             output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -161,7 +170,8 @@ def run(
         done = subprocess.CompletedProcess(argv, proc.wait(), output, errors)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
-        raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
+        failed = ToolStopped if done.returncode in STOPPED else ToolFailed
+        raise failed(f"{argv[0]} exited {done.returncode}: {tail}")
     return done
 
 
