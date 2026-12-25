@@ -192,3 +192,13 @@ def test_touch_keeps_pins_and_sets_lru_order(tmp_path):
     assert cache.evict_lru(2) == ["b"]
     assert cache.evict_lru(0) == ["a"]
     cache.db.close()
+
+
+def test_touch_makes_the_last_key_the_newest(tmp_path):
+    cache = Cache(tmp_path)
+    for key in "abc":
+        (cache.root / key).write_bytes(b"1")
+        cache.register(key, "chunk", cache.root / key)
+    cache.touch(["c", "b", "a"])
+    assert [cache.evict_lru(size) for size in (2, 1, 0)] == [["c"], ["b"], ["a"]]
+    cache.db.close()

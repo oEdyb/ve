@@ -46,13 +46,13 @@ class Cache:
             )
 
     def touch(self, keys: list[str]) -> None:
-        """Mark reused artifacts as recent in one commit. One that gc evicted meanwhile stays evicted."""
+        """Mark reused artifacts as recent in one commit, the last key as the newest. One that gc evicted meanwhile stays evicted."""
         if not keys:
             return
         now = time.time_ns()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            self.db.executemany("UPDATE artifacts SET last_used_at=? WHERE key=?", [(now, key) for key in keys])
+            self.db.executemany("UPDATE artifacts SET last_used_at=? WHERE key=?", [(now + i, key) for i, key in enumerate(keys)])
 
     def chunk(self, key: str) -> Path:
         return self.root / "chunks" / f"{key}.mp4"
