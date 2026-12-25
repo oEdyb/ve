@@ -19,15 +19,14 @@ SEEK = """(async (i,fps,dur)=>{
  await Promise.all(Array.from(document.images,im=>im.decode().catch(()=>{})));
  const seek=a=>{a.pause();a.currentTime=t*1000};
  document.getAnimations().forEach(seek);
- // SVG animations run on each SVG's own clock, which getAnimations() leaves out. Set every clock the page leaves running.
- // One the page paused, or set after this did, keeps the page's time from then on. null marks those.
+ // SVG animations run on each SVG's own clock, which getAnimations() leaves out. Set every clock that is running, and
+ // keep setting one that still shows the time this set. One the page paused or set keeps the page's time until it runs again.
  if(!window.__veSvgClocks)Object.defineProperty(window,'__veSvgClocks',{value:new WeakMap()});
  const clocks=window.__veSvgClocks;
  const svgs=()=>Array.from(document.querySelectorAll('svg')).filter(s=>
    ['pauseAnimations','setCurrentTime','getCurrentTime','animationsPaused'].every(m=>typeof s[m]==='function'));
- const ours=s=>{const at=clocks.get(s);
-   return at===undefined?!s.animationsPaused():at!==null&&s.animationsPaused()&&Math.abs(s.getCurrentTime()-at)<1e-4};
- const clock=s=>{if(ours(s)){s.pauseAnimations();s.setCurrentTime(t);clocks.set(s,t)}else clocks.set(s,null)};
+ const ours=s=>{const at=clocks.get(s);return !s.animationsPaused()||(typeof at==='number'&&s.getCurrentTime()===at)};
+ const clock=s=>{if(ours(s)){s.pauseAnimations();s.setCurrentTime(t);clocks.set(s,s.getCurrentTime())}else clocks.set(s,null)};
  svgs().forEach(clock);
  // Wait for an async hook, whichever frame made its promise. A returned GSAP timeline or anime.js animation is also
  // thenable, but settles only when it ends.

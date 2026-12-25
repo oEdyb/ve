@@ -314,6 +314,17 @@ SVG_CLOCKS = {
         + "';const s=document.querySelector('svg');s.pauseAnimations();s.setCurrentTime(0.25)}}</script>",
         [None, 36, 36, 36],
     ),
+    # A hook that sets a clock running again hands it back to the plate.
+    "unpaused-after-load": (
+        SVG
+        + "<script>const s=document.querySelector('svg');s.pauseAnimations();s.setCurrentTime(0.5);"
+        + "window.__veFrame=i=>{if(i==1)s.unpauseAnimations()}</script>",
+        [72, 36, 72, 108],
+    ),
+    "unpaused-by-hook": (
+        SVG + "<script>window.__veFrame=i=>{if(i==1)document.querySelector('svg').unpauseAnimations()}</script>",
+        [0, 36, 72, 108],
+    ),
 }
 
 
