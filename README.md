@@ -35,7 +35,7 @@ Only **3 Python runtime dependencies** (`msgspec`, `numpy`, `pillow`) plus `ffmp
 ## Requirements
 
 - Python 3.11 (`uv` recommended)
-- `ffmpeg` and `ffprobe` on `PATH`
+- `ffmpeg` and `ffprobe` on `PATH`, and `fc-match` (fontconfig) for `text` and `hook`
 - Optional: `google-chrome-stable` (for `ve run html` plates), NVIDIA NVENC / Apple VideoToolbox (automatic GPU encoding), `ve-render` (optional GPU compositor, used for timelines with a `zoom` or `cam fullscreen`/`emphasis`, or with `ve render --backend klippt`).
 
 ## Install

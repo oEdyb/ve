@@ -166,9 +166,10 @@ def compile_scene(compiled: CompiledTimeline, proxy: bool = False) -> dict[str, 
                         id=op.id,
                         kind="text",
                         x=0.05,
-                        y=0.7,
+                        # ve-render centres the text in this box and cuts off what does not fit.
+                        y=0.6,
                         w=0.9,
-                        h=0.2,
+                        h=0.4,
                         text=dict(
                             content=content,
                             color="#ffffff",

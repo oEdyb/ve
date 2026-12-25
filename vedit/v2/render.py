@@ -546,7 +546,7 @@ def _span(
             tmp.unlink(missing_ok=True)
 
 
-CHUNK_VERSION = 5
+CHUNK_VERSION = 6
 
 
 def _stamp(path: str) -> tuple[int, int]:
