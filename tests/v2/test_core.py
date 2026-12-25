@@ -217,3 +217,21 @@ def test_otio_clean_dialogue_and_system_audio(trail, lead, boundary):
         "file:///Tj%C3%B6rn/clean%20%231.wav",
         "system.wav",
     ]
+
+
+def test_map_counts_cut_starts_once_across_window_boundaries():
+    from vedit.v2.core.map import timeline_map
+
+    t = compile_timeline(project("keep c0@0s c0@15s", "keep c0@15s c0@29s", "keep c0@29s c0@31s"), {})
+    scans = 0
+
+    class Shots(tuple):
+        def __iter__(self):
+            nonlocal scans
+            scans += 1
+            return super().__iter__()
+
+    mapped = timeline_map(replace(t, shots=Shots(t.shots)))
+    assert [window["cuts"] for window in mapped["windows"]] == [1, 2, 0]
+    assert scans <= 1
+    assert [window["cuts"] for window in timeline_map(t, limit=1)["windows"]] == [1]
