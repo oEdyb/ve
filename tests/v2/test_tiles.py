@@ -385,3 +385,19 @@ def test_caption_that_cannot_be_laid_out_between_tiles_reports_the_whole_render_
             look()
         errors.append((type(exc.value), str(exc.value)))
     assert errors[0] == errors[1]
+
+
+def test_stopped_tile_render_stops_look_span(tmp_path, footage, monkeypatch):
+    # A tile killed from outside, for example by the OOM killer, must not start the much longer whole render.
+    t = project(tmp_path, [footage / "a30.mp4"])
+    assert tiles._plan(t, 0, t.frames)
+    whole_renders = []
+
+    def stopped(*args, **kwargs):
+        raise media.ToolStopped("ffmpeg exited -9", returncode=-9)
+
+    monkeypatch.setattr(tiles, "render", stopped)
+    monkeypatch.setattr(inspect, "render", lambda *args, **kwargs: whole_renders.append(args))
+    with pytest.raises(media.ToolStopped):
+        inspect.look_span(t, 0, 40, tmp_path / "out")
+    assert not whole_renders and not list((tmp_path / "out").glob("*.png"))

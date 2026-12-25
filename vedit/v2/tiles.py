@@ -252,6 +252,9 @@ def render_tiles(t: CompiledTimeline, a: int, b: int, out: Path) -> bool:
             media.run(["ffmpeg", "-v", "error", "-i", folder / "%02d.png", "-vf", "tile=4x3", "-frames:v", "1", sheet])
             sheet.replace(out)
         return True
+    except media.ToolStopped:
+        # Someone stopped a tool, or the OOM killer did. Starting the whole render would only repeat that, slower.
+        raise
     except (media.ToolFailed, Refused, OSError, ValueError, ArithmeticError, IndexError, msgspec.DecodeError):
         # The full render is the reference. Let it succeed or report the error.
         return False
