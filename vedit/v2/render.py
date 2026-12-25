@@ -298,8 +298,11 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
-# IEC 61937 burst preambles and 16/14-bit DTS core sync words in both byte orders.
-_ENCODED_SYNC = tuple(bytes.fromhex(word) for word in ("72f81f4e", "f8724e1f", "7ffe8001", "fe7f0180", "1fffe800", "ff1f00e8"))
+@lru_cache(maxsize=256)
+def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) -> bool:
+    """FFmpeg may discover compressed frames even under an ordinary PCM header."""
+    streams = probe(path).streams
+    return len(streams) == 1 and streams[0].codec_type == "audio" and streams[0].codec_name == "pcm_s16le"
 
 
 def _seekable_pcm(path: Path, end: int) -> bool:
@@ -308,7 +311,8 @@ def _seekable_pcm(path: Path, end: int) -> bool:
         return False
     try:
         with path.open("rb") as wav:
-            size = os.fstat(wav.fileno()).st_size
+            stat = os.fstat(wav.fileno())
+            size = stat.st_size
             # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
             # Recognize the simple writer layout directly and defer everything else to FFmpeg.
             riff, length, kind, fmt_size, codec, channels, rate, byte_rate, align, bits = struct.unpack("<4sI8sIHHIIHH", wav.read(36))
@@ -323,11 +327,11 @@ def _seekable_pcm(path: Path, end: int) -> bool:
                 tag, count = struct.unpack("<4sI", wav.read(8))
             if tag != b"data" or count % align or count < end * align or wav.tell() + count != size:
                 return False
-            # FFmpeg can detect compressed audio inside a PCM carrier. Check the first MiB,
-            # including any lead-in silence. A coincidental match just keeps the full decode.
-            prefix = wav.read(min(count, 1 << 20))
-            return not any(sync in prefix for sync in _ENCODED_SYNC)
-    except (OSError, struct.error):
+            stamp = (stat.st_dev, stat.st_ino, size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _pcm_codec(path.absolute(), stamp, _executable("ffprobe"))
+    except media.ToolStopped:
+        raise
+    except (OSError, struct.error, media.ToolFailed, msgspec.DecodeError):
         return False
 
 

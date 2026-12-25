@@ -24,6 +24,7 @@ class Stream(msgspec.Struct):
     time_base: str = "1/1"
     duration: str = "0"
     sample_fmt: str = ""
+    codec_name: str = ""
 
 
 class Info(msgspec.Struct):
