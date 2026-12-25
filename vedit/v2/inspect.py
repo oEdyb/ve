@@ -114,6 +114,7 @@ def _packet_audio(packets: list[_Packet], source: Path, start: float, duration: 
 
 def _write_packets(packets: list[_Packet]) -> None:
     def write(batch: list[_Packet]) -> None:
+        nonlocal batch_size
         args: list[str | Path] = ["ffmpeg", "-v", "error", "-y", "-filter_threads", "1"]
         for source, start, _, _ in batch:
             args.extend(["-ss", str(start), "-i", source])
@@ -121,7 +122,18 @@ def _write_packets(packets: list[_Packet]) -> None:
             if len(batch) > 1:
                 args.extend(["-map", f"{i}:a:0", "-map_metadata", str(i), "-map_chapters", str(i)])
             args.extend(["-t", str(duration), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", dest])
-        media.run(args)
+        try:
+            media.run(args)
+        except media.ToolStopped:
+            raise
+        except media.ToolFailed:
+            if len(batch) == 1:
+                raise
+            # FFmpeg may run out of worker threads with many simultaneous outputs.
+            # Rewrite even partial files. A bad individual clip still fails normally.
+            batch_size = 1
+            for packet in batch:
+                write([packet])
 
     def is_wave(source: Path) -> bool:
         try:
