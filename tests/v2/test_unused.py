@@ -146,3 +146,24 @@ def test_head_restore(ve, project):
     ve("do", op, "--scope", "audio", code=2)
     assert ve("do", op, "--scope", "cuts")["created"] == ["k3"]
     assert [c.id for c in load(project).cuts] == ["k3", "k1"]
+
+
+def test_unused_groups_shots_once_across_sources():
+    class Shots(tuple):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    t = timeline(("c1", 1, 3), ("c0", 5, 6), ("c0", 1, 3), ("c1", 1, 3))
+    shots = Shots(t.shots)
+    gaps, below = unused_gaps(replace(t, shots=shots))
+    assert below == 2
+    assert [(g.source, g.start_s, g.end_s, g.left_ids, g.right_ids) for g in gaps] == [
+        ("c0", 3, 5, ("k3",), ("k2",)),
+        ("c0", 6, 10, ("k2",), ()),
+        ("c1", 3, 10, ("k1", "k4"), ()),
+        ("c2", 0, 10, (), ()),
+    ]
+    assert shots.passes <= 2

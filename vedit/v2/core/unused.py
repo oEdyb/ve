@@ -8,7 +8,7 @@ from msgspec.structs import replace
 
 from .flow import midpoint
 from .schema import Refused
-from .timeline import CompiledTimeline, WordTiming, seconds
+from .timeline import CompiledTimeline, Shot, WordTiming, seconds
 from .word_windows import word_windows
 
 
@@ -39,6 +39,9 @@ def unused_gaps(t: CompiledTimeline, min_s: float = 2.0) -> tuple[list[UnusedGap
         for i, (left, r) in enumerate(zip(t.shots, t.shots[1:], strict=False), 1)
         if left.source == r.source
     }
+    by_source: dict[str, list[Shot]] = {}
+    for shot in t.shots:
+        by_source.setdefault(shot.source, []).append(shot)
     for key, src in t.doc.sources.items():
         if key not in used and src.role in {"camera", "microphone", "system", "dialogue"}:
             continue
@@ -47,9 +50,7 @@ def unused_gaps(t: CompiledTimeline, min_s: float = 2.0) -> tuple[list[UnusedGap
         starts: dict[int, list[str]] = {}
         ends: dict[int, list[str]] = {}
         spans: list[tuple[int, int]] = []
-        for s in t.shots:
-            if s.source != key:
-                continue
+        for s in by_source.get(key, ()):
             a, b = (max(0, min(size, round((x - src.offset_s) * fps))) for x in (s.start_s, s.end_s))
             starts.setdefault(a, []).append(s.id)
             ends.setdefault(b, []).append(s.id)
