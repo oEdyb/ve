@@ -73,15 +73,23 @@ def timeline_map(t: CompiledTimeline, limit: int = 100, signals: Signals | None 
     duration = t.frames / t.fps
     step = round(15 * t.fps)
     windows: list[dict[str, object]] = []
-    total = (t.frames + step - 1) // step
-    for a in range(0, min(t.frames, limit * step), step):
-        b = min(t.frames, a + step)
+    frames = t.frames
+    total = (frames + step - 1) // step
+    # Each cut belongs to the window where it starts, including an exact left edge.
+    counts = [0] * min(total, limit)
+    for shot in t.shots:
+        index = shot.start_frame // step
+        if 0 <= index < len(counts) and shot.start_frame < frames:
+            counts[index] += 1
+    for index, count in enumerate(counts):
+        a = index * step
+        b = min(frames, a + step)
         active = [op for op, lo, hi in t.pins if lo < b and hi > a]
         windows.append(
             dict(
                 from_s=a / t.fps,
                 to_s=b / t.fps,
-                cuts=sum(a <= s.start_frame < b for s in t.shots),
+                cuts=count,
                 visuals=[o.id for o in active if o.name in ("place", "text", "hook", "transition", "layout", "cam")][:100],
                 zooms=[o.id for o in active if o.name == "zoom"][:100],
                 music=[o.id for o in active if o.name == "music"][:100],
