@@ -64,7 +64,9 @@ atexit.register(kill_all)
 
 
 class ToolFailed(Exception):
-    pass
+    def __init__(self, *args: object, returncode: int | None = None) -> None:
+        super().__init__(*args)
+        self.returncode = returncode
 
 
 class ToolStopped(ToolFailed):
@@ -175,7 +177,7 @@ def run(
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
         failed = ToolStopped if done.returncode in STOPPED else ToolFailed
-        raise failed(f"{argv[0]} exited {done.returncode}: {tail}")
+        raise failed(f"{argv[0]} exited {done.returncode}: {tail}", returncode=done.returncode)
     return done
 
 

@@ -1,5 +1,7 @@
 import base64
+import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -10,7 +12,7 @@ import pytest
 from PIL import Image
 
 from vedit import media
-from vedit.v2.tools import _animation
+from vedit.v2.tools import _animation, _cdp
 from vedit.v2.tools._cdp import Page, chrome
 
 W, H = 160, 90
@@ -151,7 +153,8 @@ def test_pages_that_only_write_the_names_need_no_signals(tmp_path):
 )
 def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, stored):
     real, calls = media.run, []
-    monkeypatch.setattr(media, "run", lambda args, **kw: calls.append(args) or real(args, **kw))
+    # Only the muxing ffmpeg counts. A cold setpriv check also goes through media.run.
+    monkeypatch.setattr(media, "run", lambda args, **kw: (str(args[0]) == "ffmpeg" and calls.append(args)) or real(args, **kw))
     plate = tmp_path / "plate.mkv"
     _animation.animate(solid(tmp_path / "a.html", colors), plate, W, H, len(colors) / 10, 10, dict)
     assert [("copy" in args) for args in calls] == [copied]
@@ -296,3 +299,92 @@ def test_sigterm_during_capture_leaves_nothing_behind(project):
         proc.wait()
     assert len(chromes) == 1 and group_is_gone(chromes[0])
     assert not any(assets.iterdir())
+
+
+def children(pid):
+    listing = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+    return [int(child) for child, parent in map(str.split, listing.splitlines()) if int(parent) == pid]
+
+
+def test_chrome_goes_when_ve_is_killed(project):
+    if not _cdp.reaper():
+        pytest.skip("needs setpriv with --pdeathsig")
+    # SIGKILL runs no cleanup in ve, so Chrome has to notice on its own.
+    solid(project / "a.html", ["#f00"])
+    ve = [sys.executable, "-c", "import sys; from vedit.v2.cli import main; sys.exit(main())"]
+    proc = subprocess.Popen([*ve, "run", "html", "file=a.html", "target=0s", "dur=30s", "fps=60"], cwd=project, stdout=subprocess.DEVNULL)
+    chromes = []
+    try:
+        deadline = time.monotonic() + 60
+        while not any((project / ".ve/assets").glob("tmp*/tmp*/000003.png")):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        chromes = children(proc.pid)
+        proc.kill()
+        proc.wait()
+        assert len(chromes) == 1 and group_is_gone(chromes[0])
+    finally:
+        # Only this test's ve and the Chrome it started.
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                chromes = chromes or children(proc.pid)
+            proc.kill()
+        proc.wait()
+        for pgid in chromes:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    "setpriv",
+    [
+        None,
+        "#!/bin/sh\necho \"setpriv: unrecognized option '--pdeathsig'\" >&2\nexit 1\n",
+        # A broken setpriv can exit like a tool that was stopped. Nobody stopped it, so the plate goes on without it.
+        "#!/bin/sh\nexit 126\n",
+        "#!/bin/sh\nexit 127\n",
+        "#!/bin/sh\nexit 255\n",
+    ],
+    ids=["absent", "without-pdeathsig", "exit-126", "exit-127", "exit-255"],
+)
+def test_capture_works_without_a_usable_setpriv(tmp_path, monkeypatch, request, setpriv):
+    if setpriv:
+        tools = tmp_path / "bin"
+        tools.mkdir()
+        (tools / "setpriv").write_text(setpriv)
+        (tools / "setpriv").chmod(0o755)
+        monkeypatch.setenv("PATH", os.pathsep.join(filter(None, [str(tools), os.environ.get("PATH")])))
+    else:
+        which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if name == "setpriv" else which(name, *a, **kw))
+    _cdp.reaper.cache_clear()
+    request.addfinalizer(_cdp.reaper.cache_clear)
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(solid(tmp_path / "a.html", ["#f00"]), plate, W, H, 0.1, 10, dict)
+    assert pixels(plate) == ["ff0000ff"]
+    assert _cdp.reaper() == ()
+
+
+def setpriv_on_path(tmp_path, monkeypatch, request, script):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "setpriv").write_text(script)
+    (tools / "setpriv").chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join(filter(None, [str(tools), os.environ.get("PATH")])))
+    _cdp.reaper.cache_clear()
+    request.addfinalizer(_cdp.reaper.cache_clear)
+    return tools / "setpriv"
+
+
+@pytest.mark.parametrize("how", ["signal", "owner"])
+def test_a_cancelled_setpriv_check_is_not_remembered(tmp_path, monkeypatch, request, how):
+    # Cancelling says nothing about setpriv, so the plate stops and the next one asks again.
+    setpriv = setpriv_on_path(tmp_path, monkeypatch, request, "#!/bin/sh\nkill -TERM $$\n")
+    owner = media.Owner()
+    if how == "owner":
+        setpriv.write_text("#!/bin/sh\nexit 0\n")
+        owner.cancel()
+    with owner.owns(), pytest.raises(media.ToolStopped):
+        _cdp.reaper()
+    setpriv.write_text("#!/bin/sh\nexit 0\n")
+    assert _cdp.reaper() == ("setpriv", "--pdeathsig", "KILL")
