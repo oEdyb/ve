@@ -35,6 +35,7 @@ from .core.ops import duration, focus, gain_db, options, transition_color, zoom_
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
+from .font_rules import caption_stamp
 from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
 from .probe import gpu_format, grid, probe
@@ -924,6 +925,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
             layouts.add(op.args[1])
         if op.name == "zoom" and zoom_follow(op) == "cursor":
             cursor = _input_stamp(Path(screen.path + ".cursor.json"))
+        if op.name in ("text", "hook"):
+            stamps.append(caption_stamp(t.doc.tracks.texts, op))
         if op.name == "transition":
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
