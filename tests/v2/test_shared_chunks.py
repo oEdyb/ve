@@ -4,9 +4,11 @@ import errno
 import fcntl
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,22 +91,36 @@ def md5(path):
     return media.run(["ffmpeg", "-v", "error", "-i", path, "-f", "framemd5", "-"]).stdout
 
 
-def stopped_owner(root, key):
-    """Another process that holds the lock of a chunk key and is then stopped, like a render paused mid-encode."""
-    path = root / ".ve/cache/locks" / f"{key[-2:]}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    code = "import fcntl, sys, time\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\nprint(flush=True)\ntime.sleep(600)"
-    proc = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE)
-    assert proc.stdout
-    proc.stdout.readline()
-    proc.send_signal(signal.SIGSTOP)
-    return proc
+@contextmanager
+def stopped_owners(root, keys):
+    """Stop one owner per distinct stripe. Always reap earlier owners if another fails to start."""
+    folder = root / ".ve/cache/locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    code = (
+        "import fcntl, sys, time\nf = open(sys.argv[1], 'a')\n"
+        "fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\nprint('!', flush=True)\ntime.sleep(600)"
+    )
+    owners = []
+    try:
+        for stripe in sorted({key[-2:] for key in keys}):
+            path = folder / f"{stripe}.lock"
+            proc = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE)
+            owners.append(proc)
+            assert proc.stdout
+            assert select.select([proc.stdout], [], [], 10)[0], "Lock owner did not start"
+            assert proc.stdout.read(1) == b"!", "Lock owner failed to claim its stripe"
+            proc.send_signal(signal.SIGSTOP)
+        yield owners
+    finally:
+        for proc in owners:
+            proc.kill()
+            proc.communicate()
 
 
-def end(procs):
-    for proc in procs:
-        proc.kill()
-        proc.communicate()
+def test_stopped_owners_share_a_stripe(tmp_path):
+    with stopped_owners(tmp_path, ["first7a", "second7a", "other42"]) as owners:
+        assert len(owners) == 2
+    assert all(proc.returncode is not None for proc in owners)
 
 
 def test_concurrent_renders_encode_each_chunk_once(root):
@@ -119,14 +135,12 @@ def test_concurrent_renders_encode_each_chunk_once(root):
 
 def test_stopped_owner_is_not_waited_on_for_good(root):
     t = timeline(root / "source.mp4", SHOTS)
-    owners = [stopped_owner(root, renderer._chunk_key(t, t.shots[3], True, "h264", e)) for e in renderer._encoders("h264")]
-    try:
+    keys = [renderer._chunk_key(t, t.shots[3], True, "h264", e) for e in renderer._encoders("h264")]
+    with stopped_owners(root, keys):
         render = spawn(root, "a", wait=1.0)
         (root / "go").touch()
         # It encodes the held chunk itself, after a bounded wait.
         assert counts(render)["rendered"] == SHOTS
-    finally:
-        end(owners)
     assert counts(spawn(root, "b"))["rendered"] == 0
     assert md5(root / "a.mp4") == md5(root / "b.mp4")
 
@@ -144,7 +158,6 @@ def test_waits_once_for_stuck_owners(root, monkeypatch):
             break
     keys = list(by_stripe.values())
     assert keys[0][-2:] != keys[1][-2:]
-    owners = [stopped_owner(root, key) for key in keys]
     waits = []
     claim = Cache.claim
 
@@ -155,10 +168,8 @@ def test_waits_once_for_stuck_owners(root, monkeypatch):
 
     monkeypatch.setattr(Cache, "claim", record)
     found = []
-    try:
+    with stopped_owners(root, keys):
         renderer.render(t, root / "a.mp4", proxy=True, backend="ffmpeg", project_dir=root, on_chunks=found.append)
-    finally:
-        end(owners)
     assert found[0]["rendered"] == SHOTS
     # Both are put off without waiting. Then the first waits in vain, so the second does not wait.
     assert len(waits) == 4 and waits[0] == waits[1] == waits[3] == 0 and waits[2] > 0
