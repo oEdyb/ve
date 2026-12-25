@@ -22,6 +22,7 @@ from PIL import Image
 from vedit import media
 
 from . import comments, inspect, play_cache
+from . import render as renderer
 from .cache import Cache
 from .core.comments import MissingComment, Words
 from .core.diff import diff_timelines
@@ -226,7 +227,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
     )
 
 
-def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: CurveWorker | None = None) -> Path:
+def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: CurveWorker | None = None) -> tuple[Path, str]:
     target = play_cache.artifact(root, snap.key, storyboard=storyboard)
     with _inside(root):
         t = _compile(root, snap)[0]
@@ -234,26 +235,42 @@ def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: Cur
             cached = target.is_file()
             if cached:
                 play_cache.touch(target)
+        key = snap.key
         if not cached:
-            with curves.paused() if curves else contextlib.nullcontext(), play_cache.publish(root, target) as out:
-                if storyboard:
-                    with Image.open(inspect.storyboard(t, out.parent / "frames")) as im:
-                        im.convert("RGB").save(out, "JPEG", quality=85)
+
+            def publish(path: Path, backend: str) -> None:
+                with play_cache.publish(root, path) as out:
+                    if storyboard:
+                        with Image.open(inspect.storyboard(t, out.parent / "frames", backend=backend)) as im:
+                            im.convert("RGB").save(out, "JPEG", quality=85)
+                    else:
+                        render(t, out, proxy=True, backend=backend)
+
+            with curves.paused() if curves else contextlib.nullcontext():
+                if renderer.auto_klippt(t):
+                    try:
+                        publish(target, "klippt")
+                    except Refused:
+                        # Keep the fallback playable without turning a busy worker into a permanent cache hit.
+                        key = hashlib.sha256(f"fallback:{snap.key}".encode()).hexdigest()[:12]
+                        target = play_cache.artifact(root, key, storyboard=storyboard)
+                        if not target.is_file():
+                            publish(target, "ffmpeg")
                 else:
-                    render(t, out, proxy=True)
-        play_cache.prune(root, keep_keys={snap.key})
-    return target
+                    publish(target, "ffmpeg")
+        play_cache.prune(root, keep_keys={snap.key, key})
+    return target, key
 
 
 def ensure_preview(root: Path, alt: str | None = None, rev: int | None = None) -> tuple[Path, int, str]:
     root = root.resolve()
     snap = load_snapshot(root, alt, rev)
-    return _ensure(root, snap), snap.doc.rev, snap.fp
+    return _ensure(root, snap)[0], snap.doc.rev, snap.fp
 
 
 def ensure_storyboard(root: Path, alt: str | None = None, rev: int | None = None) -> Path:
     root = root.resolve()
-    return _ensure(root, load_snapshot(root, alt, rev), storyboard=True)
+    return _ensure(root, load_snapshot(root, alt, rev), storyboard=True)[0]
 
 
 def _stamp(root: Path) -> tuple[str, int]:
@@ -494,7 +511,8 @@ class Handler(BaseHTTPRequestHandler):
         # Renders take turns. Check the snapshot when this one's turn comes, so a burst of edits renders only the newest.
         with _WORK:
             snap = load_snapshot(root, *self._selection(), expected)
-            _ensure(root, snap, curves=self.stage.curves)
+            _, key = _ensure(root, snap, curves=self.stage.curves)
+            snap = snap._replace(key=key)
         self._json(dict(ok=True, rev=snap.doc.rev, fp=snap.fp, key=snap.key, video_url=f"/media/preview.mp4?{snap.query()}"))
 
     def _storyboard(self) -> None:
@@ -513,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
             snap = snap or load_snapshot(root, *self._selection())
             if snap.key != key:
                 raise StageError("NOT_FOUND", "Storyboard unavailable", "Refresh /api/state", 404)
-            _ensure(root, snap, storyboard=True, curves=self.stage.curves)
+            path, _ = _ensure(root, snap, storyboard=True, curves=self.stage.curves)
         with play_cache.locked(root):
             try:
                 f = path.open("rb")

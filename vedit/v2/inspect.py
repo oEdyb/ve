@@ -268,14 +268,14 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
     return result
 
 
-def _stills(t: CompiledTimeline, frames: list[int], folder: Path) -> list[Path]:
-    if auto_klippt(t):
+def _stills(t: CompiledTimeline, frames: list[int], folder: Path, backend: str) -> list[Path]:
+    if backend == "klippt" or (backend == "auto" and auto_klippt(t)):
         # ve-render has one warm worker. Parallel stills could overflow its queue and fall back to FFmpeg pixels.
-        return [look_at(t, f, folder) for f in frames]
+        return [render(t, folder / f"f{f}.png", True, backend=backend, start=f, end=f + 1) for f in frames]
     return media.parallel(lambda f: render(t, folder / f"f{f}.png", True, backend="ffmpeg", start=f, end=f + 1, decoder_threads=1), frames)
 
 
-def storyboard(t: CompiledTimeline, folder: Path) -> Path:
+def storyboard(t: CompiledTimeline, folder: Path, *, backend: str = "auto") -> Path:
 
     if not t.shots:
         raise Refused("Empty storyboard", "ve show cuts")
@@ -287,7 +287,7 @@ def storyboard(t: CompiledTimeline, folder: Path) -> Path:
     with TemporaryDirectory() as tmp:
         shots = [t.shots[round(i * (len(t.shots) - 1) / max(1, count - 1))] for i in range(count)]
         frames = [(shot.start_frame + shot.end_frame) // 2 for shot in shots]
-        for i, (shot, f, still) in enumerate(zip(shots, frames, _stills(t, frames, Path(tmp)), strict=True)):
+        for i, (shot, f, still) in enumerate(zip(shots, frames, _stills(t, frames, Path(tmp), backend), strict=True)):
             x, y = i % cols * 300, i // cols * 332
             with Image.open(still) as im:
                 im.thumbnail((294, 300))
