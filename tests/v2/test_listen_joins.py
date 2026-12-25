@@ -143,21 +143,52 @@ def test_batched_packets_match_independent_seeks(tmp_path):
     # Different rates, offsets and end clipping across a full batch and its tail.
     sources = [tmp_path / f"{rate}.wav" for rate in (44100, 48000)]
     for source in sources:
-        media.run([
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=f={source.stem[:3]}:r={source.stem}:d=1",
-            "-metadata", f"title=Tone {source.stem}", "-metadata", f"artist=Artist {source.stem}",
-            "-metadata", f"comment=Recorded at {source.stem}", source,
-        ])
+        media.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=f={source.stem[:3]}:r={source.stem}:d=1",
+                "-metadata",
+                f"title=Tone {source.stem}",
+                "-metadata",
+                f"artist=Artist {source.stem}",
+                "-metadata",
+                f"comment=Recorded at {source.stem}",
+                source,
+            ]
+        )
     packets = [(sources[i % 2], i / 19, 0.237, tmp_path / f"clip{i}.wav") for i in range(17)]
     with patch.object(media, "run", wraps=media.run) as run:
         inspect._write_packets(packets)
         assert run.call_count == 2
     for source, start, duration, dest in packets:
         reference = tmp_path / "reference.wav"
-        media.run([
-            "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", source, "-t", str(duration),
-            "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", reference,
-        ])
+        media.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                str(start),
+                "-i",
+                source,
+                "-t",
+                str(duration),
+                "-vn",
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                reference,
+            ]
+        )
         np.testing.assert_array_equal(samples(str(dest)), samples(str(reference)))
         assert dest.read_bytes() == reference.read_bytes()
 
@@ -165,11 +196,34 @@ def test_batched_packets_match_independent_seeks(tmp_path):
 def test_packet_preserves_default_audio_stream(tmp_path):
     # A misleading extension must not force selection of the silent first track.
     source = tmp_path / "video.wav"
-    media.run([
-        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=d=1", "-f", "lavfi", "-i", "sine=d=1",
-        "-map", "0:a", "-map", "1:a", "-disposition:a:0", "0", "-disposition:a:1", "default",
-        "-c:a", "pcm_s16le", "-f", "matroska", source,
-    ])
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=1",
+            "-map",
+            "0:a",
+            "-map",
+            "1:a",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "matroska",
+            source,
+        ]
+    )
     outputs = [tmp_path / f"{i}.wav" for i in range(2)]
     inspect._write_packets([(source, 0, 0.5, dest) for dest in outputs])
     assert all(samples(str(dest)).any() for dest in outputs)
