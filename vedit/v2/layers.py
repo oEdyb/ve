@@ -1,5 +1,5 @@
 import re
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 from PIL import ImageFont
@@ -91,17 +91,31 @@ def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | 
     return "[mix]"
 
 
-@cache
-def _font(charset: str) -> ImageFont.FreeTypeFont:
-    """Load the bold sans font that has the most of these characters, at 1000 px per em. drawtext uses one font per text."""
+def _match(pattern: str, fmt: str) -> str:
     try:
-        path = media.run(["fc-match", "-f", "%{file}", f"sans:bold:charset={charset}"]).stdout.decode()
+        return media.run(["fc-match", "-f", fmt, pattern]).stdout.decode()
     except FileNotFoundError as e:
         raise Refused("Text needs fc-match to find a font", "Install fontconfig") from e
-    return ImageFont.truetype(path, 1000)
+
+
+@cache
+def _ascii_font() -> ImageFont.FreeTypeFont | None:
+    # Only reuse the unconstrained winner if it covers all printable ASCII.
+    path, _, coverage = _match("sans:bold", "%{file}\n%{charset}").partition("\n")
+    if "20-7e" in coverage.split():
+        return ImageFont.truetype(path, 1000)
+    return None
+
+
+@lru_cache(maxsize=128)
+def _font(charset: str) -> ImageFont.FreeTypeFont:
+    """Load the bold sans font that has the most of these characters, at 1000 px per em. drawtext uses one font per text."""
+    return ImageFont.truetype(_match(f"sans:bold:charset={charset}", "%{file}"), 1000)
 
 
 def _text_font(text: str) -> ImageFont.FreeTypeFont:
+    if text.isascii() and all(c.isprintable() or c.isspace() for c in text) and (font := _ascii_font()):
+        return font
     return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
 
 
@@ -136,7 +150,10 @@ def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
 
 def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
     """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
-    font = _text_font(text)
+    try:
+        font = _text_font(text)
+    except OSError as e:
+        raise Refused("FFmpeg cannot load the caption font", "Use a scalable font or replace unsupported symbols") from e
     lines = text_lines(text, font)
     size = width / 18
     step = 1.4 * size

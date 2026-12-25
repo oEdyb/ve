@@ -356,3 +356,40 @@ def test_text_wraps_and_stays_in_the_picture(doc, tmp_path, canvas, text, count,
 
 def test_text_is_bold():
     assert "Bold" in _font("41").getname()[1]
+
+
+@pytest.mark.parametrize("coverage", [b"20-7e", b"20-40 42-7e"])
+def test_caption_font_reuses_only_covered_characters(monkeypatch, coverage):
+    from types import SimpleNamespace
+
+    from vedit.v2 import layers
+
+    layers._ascii_font.cache_clear()
+    layers._font.cache_clear()
+    calls = []
+
+    def match(args):
+        calls.append(args[-1])
+        return SimpleNamespace(stdout=b"default\n" + coverage if args[-1] == "sans:bold" else b"matched")
+
+    monkeypatch.setattr(media, "run", match)
+    monkeypatch.setattr(layers.ImageFont, "truetype", lambda path, size: path)
+    expected = "default" if coverage == b"20-7e" else "matched"
+    assert layers._text_font("A first 1") == layers._text_font("A next 2") == expected
+    assert layers._text_font("Next ✅") == "matched"
+    assert len(calls) == (2 if expected == "default" else 4)
+    assert "2705" in calls[-1]
+    layers._ascii_font.cache_clear()
+    layers._font.cache_clear()
+
+
+def test_bitmap_caption_refuses_ffmpeg_and_keeps_native_fallback(monkeypatch, tmp_path):
+    from vedit.v2 import layers
+
+    def bitmap(text):
+        raise OSError("invalid pixel size")
+
+    monkeypatch.setattr(layers, "_text_font", bitmap)
+    assert layers.scene_text("🔥") == (["🔥"], "sans-serif")
+    with pytest.raises(Refused, match="font"):
+        layers._drawtext("🔥", tmp_path, "caption", 960, 540, "")
