@@ -128,6 +128,7 @@ def run(
     args: Sequence[str | Path],
     *,
     stdin: bytes | int | None = None,
+    pass_fds: tuple[int, ...] = (),
     stdout: int | None = None,
     timeout: float = TIMEOUT_S,
     cwd: Path | None = None,
@@ -145,6 +146,7 @@ def run(
             argv,
             # A file descriptor connects the tool to a pipe or file the caller holds.
             stdin=subprocess.PIPE if isinstance(stdin, bytes) else stdin,
+            pass_fds=pass_fds,
             stdout=subprocess.PIPE if stdout is None else stdout,
             stderr=subprocess.PIPE,
             cwd=cwd,
