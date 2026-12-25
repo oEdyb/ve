@@ -1,5 +1,8 @@
 import http.client
 import json
+import os
+import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -120,6 +123,61 @@ def test_concurrency_is_bounded(tmp_path, decodes):
     until(lambda: not worker.waiting)
     assert len(decodes.calls) == 8 and decodes.peak == 3 and decodes.peak_audio == 1
     until(lambda: not worker.threads)
+
+
+def test_curves_are_decoded_right_after_boot(server, decodes, monkeypatch):
+    # The monotonic clock starts near 0 at boot. A curve that never failed must not look like one that just did.
+    clock = time.monotonic
+    start = clock()
+    monkeypatch.setattr(signals, "time", SimpleNamespace(monotonic=lambda: 10 + clock() - start, time=time.time))
+    assert json.loads(get(server)).get("signals_pending")
+    decodes.go.set()
+    settled(server)
+    assert len(decodes.calls) == 2
+
+
+@pytest.mark.parametrize("how", ["timeout", "SIGTERM", "SIGKILL", "kill_all", "no ffmpeg", "ffmpeg not executable"])
+def test_a_stopped_decoder_is_not_cached_as_unreadable(tmp_path, monkeypatch, how):
+    """Only FFmpeg's own verdict on a file is cached. A decoder that was stopped says nothing about good footage."""
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=2", tmp_path / "a.wav"])
+    src = signals.SourceTrack("c0", "screen", "a.wav", duration_s=2, sha256="a")
+    cache = signals.Cache(tmp_path)
+    popen = media.subprocess.Popen
+
+    def start(argv, **kwargs):
+        # Reading in real time keeps the decoder busy until it is stopped.
+        at = argv.index("-i")
+        proc = popen([*argv[:at], "-re", *argv[at:]], **kwargs)
+        if how != "timeout":
+            stop = media.kill_all if how == "kill_all" else lambda: os.killpg(proc.pid, getattr(signal, how))
+            threading.Timer(0.7, stop).start()
+        return proc
+
+    with monkeypatch.context() as patch:
+        if "ffmpeg" in how:
+            # nice starts, finds no FFmpeg to run and exits by itself.
+            tools = tmp_path / "bin"
+            tools.mkdir()
+            (tools / "nice").symlink_to(shutil.which("nice"))
+            if how == "ffmpeg not executable":
+                (tools / "ffmpeg").touch(0o644)
+            patch.setenv("PATH", str(tools))
+        else:
+            patch.setattr(media.subprocess, "Popen", start)
+        if how == "timeout":
+            run = media.run
+            patch.setattr(media, "run", lambda *args, **kwargs: run(*args, **{**kwargs, "timeout": 0.5}))
+        assert signals._curve(cache, tmp_path, src, "audio", None) is None
+    assert len(signals._curve(cache, tmp_path, src, "audio", None)) == 8
+
+
+def test_a_file_that_cannot_be_decoded_is_read_once(tmp_path, monkeypatch):
+    (tmp_path / "a.wav").write_bytes(bytes(range(256)) * 40)
+    src = signals.SourceTrack("c0", "screen", "a.wav", duration_s=2, sha256="a")
+    cache = signals.Cache(tmp_path)
+    assert signals._curve(cache, tmp_path, src, "audio", None) is None
+    monkeypatch.setattr(media, "run", lambda *_, **__: pytest.fail("decoded again"))
+    assert signals._curve(cache, tmp_path, src, "audio", None) is None
 
 
 def test_no_new_decode_starts_during_a_render(server, project, decodes, monkeypatch):
