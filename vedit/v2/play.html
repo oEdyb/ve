@@ -521,17 +521,21 @@ class Pane {
   }
 
   // The server decodes missing curves after answering. Patch them into S in place: the video and playhead stay untouched.
-  async loadCurves() {
+  // Every call replaces the retry timer, so a pane has one request or one timer, never both.
+  async loadCurves(delay = 1000) {
+    clearTimeout(this.curvesTimer);
     const S = this.S, seen = decoded;
-    if (this.curving || seen === null || !S?.signals_pending || S.signals_pending === seen) return;
+    if (this.curving || !this.el.isConnected || seen === null || !S?.signals_pending || S.signals_pending === seen) return;
     this.curving = true;
     const data = await api("/api/state?" + new URLSearchParams({ alt: branch(S.alt), rev: S.is_current ? "current" : S.rev }));
     this.curving = false;
-    if (data.ok && S === this.S && snapId(S) === snapId(data)) {
+    const fits = data.ok && S === this.S && snapId(S) === snapId(data);
+    if (fits) {
       Object.assign(S, { signals: data.signals, beats: data.beats, signals_pending: data.signals_pending });
       if (this === active) drawRibbon();
     }
     if (S !== this.S || seen !== decoded) this.loadCurves();
+    else if (!fits) this.curvesTimer = setTimeout(() => this.loadCurves(Math.min(delay * 2, 30000)), delay);
   }
 
   // Scrubbing outruns the decoder: finish the running seek, then jump to the newest request.

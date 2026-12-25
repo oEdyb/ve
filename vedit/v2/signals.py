@@ -6,7 +6,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 
@@ -230,6 +230,8 @@ class CurveWorker:
         self.waiting: list[set[str]] = []
         self.failed: set[str] = set()  # Tried, but the result could not be stored. Retrying would loop forever.
         self.threads: set[threading.Thread] = set()
+        self.tools = media.Owner()
+        self.holds = 0
 
     def analyze(self, t: CompiledTimeline) -> tuple[Signals, int | None]:
         """Return the finished signals, plus the generation they predate if more are on the way.
@@ -266,17 +268,33 @@ class CurveWorker:
                     self.waiting.append(set(jobs))
             # The newest edit goes first.
             self.queue = wanted | {key: job for key, job in self.queue.items() if key not in wanted}
-            while not self.stop.is_set() and len(self.threads) < min(self.limit, len(self.queue) + len(self.running)):
-                thread = threading.Thread(target=self._work, name="ve-curves", daemon=True)
-                self.threads.add(thread)
-                thread.start()
+            self._start()
+
+    def _start(self) -> None:
+        """Call with the lock held."""
+        while not self.stop.is_set() and not self.holds and len(self.threads) < min(self.limit, len(self.queue) + len(self.running)):
+            thread = threading.Thread(target=self._work, name="ve-curves", daemon=True)
+            self.threads.add(thread)
+            thread.start()
+
+    @contextlib.contextmanager
+    def paused(self) -> Generator[None]:
+        """Start no new decode while someone waits for a render. Decodes already running finish."""
+        with self.lock:
+            self.holds += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.holds -= 1
+                self._start()
 
     def _next(self) -> tuple[str, Job] | None:
         with self.lock:
             # An audio decode holds the whole track in memory, so only one runs at a time.
             busy = any(kind == "audio" for _, kind, _ in self.running.values())
             key = next((key for key, (_, kind, _) in self.queue.items() if kind != "audio" or not busy), None)
-            if key is None or self.stop.is_set():
+            if key is None or self.holds or self.stop.is_set():
                 self.threads.discard(threading.current_thread())
                 return None
             self.running[key] = self.queue.pop(key)
@@ -300,7 +318,7 @@ class CurveWorker:
         left: dict[str, Job] = {}
         try:
             cache = Cache(self.root)
-            with contextlib.closing(cache.db):
+            with contextlib.closing(cache.db), self.tools.owns():
                 _curve(cache, self.root, *job, stop=self.stop)
                 _curve(cache, self.root, *job, missing=left)
         except Exception:  # noqa: BLE001 - a page waits for every job to finish, whatever went wrong
@@ -308,13 +326,11 @@ class CurveWorker:
         return not left
 
     def close(self) -> None:
-        """Stop within seconds and take the decoders along."""
+        """Stop within seconds and take the worker's own decoders along."""
         self.stop.set()
+        self.tools.cancel()
+        with self.lock:
+            live = [*self.threads]
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            with self.lock:
-                live = [*self.threads]
-            if not live:
-                break
-            media.kill_all()  # Again each round: a decoder may have started just before the stop.
-            live[0].join(0.1)
+        for thread in live:
+            thread.join(max(0, deadline - time.monotonic()))

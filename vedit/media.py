@@ -9,8 +9,9 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
-from contextlib import nullcontext, suppress
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 
@@ -33,7 +34,10 @@ _LIVE_LOCK = threading.Lock()
 def kill_all() -> None:
     with _LIVE_LOCK:
         groups = _LIVE_PGIDS.copy()
+    _kill(groups)
 
+
+def _kill(groups: set[int]) -> None:
     def send(pgid: int, sig: int) -> bool:
         try:
             os.killpg(pgid, sig)
@@ -55,6 +59,32 @@ atexit.register(kill_all)
 
 class ToolFailed(Exception):
     pass
+
+
+class Owner:
+    """Tools started inside `owns()`, so they can be cancelled without touching anyone else's."""
+
+    def __init__(self) -> None:
+        self.pgids: set[int] = set()
+        self.cancelled = False
+
+    @contextmanager
+    def owns(self) -> Generator[None]:
+        token = _OWNER.set(self)
+        try:
+            yield
+        finally:
+            _OWNER.reset(token)
+
+    def cancel(self) -> None:
+        """Kill the running tools. One that is just starting sees the flag when it registers and dies there."""
+        with _LIVE_LOCK:
+            self.cancelled = True
+            groups = self.pgids.copy()
+        _kill(groups)
+
+
+_OWNER: ContextVar[Owner | None] = ContextVar("media_owner", default=None)
 
 
 def tool_env() -> dict[str, str]:
@@ -83,6 +113,7 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
+    owner = _OWNER.get()
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
@@ -100,6 +131,10 @@ def run(
         try:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.add(proc.pid)
+                if owner:
+                    owner.pgids.add(proc.pid)
+                    if owner.cancelled:
+                        raise ToolFailed(f"{argv[0]} cancelled")
             stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -113,6 +148,8 @@ def run(
         finally:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.discard(proc.pid)
+                if owner:
+                    owner.pgids.discard(proc.pid)
         done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]

@@ -1,5 +1,6 @@
 import http.client
 import json
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -9,7 +10,7 @@ import msgspec
 import pytest
 
 from vedit import media
-from vedit.v2 import signals
+from vedit.v2 import play, signals
 from vedit.v2.cli import main
 from vedit.v2.play import create_server, stage_state
 from vedit.v2.tools._cdp import chrome
@@ -121,6 +122,26 @@ def test_concurrency_is_bounded(tmp_path, decodes):
     until(lambda: not worker.threads)
 
 
+def test_no_new_decode_starts_during_a_render(server, project, decodes, monkeypatch):
+    decodes.go.set()
+    seen = []
+
+    def render(*_, **__):
+        assert json.loads(get(server))["signals_pending"]
+        time.sleep(0.5)
+        seen.append(len(decodes.calls))
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(play, "render", render)
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=60)
+    conn.request("POST", "/api/render", headers={"Content-Type": "application/json"})
+    assert conn.getresponse().status == 500
+    conn.close()
+    assert seen == [0]
+    settled(server)  # Even a failed render hands the decoders back.
+    assert len(decodes.calls) == 2
+
+
 @pytest.mark.parametrize(("name", "error"), [("_decode", media.ToolFailed("bad")), ("atomic", OSError("disk full")), ("Cache", None)])
 def test_failure_ends_pending_without_retrying(server, project, monkeypatch, name, error):
     attempts = []
@@ -174,15 +195,37 @@ def test_close_kills_decoders_and_caches_nothing(project, monkeypatch):
     worker = server.curves
     state = stage_state(project, curves=worker)
     assert state["signals_pending"]
-    until(lambda: media._LIVE_PGIDS)
+    until(lambda: worker.tools.pgids)
+    # A render in the same process has nothing to do with the curves.
+    render = threading.Thread(target=lambda: results.append(media.run(["sleep", "8"]).returncode))
+    results = []
+    render.start()
+    until(lambda: len(media._LIVE_PGIDS) > len(worker.tools.pgids))
     started = time.monotonic()
     server.server_close()
     assert time.monotonic() - started < 10
-    assert not worker.threads and not media._LIVE_PGIDS
+    assert not worker.threads and not worker.tools.pgids
+    render.join()
+    assert results == [0]
     # A killed decode says nothing about the footage, so it must not be remembered as unreadable.
     assert not list((project / ".ve/cache").glob("signals-*.json"))
     stage_state(project, curves=worker)
     assert not worker.threads
+
+
+def test_tool_starting_during_cancel_is_killed(monkeypatch):
+    owner, spawned = media.Owner(), []
+
+    class Popen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+            owner.cancel()  # Lands after the process exists but before it is registered.
+
+    monkeypatch.setattr(media.subprocess, "Popen", Popen)
+    with owner.owns(), pytest.raises(media.ToolFailed, match="cancelled"):
+        media.run(["sleep", "60"])
+    assert spawned[0].returncode is not None and not owner.pgids and not media._LIVE_PGIDS
 
 
 def test_page_fills_in_curves_without_touching_the_player(server, project, decodes, tmp_path):
@@ -218,6 +261,28 @@ def test_page_fills_in_curves_without_touching_the_player(server, project, decod
            window.fetch = async (url, init) => { const d = await (await real(url, init)).json(); d.fp = "other"; return Response.json(d); };
            B.loadCurves()""")
         assert js("B.S.signals === kept && B.S.signals_pending === 1")
+        # A failed fetch retries by itself, slower each time, and never as two loops.
+        js("""window.tries = []; window.open = 0; window.peak = 0;
+           window.fetch = async (url, init) => {
+             if (!url.startsWith("/api/state")) return real(url, init);
+             tries.push(performance.now()); peak = Math.max(peak, ++open);
+             await new Promise((r) => setTimeout(r, 50));
+             open--;
+             if (tries.length < 4) throw new Error("dropped");
+             return real(url, init);
+           };
+           for (let i = 0; i < 4; i++) B.loadCurves();""")
+        until(lambda: js("tries.length === 4 && !B.S.signals_pending"))
+        tries = js("tries")
+        assert js("peak") == 1 and len(tries) == 4
+        gaps = [b - a for a, b in zip(tries, tries[1:], strict=False)]
+        assert all(gap >= 1000 * 2**i for i, gap in enumerate(gaps))
+        # A new state ends the retries for the old one.
+        js("""B.S.signals_pending = 1; tries.length = 0; window.fetch = async () => { tries.push(1); throw new Error("dropped"); };
+           B.loadCurves().then(() => { B.S = { ...B.S, signals_pending: undefined }; }); true""")
+        time.sleep(1.5)
+        assert js("tries.length") == 1
+        js("B.S.signals_pending = 1; true")
         # Once the stream is back, its greeting is enough to finish.
         js("window.fetch = real; connect(); true")
         until(lambda: js("!B.S.signals_pending"))

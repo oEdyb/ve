@@ -224,7 +224,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
     )
 
 
-def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False) -> Path:
+def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False, curves: CurveWorker | None = None) -> Path:
     target = play_cache.artifact(root, snap.key, storyboard=storyboard)
     with _inside(root):
         t = _compile(root, snap)
@@ -233,7 +233,7 @@ def _ensure(root: Path, snap: Snapshot, *, storyboard: bool = False) -> Path:
             if cached:
                 play_cache.touch(target)
         if not cached:
-            with play_cache.publish(root, target) as out:
+            with curves.paused() if curves else contextlib.nullcontext(), play_cache.publish(root, target) as out:
                 if storyboard:
                     with Image.open(inspect.storyboard(t, out.parent / "frames")) as im:
                         im.convert("RGB").save(out, "JPEG", quality=85)
@@ -490,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         root = self.stage.root
         expected = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("fp", [None])[0]
         snap = load_snapshot(root, *self._selection(), expected)
-        _ensure(root, snap)
+        _ensure(root, snap, curves=self.stage.curves)
         self._json(dict(ok=True, rev=snap.doc.rev, fp=snap.fp, key=snap.key, video_url=f"/media/preview.mp4?{snap.query()}"))
 
     def _storyboard(self) -> None:
@@ -509,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
             snap = snap or load_snapshot(root, *self._selection())
             if snap.key != key:
                 raise StageError("NOT_FOUND", "Storyboard unavailable", "Refresh /api/state", 404)
-            _ensure(root, snap, storyboard=True)
+            _ensure(root, snap, storyboard=True, curves=self.stage.curves)
         with play_cache.locked(root):
             try:
                 f = path.open("rb")
