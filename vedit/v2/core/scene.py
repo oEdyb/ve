@@ -81,7 +81,7 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
 
 
 def _needs_font_fallback(text: str) -> bool:
-    return any(ord(c) > 0x2FFF or category(c) == "So" for c in text)
+    return any(ord(c) > 0x2FFF or (not c.isascii() and category(c) in ("So", "Sm")) for c in text)
 
 
 def needs_klippt(t: CompiledTimeline) -> bool:
@@ -104,7 +104,7 @@ def text_height(lines: int, width: int, height: int) -> float:
 
 
 def compile_scene(
-    compiled: CompiledTimeline, proxy: bool = False, *, wrap: Callable[[str], list[str]] = str.splitlines
+    compiled: CompiledTimeline, proxy: bool = False, *, layout_text: Callable[[str], tuple[list[str], str]] | None = None
 ) -> dict[str, object]:
     t = compiled
     if reasons := klippt_unsupported(t):
@@ -183,8 +183,7 @@ def compile_scene(
                 cameras.append(dict(**region, mode="emphasis" if op.args[1] == "emphasis" else "fullscreen"))
             elif op.name in ("text", "hook"):
                 content = text_content(op)
-                # Leave mixed fonts and bitmap emoji to the native text layout engine.
-                lines = content.splitlines() if _needs_font_fallback(content) else wrap(content)
+                lines, family = layout_text(content) if layout_text else (content.split("\n"), "sans-serif")
                 height = text_height(len(lines), c.width, c.height)
                 annotations.append(
                     dict(
@@ -201,7 +200,7 @@ def compile_scene(
                             color="#ffffff",
                             backgroundColor="#00000000",
                             fontSizeRel=c.width / (18 * c.height),
-                            fontFamily="sans-serif",
+                            fontFamily=family,
                             fontWeight="bold",
                             fontStyle="normal",
                             textDecoration="none",

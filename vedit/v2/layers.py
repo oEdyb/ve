@@ -105,12 +105,21 @@ def _text_font(text: str) -> ImageFont.FreeTypeFont:
     return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
 
 
-def text_lines(text: str) -> list[str]:
+def scene_text(text: str) -> tuple[list[str], str]:
+    """Use the same font for the whole caption on both backends, including symbols such as arrows and checkmarks."""
+    try:
+        font = _text_font(text)
+    except (OSError, Refused, media.ToolFailed):
+        # Bitmap emoji may only exist at a fixed size. Let the native renderer lay them out.
+        return text.split("\n"), "sans-serif"
+    return text_lines(text, font), font.getname()[0] or "sans-serif"
+
+
+def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
     """Wrap where ve-render wraps: at 90% of the canvas width minus 0.2 em on each side. One em is 1/18 of the width."""
-    font = _text_font(text)
     room = (0.9 * 18 - 0.4) * 1000
     lines: list[str] = []
-    for paragraph in text.splitlines():
+    for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = ""
         for word in re.split(r"(?<=\s)(?=\S)|(?<=\w-)(?=[^\W\d])|(?<=/)(?=[^/])", paragraph):
             if line and font.getlength((line + word).rstrip()) > room:
@@ -128,7 +137,7 @@ def text_lines(text: str) -> list[str]:
 def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
     """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
     font = _text_font(text)
-    lines = text_lines(text)
+    lines = text_lines(text, font)
     size = width / 18
     step = 1.4 * size
     ascent, descent = (x / 1000 for x in font.getmetrics())

@@ -217,11 +217,12 @@ def test_fallback(worker, cpu, tmp_path, monkeypatch):
         # FFmpeg would draw an empty box for this emoji, jump to this zoom and leave the webcam out of these layouts.
         (timeline(tracks=Tracks(texts=(Op("text", ("k1", "Hi \U0001f525"), "t"),))), b"gpu"),
         (timeline(tracks=Tracks(texts=(Op("text", ("k1", "DONE ✅"), "t"),))), b"gpu"),
+        (timeline(tracks=Tracks(texts=(Op("text", ("k1", "24h → 3s"), "t"),))), b"gpu"),
         (timeline(tracks=ZOOM), b"gpu"),
         (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "fullscreen")),))), b"gpu"),
         (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "emphasis")),))), b"gpu"),
     ],
-    ids=["cuts", "text", "split", "emoji", "checkmark", "zoom", "fullscreen", "emphasis"],
+    ids=["cuts", "text", "split", "emoji", "checkmark", "arrow", "zoom", "fullscreen", "emphasis"],
 )
 def test_preview_stills_and_final_use_one_renderer(worker, cpu, tmp_path, t, drawn_by):
     assert not klippt_unsupported(t)
@@ -356,6 +357,8 @@ def test_follow_cursor(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("text", "lines"),
     [
+        ("Line one\n", ["Line one", ""]),
+        ("Line one\n\nLine three", ["Line one", "", "Line three"]),
         ("THIS TEXT GOES ON AND ON " * 4, ["THIS TEXT GOES ON AND ON"] * 4),
         ("https://example.com/hello/this/is/a/link", ["https://example.com/hello/", "this/is/a/link"]),
     ],
@@ -364,6 +367,18 @@ def test_zoom_preserves_wrapped_text(worker, tmp_path, text, lines):
     tracks = replace(ZOOM, texts=(Op("text", ("k1", text), "t"),))
     render(timeline("youtube", tracks=tracks), tmp_path / "out.mp4")
     annotation = worker.requests[-1]["scene"]["annotations"][0]
-    assert annotation["text"]["content"].splitlines() == lines
+    assert annotation["text"]["content"].split("\n") == lines
     assert annotation["h"] >= len(lines) * 1.4 * 1920 / (18 * 1080)
     assert annotation["y"] + annotation["h"] == pytest.approx(1)
+
+
+def test_checkmark_uses_the_installed_caption_font(worker, tmp_path, monkeypatch):
+    from vedit.v2 import layers
+
+    font = SimpleNamespace(getname=lambda: ("Caption Symbols", "Bold"), getlength=lambda text: 5000)
+    monkeypatch.setattr(layers, "_text_font", lambda text: font)
+    tracks = Tracks(texts=(Op("text", ("k1", "DONE ✅"), "t"),))
+    render(timeline(tracks=tracks), tmp_path / "out.mp4")
+    text = worker.requests[-1]["scene"]["annotations"][0]["text"]
+    assert text["fontFamily"] == "Caption Symbols"
+    assert text["content"] == "DONE ✅"
