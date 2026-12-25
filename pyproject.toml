@@ -73,7 +73,7 @@ layers = [
     "vedit.v2.audio_craft | vedit.v2.ingest | vedit.v2.signals | vedit.v2.layers | vedit.v2.klippt",
     "vedit.v2.probe",
     "vedit.v2.play_cache",
-    "vedit.v2.cache | vedit.v2.store",
+    "vedit.v2.cache | vedit.v2.store | vedit.v2.mp4_index",
     "vedit.v2.core | vedit.media",
     "vedit.gpu",
 ]
