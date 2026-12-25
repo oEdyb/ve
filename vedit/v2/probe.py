@@ -2,6 +2,7 @@ import math
 from fractions import Fraction
 from functools import cache, lru_cache
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
@@ -50,10 +51,11 @@ class Window(msgspec.Struct):
     format: Start
 
 
-def probe(path: Path) -> Info:
-    return msgspec.json.decode(
-        media.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]).stdout, type=Info
-    )
+def probe(path: Path | BinaryIO) -> Info:
+    """An open input is probed from its descriptor, even if its name is replaced."""
+    args = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json"]
+    result = media.run([*args, path]) if isinstance(path, Path) else media.run([*args, "/dev/fd/0"], stdin=path.fileno())
+    return msgspec.json.decode(result.stdout, type=Info)
 
 
 # Codecs and picture formats whose NVDEC frames give the same pictures through ve's filters as FFmpeg's own decoder's.

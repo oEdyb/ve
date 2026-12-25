@@ -306,12 +306,14 @@ def _pcm_stamp(stat: os.stat_result) -> tuple[int, ...]:
 @lru_cache(maxsize=256)
 def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) -> bool:
     """FFmpeg may discover compressed frames even under an ordinary PCM header."""
-    # FFprobe reopens the input. Reject a swap, including a symlink switched away
-    # and back, before caching a codec under the original header's identity.
-    before = _input_stamp(path)
-    streams = probe(path).streams
-    if before is None or before != _input_stamp(path) or _pcm_stamp(path.stat()) != stamp:
-        raise OSError("Audio input changed during codec detection")
+    # A parent directory can be swapped and restored without touching the file.
+    # Give FFprobe a descriptor for the same recording whose header we checked.
+    with path.open("rb") as wav:
+        if _pcm_stamp(os.fstat(wav.fileno())) != stamp:
+            raise OSError("Audio input changed before codec detection")
+        streams = probe(wav).streams
+        if _pcm_stamp(os.fstat(wav.fileno())) != stamp or _pcm_stamp(path.stat()) != stamp:
+            raise OSError("Audio input changed during codec detection")
     return len(streams) == 1 and streams[0].codec_type == "audio" and streams[0].codec_name == "pcm_s16le"
 
 
