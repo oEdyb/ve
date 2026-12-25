@@ -22,6 +22,7 @@ from .schema import (
     ReviewSpan,
     Section,
     SourceTrack,
+    Tracks,
     VersionPatch,
     parse_pin,
     transition,
@@ -554,6 +555,79 @@ def _keeps(doc: ProjectDoc, ops: Sequence[Op], ns: str, *, replaying: bool = Fal
     return replace(doc, cuts=tuple(cuts), next_id=doc.next_id if ns else num, counters={**doc.counters, prefix: num}), added
 
 
+def _split(
+    doc: ProjectDoc, cut: CutItem, a: tuple[str, ...], right_id: str, words: dict[str, list[WordTiming]] | None, allow_unresolved: bool
+) -> tuple[CutItem, CutItem]:
+    src = doc.sources[cut.source]
+    fps = src.fps_num / src.fps_den or doc.canvas.fps
+    if any(source_name(pin) != cut.source for pin in a[1:]):
+        raise Refused("Wrong skip source", "ve show cuts")
+    try:
+        bounds = [
+            round(seconds(pin, cut.source, words or {}, fps, end) * fps)
+            for pin, end in ((cut.start, False), (a[1], True), (a[2], False), (cut.end, True))
+        ]
+        if not bounds[0] < bounds[1] < bounds[2] < bounds[3]:
+            raise Refused("Skip must be strictly inside the cut", "ve show cuts")
+    except (KeyError, IndexError) as exc:
+        # Stored branch patches were validated at write time, before replay without transcripts.
+        if words is not None or not allow_unresolved:
+            raise Refused("Unresolved skip pin", "ve show words") from exc
+    return replace(cut, end=a[1], audio_trail_s=0.0), replace(cut, id=right_id, start=a[2], audio_lead_s=0.0)
+
+
+def _extend_sections(doc: ProjectDoc, ends: dict[str, str]) -> tuple[Section, ...]:
+    def extend(span: str) -> str:
+        if span in ends:
+            return f"{span}-{ends[span]}"
+        if (m := CUT_RANGE.fullmatch(span)) and m[2] in ends:
+            return f"{m[1]}-{ends[m[2]]}"
+        return span
+
+    return tuple(replace(x, spans=tuple(map(extend, x.spans))) for x in doc.sections)
+
+
+def _batch_skips(doc: ProjectDoc, ops: Sequence[Op], words: dict[str, list[WordTiming]] | None) -> ProjectDoc | None:
+    """Split an unadorned main timeline in order, materializing cuts and sections once."""
+    if len(ops) < 2 or not all(op.name == "skip" and len(op.args) == 3 for op in ops) or doc.tracks != Tracks():
+        return None
+    cuts = {c.id: c for c in doc.cuts}
+    if len(cuts) != len(doc.cuts) or doc.next_id < 0:
+        return None
+    num = doc.next_id
+    following: dict[str, str] = {}
+    splits: list[tuple[str, str]] = []
+    for op in ops:
+        key = op.args[0]
+        if not re.fullmatch(r"k\d+", key) or any("=" in arg for arg in op.args):
+            return None
+        if key not in cuts:
+            raise Refused("Unknown cut", "ve show cuts")
+        while f"k{num}" in cuts:
+            num += 1
+        right = f"k{num}"
+        num += 1
+        cut = cuts[key]
+        cuts[key], cuts[right] = _split(doc, replace(cut, by=op.by or cut.by), op.args, right, words, False)
+        if key in following:
+            following[right] = following[key]
+        following[key] = right
+        splits.append((key, right))
+
+    ordered: list[CutItem] = []
+    for cut in doc.cuts:
+        key = cut.id
+        ordered.append(cuts[key])
+        while key in following:
+            key = following[key]
+            ordered.append(cuts[key])
+    # Only the first split moves an original endpoint. Follow later splits of its right half.
+    ends: dict[str, str] = {}
+    for key, right in reversed(splits):
+        ends[key] = ends.get(right, right)
+    return replace(doc, cuts=tuple(ordered), sections=_extend_sections(doc, ends), next_id=num, counters={**doc.counters, "k": num})
+
+
 def _apply(
     doc: ProjectDoc,
     op: Op,
@@ -744,33 +818,10 @@ def _apply(
         return replace(item, args=(f"{left}-{right_pin}", *rest))
 
     if name == "skip":
-        src = doc.sources[cut.source]
-        fps = src.fps_num / src.fps_den or doc.canvas.fps
-        if any(source_name(pin) != cut.source for pin in a[1:]):
-            raise Refused("Wrong skip source", "ve show cuts")
-        try:
-            bounds = [
-                round(seconds(pin, cut.source, words or {}, fps, end) * fps)
-                for pin, end in ((cut.start, False), (a[1], True), (a[2], False), (cut.end, True))
-            ]
-            if not bounds[0] < bounds[1] < bounds[2] < bounds[3]:
-                raise Refused("Skip must be strictly inside the cut", "ve show cuts")
-        except (KeyError, IndexError) as exc:
-            # Stored branch patches were validated at write time, before replay without transcripts.
-            if words is not None or not (ns or replaying):
-                raise Refused("Unresolved skip pin", "ve show words") from exc
         num = next_cut_number()
-        right = replace(cut, id=f"{ns}k{num}", start=a[2], audio_lead_s=0.0)
-        cuts[index:index] = [replace(cut, end=a[1], audio_trail_s=0.0), right]
-
-        def extend(span: str) -> str:
-            if span == key:
-                return f"{key}-{right.id}"
-            if (m := CUT_RANGE.fullmatch(span)) and m[2] == key:
-                return f"{m[1]}-{right.id}"
-            return span
-
-        sections = tuple(replace(x, spans=tuple(map(extend, x.spans))) for x in doc.sections)
+        left, right = _split(doc, cut, a, f"{ns}k{num}", words, bool(ns or replaying))
+        cuts[index:index] = [left, right]
+        sections = _extend_sections(doc, {key: right.id})
         updated = replace(
             doc, sections=sections, cuts=tuple(cuts), next_id=doc.next_id if ns else num + 1, counters={**doc.counters, ns + "k": num + 1}
         )
@@ -893,10 +944,12 @@ def apply_batch(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
 ) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
     current = _remove_tracks(doc, ops)
-    if current is None:
-        current, changes, recorded = _apply_ordered(doc, ops, namespace, words)
-    else:
+    if current is not None:
         changes, recorded = ["remove"] * len(ops), tuple(ops)
+    elif not namespace and (current := _batch_skips(doc, ops, words)) is not None:
+        changes, recorded = ["skip"] * len(ops), tuple(ops)
+    else:
+        current, changes, recorded = _apply_ordered(doc, ops, namespace, words)
     if current == doc:
         return doc, [], recorded
     return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes, recorded
