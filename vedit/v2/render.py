@@ -299,16 +299,25 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+def _pcm_stamp(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 @lru_cache(maxsize=256)
 def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) -> bool:
     """FFmpeg may discover compressed frames even under an ordinary PCM header."""
+    # FFprobe reopens the input. Reject a swap, including a symlink switched away
+    # and back, before caching a codec under the original header's identity.
+    before = _input_stamp(path)
     streams = probe(path).streams
+    if before is None or before != _input_stamp(path) or _pcm_stamp(path.stat()) != stamp:
+        raise OSError("Audio input changed during codec detection")
     return len(streams) == 1 and streams[0].codec_type == "audio" and streams[0].codec_name == "pcm_s16le"
 
 
 def _seekable_pcm(path: Path, end: int) -> bool:
     """Accept only a single native PCM format and a complete, final data chunk."""
-    if path.suffix.lower() != ".wav" or not path.is_file():
+    if _ffmpeg_url(str(path)) or path.suffix.lower() != ".wav" or not path.is_file():
         return False
     try:
         with path.open("rb") as wav:
@@ -328,7 +337,7 @@ def _seekable_pcm(path: Path, end: int) -> bool:
                 tag, count = struct.unpack("<4sI", wav.read(8))
             if tag != b"data" or count % align or count < end * align or wav.tell() + count != size:
                 return False
-            stamp = (stat.st_dev, stat.st_ino, size, stat.st_mtime_ns, stat.st_ctime_ns)
+            stamp = _pcm_stamp(stat)
         return _pcm_codec(path.absolute(), stamp, _executable("ffprobe"))
     except media.ToolStopped:
         raise
@@ -1071,9 +1080,13 @@ def _self_contained(stream: BinaryIO) -> bool:
     )
 
 
+def _ffmpeg_url(path: str) -> bool:
+    # FFmpeg opens mic.wav for file:mic.wav, not a local file literally named file:mic.wav.
+    return ":" in path.partition("/")[0]
+
+
 def _file_state(path: str) -> tuple[int, ...] | None:
-    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
-    if ":" in path.partition("/")[0] or not Path(path).is_file():
+    if _ffmpeg_url(path) or not Path(path).is_file():
         return None
     links = [x for s in _links(Path(path)) for x in (s.st_ino, s.st_ctime_ns)]
     with Path(path).open("rb") as stream:
@@ -1096,7 +1109,7 @@ PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text",
 def _absolute(path: str) -> str:
     # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
     # A name that FFmpeg reads as a URL stays as it is, and _file_state refuses it.
-    return path if ":" in path.partition("/")[0] else str(Path.cwd() / path)
+    return path if _ffmpeg_url(path) else str(Path.cwd() / path)
 
 
 def _located(plan: PlannedAudio) -> PlannedAudio:
