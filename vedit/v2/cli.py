@@ -6,6 +6,7 @@ import sys
 import threading
 from argparse import Namespace
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
@@ -261,12 +262,16 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
 def dispatch(args: Namespace) -> dict[str, object]:
     root = args.project.resolve()
     with contextlib.ExitStack() as stack:
+        # Renders and their final check exclude each other. Always take this before the edit lock.
+        if args.verb == "render" or (args.verb == "check" and args.final):
+            stack.enter_context(locked(root, "render.lock"))
+        editing = stack.enter_context(contextlib.ExitStack())
         if args.verb in ("init", "do", "undo", "run", "render", "export", "check"):
-            stack.enter_context(locked(root))
+            editing.enter_context(locked(root))
         # Init inputs are caller-relative. Stored layer paths are project-relative.
         if args.verb != "init" and root.is_dir():
             stack.enter_context(contextlib.chdir(root))
-        return execute(args, root)
+        return execute(args, root, editing.close)
 
 
 def _select_comment(root: Path, args: Namespace, cid: str) -> Comment:
@@ -320,7 +325,22 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
     return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
 
 
-def execute(args: Namespace, root: Path) -> dict[str, object]:
+def _input_stamps(doc: ProjectDoc, root: Path, out: Path) -> dict[Path, tuple[int, int] | None]:
+    names = {a.path for a in doc.assets.values()} | (play_cache.asset_refs(doc) - doc.assets.keys())
+    for s in doc.sources.values():
+        names.update((s.media, s.path + ".cursor.json"))
+    stamps: dict[Path, tuple[int, int] | None] = {}
+    # A layer may be the previous output. Replacing it is this render's own doing.
+    for path in {(root / name).resolve() for name in names} - {out.resolve()}:
+        try:
+            stat = path.stat()
+            stamps[path] = stat.st_size, stat.st_mtime_ns
+        except OSError:
+            stamps[path] = None
+    return stamps
+
+
+def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[str, object]:
     verb = args.verb
     if verb == "init":
         return initialize(args)
@@ -486,22 +506,30 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     if otio:
         atomic(out, to_otio(t, t.findings))
     else:
-        render(
-            t,
-            out,
-            getattr(args, "proxy", False),
-            getattr(args, "codec", "h264"),
-            getattr(args, "backend", "auto"),
-            start=start,
-            end=end,
-            project_dir=root,
-            on_chunks=lambda counts: result.update(chunks=counts),
-        )
+        # Encode the loaded snapshot without blocking edits. If a file it reads was replaced
+        # meanwhile, render once more with edits held off so no output mixes two versions.
+        inputs = _input_stamps(t.doc, root, out)
+        unlock()
+        for guard in (contextlib.nullcontext(), locked(root)):
+            with guard:
+                render(
+                    t,
+                    out,
+                    getattr(args, "proxy", False),
+                    getattr(args, "codec", "h264"),
+                    getattr(args, "backend", "auto"),
+                    start=start,
+                    end=end,
+                    project_dir=root,
+                    on_chunks=lambda counts: result.update(chunks=counts),
+                )
+            if _input_stamps(t.doc, root, out) == inputs:
+                break
         if start is not None and end is not None:
             result.update(span=[start, end], duration_s=(end - start) / t.fps)
         elif verb == "render":
             atomic(root / ".ve/last_render.json", dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy))
-    return success(doc, result, args.alt)
+    return success(doc, result, args.alt, compiled=t)
 
 
 def _terminate(signum: int, _frame: object) -> None:

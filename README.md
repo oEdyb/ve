@@ -100,6 +100,8 @@ ve do "merge hook-a hook-b"
 ve undo --by opus
 ```
 
+Edits land while `ve render` encodes. It renders the revision it started with and reports that `rev`. `ve check --final` rejects the file if the project has moved on. Renders of one project run one at a time.
+
 ## Configuration
 
 | Env var | Purpose |
