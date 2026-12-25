@@ -27,7 +27,7 @@ def animate(path: Path, out: Path, w: int, h: int, dur: float, fps: float, conte
         + path.read_bytes()
     )
     total = max(1, math.ceil(dur * fps - 1e-9))
-    runs: list[tuple[str, int]] = []
+    names: set[str] = set()
     with chrome(folder, w, h) as client:
         bootstrap = (
             "window.__veContext="
@@ -48,44 +48,15 @@ def animate(path: Path, out: Path, w: int, h: int, dur: float, fps: float, conte
             client.call("Runtime.evaluate", expression=f"{SEEK}({i},{fps},{dur})", awaitPromise=True)
             data = base64.b64decode(client.call("Page.captureScreenshot", format="png", fromSurface=True)["data"])
             name = hashlib.sha256(data).hexdigest() + ".png"
-            if runs and runs[-1][0] == name:
-                runs[-1] = (name, runs[-1][1] + 1)
-            else:
-                runs.append((name, 1))
-                if not (folder / name).exists():
-                    (folder / name).write_bytes(data)
-    # Give each still the output time base. Repeat the last file to anchor its end.
-    manifest = folder / "frames.ffconcat"
-    manifest.write_text(
-        "ffconcat version 1.0\n"
-        + "".join(f"file '{name}'\noption framerate {fps}\nduration {n / fps:.9f}\n" for name, n in runs)
-        + f"file '{runs[-1][0]}'\noption framerate {fps}\n"
-    )
+            if name not in names:
+                names.add(name)
+                (folder / name).write_bytes(data)
+            # One entry per output frame. Holding a still inside a filter loses frames when Chrome switches between RGB and RGBA.
+            (folder / f"{i:06d}.png").symlink_to(name)
+    # Run inside the folder: the image2 pattern would read a % in its path.
     media.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            manifest,
-            "-vf",
-            f"fps={fps}",
-            "-frames:v",
-            str(total),
-            "-fps_mode",
-            "cfr",
-            "-r",
-            str(fps),
-            "-c:v",
-            "png",
-            "-pix_fmt",
-            "rgba",
-            out,
-        ],
+        ["ffmpeg", "-v", "error", "-f", "image2", "-framerate", str(fps), "-i", "%06d.png", "-c:v", "png", "-pix_fmt", "rgba", out.name],
         timeout=300,
+        cwd=folder,
     )
-    return dict(unique_frames=len({name for name, _ in runs}), total_frames=total)
+    return dict(unique_frames=len(names), total_frames=total)
