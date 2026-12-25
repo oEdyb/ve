@@ -217,3 +217,63 @@ def test_ripple_diff():
         dict(start_s=0, end_s=1, kind="cut", side="both"),
         dict(start_s=1, end_s=2, kind="cut", side="both"),
     ]
+
+
+def test_stage_log_reuses_only_unchanged_pairs(ve, tmp_path, monkeypatch):
+    ve("init", "a")
+    ve("do", "text k1 hi")
+    ve("do", "zoom k1 2")
+    folder = tmp_path / ".ve/history"
+    compared = []
+    original = store.diff_docs
+
+    def record(a, b, alt):
+        compared.append(b.rev)
+        return original(a, b, alt)
+
+    monkeypatch.setattr(store, "diff_docs", record)
+    with play.create_server(tmp_path) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+
+        def page():
+            with urlopen(server.url + "api/log", timeout=3) as response:
+                return json.load(response)["entries"]
+
+        try:
+            first = page()
+            assert [e["rev"] for e in first] == [3, 2, 1]
+            compared.clear()
+            ve("do", "text k1 bye")
+            assert page()[1:] == first
+            assert compared == [4]
+            path = folder / "r2.json"
+            saved = path.read_bytes()
+            path.write_bytes(b"!" * len(saved))
+            broken = page()
+            assert [e["rev"] for e in broken if "error" in e] == [3, 2]
+            path.write_bytes(saved)
+            assert page()[1:] == first
+            path.unlink()
+            gap = page()
+            assert gap[1]["parent_rev"] == 1
+            assert gap[1]["changes"] == {"texts": "+1", "zooms": "+1"}
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_stage_log_checks_changed_headers_past_page(ve, tmp_path):
+    ve("init", "a")
+    ve("do", "text k1 hi")
+    ve("do", "zoom k1 2")
+    cache = store.HistoryCache()
+    assert store.history(tmp_path, limit=1, cache=cache)["total"] == 3
+    assert store.history(tmp_path, limit=3, cache=cache) == store.history(tmp_path, limit=3)
+    assert store.history(tmp_path, before=3, cache=cache) == store.history(tmp_path, before=3)
+    assert store.history(tmp_path, by="absent", cache=cache)["total"] == 0
+    assert store.history(tmp_path, limit=1, cache=cache)["total"] == 3
+    path = tmp_path / ".ve/history/r1.json"
+    path.write_bytes(b'{"rev":1,"extra":' + b"[" * 2000 + b"]" * 2000 + b"}")
+    with pytest.raises(RecursionError):
+        store.history(tmp_path, limit=1, cache=cache)
