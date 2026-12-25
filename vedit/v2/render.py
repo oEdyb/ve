@@ -303,6 +303,7 @@ def _mix(
 
 MIX_SPANS = 16
 MIX_TIMEOUT = 7200
+MIX_GRACE = 60
 STREAM = Path("pipe:0")
 
 
@@ -375,23 +376,36 @@ def _streamed(windows: _Windows | None) -> Generator[int | None]:
         return
     read, write = os.pipe()
     failed: list[BaseException] = []
+    owner = media.Owner()
 
     def feed() -> None:
         try:
-            windows.write(write)
+            with owner.owns():
+                windows.write(write)
         except BaseException as error:
             failed.append(error)
         finally:
             os.close(write)
 
     thread = threading.Thread(target=feed, name="audio-windows", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        os.close(read)
+        os.close(write)
+        raise
     try:
         yield read
+    except BaseException:
+        owner.cancel()
+        raise
     finally:
-        # Closing our end ends a window still writing to a reader that has gone, so the join cannot hang.
+        # Closing our end stops a window that is still writing. One that hangs instead has no reader left to wait for.
         os.close(read)
-        thread.join()
+        thread.join(MIX_GRACE)
+        if thread.is_alive():
+            owner.cancel()
+            thread.join()
     if failed:
         # The reader saw the stream end early and padded it with silence. Never keep that output.
         raise failed[0]

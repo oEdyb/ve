@@ -1,5 +1,6 @@
 """A long program is mixed in windows. Every sample must match the single graph that a short program still uses."""
 
+import os
 import threading
 import wave
 from itertools import pairwise
@@ -198,6 +199,56 @@ def test_a_failed_run_fails_the_render_without_hanging(take, tmp_path, monkeypat
         renderer.render(compile_timeline(take, {}), tmp_path / "out.wav", backend="ffmpeg", project_dir=tmp_path)
     assert not (tmp_path / "out.wav").exists()
     assert threading.active_count() == before
+
+
+class Stalled:
+    """Stands in for windows whose FFmpeg never writes and never notices that its reader has gone."""
+
+    def __init__(self):
+        self.started = threading.Event()
+
+    def write(self, out):
+        self.started.set()
+        media.run(["sleep", "600"], stdout=out)
+
+
+@pytest.mark.parametrize("error", [media.ToolFailed, KeyboardInterrupt])
+def test_a_stalled_window_is_killed_when_the_reader_fails(monkeypatch, error):
+    monkeypatch.setattr(renderer, "MIX_GRACE", 500)
+    windows = Stalled()
+    before = threading.active_count()
+    # The test hangs here if the window is waited for.
+    with pytest.raises(error), renderer._streamed(windows):
+        assert windows.started.wait(30)
+        raise error
+    assert threading.active_count() == before
+
+
+def test_a_window_that_outlives_its_reader_fails_the_mix(monkeypatch):
+    monkeypatch.setattr(renderer, "MIX_GRACE", 0.1)
+    windows = Stalled()
+    with pytest.raises(media.ToolFailed), renderer._streamed(windows):
+        assert windows.started.wait(30)
+
+
+def test_no_pipe_leaks_when_the_thread_cannot_start(monkeypatch):
+    pipes = []
+    pipe = os.pipe
+
+    def recorded_pipe():
+        pipes.append(pipe())
+        return pipes[-1]
+
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(renderer.os, "pipe", recorded_pipe)
+    monkeypatch.setattr(renderer.threading.Thread, "start", refuse)
+    with pytest.raises(RuntimeError), renderer._streamed(Stalled()):
+        pass
+    for end in pipes[0]:
+        with pytest.raises(OSError):
+            os.fstat(end)
 
 
 @pytest.mark.parametrize("spans", [1, 2, 4, 7])
