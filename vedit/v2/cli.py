@@ -33,7 +33,7 @@ from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import grid, probe
-from .render import keep_sources, render
+from .render import input_stamps, keep_sources, render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
@@ -331,19 +331,6 @@ def _stamp(path: Path) -> tuple[int, int]:
     return stat.st_size, stat.st_mtime_ns
 
 
-def _input_stamps(doc: ProjectDoc, root: Path) -> dict[Path, tuple[int, int] | None]:
-    names = {a.path for a in doc.assets.values()} | (play_cache.asset_refs(doc) - doc.assets.keys())
-    for s in doc.sources.values():
-        names.update((s.media, s.path + ".cursor.json"))
-    stamps: dict[Path, tuple[int, int] | None] = {}
-    for path in {root / name for name in names}:
-        try:
-            stamps[path] = _stamp(path)
-        except OSError:
-            stamps[path] = None
-    return stamps
-
-
 def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[str, object]:
     verb = args.verb
     if verb == "init":
@@ -517,7 +504,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
     else:
         # Encode the loaded snapshot without blocking edits. Publish it only if every file it read is unchanged.
         keep_sources(t, out)
-        inputs = _input_stamps(t.doc, root)
+        inputs = input_stamps(t)
         unlock()
         tmp = out.with_name(f"{uuid4()}{out.suffix}")
         failure: Exception | None = None
@@ -537,7 +524,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             except Exception as e:
                 # A half-written input can surface as an encoder failure.
                 failure = e
-            if _input_stamps(t.doc, root) != inputs:
+            if input_stamps(t) != inputs:
                 raise Refused("An input changed while rendering", shlex.join(["ve", *sys.argv[1:]])) from failure
             if failure:
                 raise failure

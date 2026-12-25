@@ -11,7 +11,7 @@ import msgspec
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
-from . import klippt
+from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
@@ -471,6 +471,24 @@ def _stamp(path: str) -> tuple[int, int]:
     return stat.st_size, stat.st_mtime_ns
 
 
+def input_stamps(t: CompiledTimeline) -> dict[str, tuple[int, ...] | None]:
+    """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
+    doc = t.doc
+    names = {doc.assets[name].path if name in doc.assets else name for name in play_cache.asset_refs(doc)}
+    names.update(a.path for a in doc.assets.values() if a.kind == "alpha")
+    names.update(s.media for s in doc.sources.values())
+    if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
+        names.update(s.path + ".cursor.json" for s in doc.sources.values())
+    stamps: dict[str, tuple[int, ...] | None] = {}
+    for name in names:
+        try:
+            stat = Path(name).stat()
+            stamps[name] = stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        except OSError:
+            stamps[name] = None
+    return stamps
+
+
 def _identity(src: SourceTrack) -> tuple[object, ...]:
     return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
 
@@ -579,13 +597,14 @@ def _chunks(
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
     with listing.open("w") as stream:
         for i, shot in enumerate(shots):
+            inputs = input_stamps(t)
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
             if not cache.reusable(key, path):
                 fresh = folder / "chunk.mp4"
                 _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
                 # Never file a picture under the key of an input it was not made from.
-                if _chunk_key(t, shot, proxy, codec, encoder) != key:
+                if input_stamps(t) != inputs:
                     raise Refused("An input changed while rendering", "Render again")
                 path.parent.mkdir(exist_ok=True)
                 fresh.replace(path)

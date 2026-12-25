@@ -248,6 +248,40 @@ def test_swapped_layer_never_enters_cache(ve, project, monkeypatch, badge, old_r
     assert md5(project / "render.mp4") == quiet
 
 
+def test_layer_swapped_and_restored_never_enters_cache(ve, project, monkeypatch, badge):
+    """The layer is back with its original bytes and modification time before the chunk is checked."""
+    red = project / "badge.png"
+    original, stat = red.read_bytes(), red.stat()
+    quiet = md5(ve(*RENDER, "--out", "quiet.mp4")["data"]["path"])
+    ve("cache", "gc", "--max-gb", "0")
+    span = renderer._span
+
+    def swap(*args, **kwargs):
+        badge()
+        try:
+            return span(*args, **kwargs)
+        finally:
+            red.write_bytes(original)
+            os.utime(red, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_span", swap)
+        refused(ve, project, *RENDER)
+    assert not list((project / ".ve/cache/chunks").glob("*.mp4"))
+    ve(*RENDER)
+    assert md5(project / "render.mp4") == quiet
+
+
+def test_unused_files_may_change(ve, project, during):
+    source = next(iter(json.loads((project / "ve.json").read_text())["sources"].values()))["path"]
+
+    def hook(_):
+        (project / f"{source}.cursor.json").write_text("[]")
+
+    during(hook)
+    assert ve(*RENDER)["ok"]
+
+
 def test_broken_input_is_named(ve, project, monkeypatch, badge):
     span = renderer._span
 
