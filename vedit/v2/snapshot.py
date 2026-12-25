@@ -45,6 +45,7 @@ class Snapshot(NamedTuple):
     alt: str | None
     fp: str
     key: str
+    native_available: bool
 
     def query(self) -> str:
         return urlencode({"key": self.key, "rev": self.doc.rev, "alt": self.alt or "main"})
@@ -68,7 +69,7 @@ def load_snapshot(root: Path, alt: str | None, rev: int | None, expected: str | 
     doc = msgspec.json.decode(raw, type=ProjectDoc)
     if rev is not None and doc.rev != rev:
         raise Refused(f"History revision mismatch for r{rev}", "Restore the original history file")
-    return Snapshot(doc, alt, fp, play_cache.render_key(doc, alt, root))
+    return Snapshot(doc, alt, fp, *play_cache.render_identity(doc, alt, root))
 
 
 def comment_snapshot(

@@ -17,7 +17,7 @@ from vedit.v2.store import load
 JSON = {"Content-Type": "application/json"}
 
 
-def fake_render(t, out, *, proxy):
+def fake_render(t, out, *, proxy, backend):
     assert proxy and out.parent.parent.name == "tmp"
     out.write_bytes(str(t.frames).encode())
     return out
@@ -231,9 +231,9 @@ def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypa
     (project / "ve.json").write_bytes(msgspec.json.encode(doc))
     path = project / "a.mp4.cursor.json"
     path.write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
     key = play_cache.render_key(doc, root=project)
     target = play_cache.artifact(project, key)
-    monkeypatch.setattr(render, "auto_klippt", lambda t: False)
     monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
     read = Path.read_bytes
     attempts = 0
@@ -271,11 +271,11 @@ def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project
 
     started, finish, rendered = threading.Event(), threading.Event(), []
 
-    def slow_render(t, out, *, proxy):
+    def slow_render(t, out, *, proxy, backend):
         rendered.append(t.frames)
         started.set()
         assert finish.wait(30)
-        return fake_render(t, out, proxy=proxy)
+        return fake_render(t, out, proxy=proxy, backend=backend)
 
     def edit(n):
         doc = json.loads((project / "ve.json").read_text())
@@ -305,3 +305,74 @@ def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project
     assert first[0][0] == 200
     assert second[0][0] == 409 and json.loads(second[0][2])["code"] == "STALE_TARGET"
     assert len(rendered) == 1
+
+
+def test_stage_rechecks_native_renderer_for_zoom(project, monkeypatch):
+    monkeypatch.setattr(play, "render", fake_render)
+    doc = load(project)
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    plain = play_cache.render_key(doc, root=project)
+    zoom = Op("zoom", ("1s", "2", "dur=2s"), "z1")
+    changed = replace(doc, tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(changed))
+    fallback = play.ensure_preview(project)[0]
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    assert play_cache.render_key(doc, root=project) == plain
+    assert not play.stage_state(project)["video_ready"]
+    assert play.ensure_preview(project)[0] != fallback
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    assert play.ensure_preview(project)[0] == fallback
+
+
+def test_stage_retries_native_after_fallback(server, project, monkeypatch):
+    from PIL import Image
+
+    from vedit.v2 import render
+    from vedit.v2.core.schema import BackendUnavailable
+
+    doc = load(project, 1)
+    zoom = Op("zoom", ("k1", "2"))
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="c0@0.3s"),), tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    healthy = False
+
+    def worker(scene, out, **kw):
+        if not healthy:
+            raise BackendUnavailable("worker busy", "try again")
+        if out.suffix == ".png":
+            Image.new("RGB", (160, 90), "blue").save(out)
+        else:
+            out.write_bytes(b"native")
+
+    monkeypatch.setattr(render.klippt, "render", worker)
+    monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
+    board = "/media/storyboard.jpg"
+    status, _, body = request(server, "POST", "/api/render", JSON)
+    assert status == 200
+    fallback = json.loads(body)
+    assert request(server, "GET", fallback["video_url"])[2][4:8] == b"ftyp"
+    first = request(server, "GET", board)
+    assert first[0] == 200
+    healthy = True
+    assert not play.stage_state(project)["video_ready"]
+    assert play.ensure_preview(project)[0].read_bytes() == b"native"
+    assert request(server, "GET", fallback["video_url"])[2][4:8] == b"ftyp"
+    second = request(server, "GET", board)
+    assert second[0] == 200 and first[2] != second[2]
+
+
+def test_native_disappears_after_stage_snapshot(project, monkeypatch):
+    from vedit.v2 import render
+
+    doc = load(project, 1)
+    zoom = Op("zoom", ("k1", "2"))
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="c0@0.3s"),), tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    snap = play.load_snapshot(project, None, None)
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    path, key = play._ensure(project, snap)
+    assert path.is_file() and key != snap.key
+    assert not play_cache.artifact(project, snap.key).exists()

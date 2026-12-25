@@ -1380,14 +1380,16 @@ $("b-note").onclick = copyNote;
 /* ---------- storyboard ---------- */
 function toggleBoard(force) {
   const board = $("board");
-  const open = force ?? !board.classList.contains("open");
+  const wasOpen = board.classList.contains("open");
+  const open = force ?? !wasOpen;
   board.classList.toggle("open", open);
   $("b-board").classList.toggle("on", open);
   const S = active.S;
   if (open && S) {
     const img = $("board-img");
     const url = S.storyboard_url;
-    if (img.dataset.url !== url) {
+    // A previous request may have shown temporary fallback frames.
+    if (!wasOpen || img.dataset.url !== url) {
       img.dataset.url = url;
       img.removeAttribute("src");
       board.querySelector(".spin").style.display = "";
@@ -1397,7 +1399,7 @@ function toggleBoard(force) {
         board.querySelector(".spin").style.display = "none";
         toast("storyboard failed");
       };
-      img.src = url;
+      img.src = url + "&request=" + Date.now();
     }
   }
 }

@@ -110,6 +110,15 @@ const answer = async (request, data, ok) => { request.reply(data, ok); await set
 const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
 
 const scenarios = {
+  async reopening_storyboard_retries_after_worker_recovery() {
+    await open(1);
+    page.B.S.storyboard_url = "/media/storyboard.jpg?key=k1";
+    ids["b-board"].onclick();
+    ids["b-board"].onclick();
+    ids["b-board"].onclick();
+    assert.equal(media.filter((u) => u.startsWith("/media/storyboard.jpg")).length, 2);
+  },
+
   async open_fetches_state_once() {
     announce(1); // the event stream opens faster than the state is computed
     await open(1);

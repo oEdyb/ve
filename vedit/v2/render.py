@@ -110,8 +110,12 @@ def keep_sources(t: CompiledTimeline, out: Path) -> None:
         raise Refused("Would overwrite source", "ve render --out new.mp4")
 
 
-def auto_klippt(t: CompiledTimeline) -> bool:
-    return needs_klippt(t) and klippt.available() is not None and not klippt_unsupported(t)
+def auto_klippt(t: CompiledTimeline, *, available: bool | None = None) -> bool:
+    if not needs_klippt(t):
+        return False
+    if available is None:
+        available = klippt.available() is not None
+    return available and not klippt_unsupported(t)
 
 
 def render(
