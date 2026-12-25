@@ -88,7 +88,7 @@ class _CursorFocus:
             try:
                 self.points = samples(path)
             except Refused:
-                self.points = []
+                return 0.5, 0.5
             self.key = key
         first = bisect_left(self.points, (start,))
         last = bisect_left(self.points, (start + duration,), lo=first)

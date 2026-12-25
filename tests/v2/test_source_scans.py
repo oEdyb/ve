@@ -148,3 +148,26 @@ def test_cursor_edit_invalidates_focus_and_chunk_even_with_restored_mtime(tmp_pa
     assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
     path.unlink()
     assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
+
+
+def test_cursor_focus_retries_after_transient_read_failure(tmp_path, monkeypatch):
+    from vedit.v2 import render
+
+    screen = SourceTrack("c0", "screen", str(tmp_path / "screen"))
+    (tmp_path / "screen.cursor.json").write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    samples = render.samples
+    attempts = 0
+
+    def read(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise render.Refused("Transient read failure", "Retry")
+        return samples(path)
+
+    monkeypatch.setattr(render, "samples", read)
+    cursor = render._CursorFocus()
+    assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
+    assert cursor.focus(screen, 0, 1) == (0.2, 0.7)
+    assert cursor.focus(screen, 0, 1) == (0.2, 0.7)
+    assert attempts == 2
