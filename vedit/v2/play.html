@@ -125,6 +125,8 @@ textarea:focus { border-color: var(--cyan); }
 
 /* ribbon */
 #l-wave { display:block; height:16px; pointer-events:none; stroke-width:1; }
+#l-wait { display: none; position: absolute; left: 4px; bottom: 0; line-height: 16px; font-family: var(--mono); font-size: 9px; color: var(--faint); pointer-events: none; }
+.pending #l-wait { display: block; }
 .pin.emphasis { transform:translateX(-50%); background:linear-gradient(90deg, transparent 38%, #34d39999 38% 62%, transparent 62%); }
 #ribbon { position: relative; border-top: 1px solid var(--line); background: var(--bg); padding: 0 14px 10px; user-select: none; }
 #lanes.blank { opacity: .25; }
@@ -234,6 +236,7 @@ textarea:focus { border-color: var(--cyan); }
       <div class="lane short" id="l-mot"><span class="name">motion</span></div>
       <div class="lane short" id="l-aud"><span class="name">audio</span></div>
       <svg id="l-wave" viewBox="0 0 1000 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div id="l-wait">analysing footage</div>
       <div id="l-dry"></div>
       <div id="head"></div>
     </div>
@@ -270,6 +273,7 @@ let active = null;       // owns sound, ribbon and comments
 let versions = ["main"];
 let log = { entries: [], head_rev: null };
 let diff = null;
+let decoded = null;      // newest curves the server has announced
 let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
 let selected = null;     // comment id
 let filter = "open";
@@ -512,7 +516,22 @@ class Pane {
     drawAll();
     loadNotes(this);
     loadDiff();
+    this.loadCurves();
     if (this === active && $("board").classList.contains("open")) toggleBoard(true);
+  }
+
+  // The server decodes missing curves after answering. Patch them into S in place: the video and playhead stay untouched.
+  async loadCurves() {
+    const S = this.S, seen = decoded;
+    if (this.curving || seen === null || !S?.signals_pending || S.signals_pending === seen) return;
+    this.curving = true;
+    const data = await api("/api/state?" + new URLSearchParams({ alt: branch(S.alt), rev: S.is_current ? "current" : S.rev }));
+    this.curving = false;
+    if (data.ok && S === this.S && snapId(S) === snapId(data)) {
+      Object.assign(S, { signals: data.signals, beats: data.beats, signals_pending: data.signals_pending });
+      if (this === active) drawRibbon();
+    }
+    if (S !== this.S || seen !== decoded) this.loadCurves();
   }
 
   // Scrubbing outruns the decoder: finish the running seek, then jump to the newest request.
@@ -769,6 +788,7 @@ const laneOf = (it) => (it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].
 function drawRibbon() {
   const S = active.S;
   lanes.classList.toggle("blank", !S);
+  lanes.classList.toggle("pending", !!S?.signals_pending);
   if (!S) return;
   const D = S.duration_s || 1, total = span();
   const { audio, motion, bucket_s } = S.signals;
@@ -1335,14 +1355,17 @@ function connect() {
   const freshNotes = (generation) => {
     for (const p of panes()) if (p.S && p.notes.generation !== generation) loadNotes(p);
   };
+  const freshCurves = (generation) => { decoded = generation; for (const p of panes()) p.loadCurves(); };
   es.onopen = () => $("dot").classList.add("on");
   es.onerror = () => $("dot").classList.remove("on");
   es.addEventListener("comments", (ev) => freshNotes(JSON.parse(ev.data).generation));
+  es.addEventListener("signals", (ev) => freshCurves(JSON.parse(ev.data).generation));
   es.addEventListener("rev", (ev) => {
-    const { fp, comments_generation } = JSON.parse(ev.data);
+    const { fp, comments_generation, signals_generation } = JSON.parse(ev.data);
     loadLog();
     for (const p of panes()) if (!p.target.rev && p.fp !== fp) p.load();
     if (comments_generation !== undefined) freshNotes(comments_generation);
+    if (signals_generation !== undefined) freshCurves(signals_generation);
   });
 }
 

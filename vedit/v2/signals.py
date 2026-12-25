@@ -1,7 +1,12 @@
 """Cache quarter-second source curves, then integrate them on the program clock."""
 
+import contextlib
 import hashlib
 import math
+import os
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 
@@ -19,6 +24,7 @@ from .store import atomic
 TILE_S = 30.0
 TILE_BUCKETS = int(TILE_S * 4)
 FLOOR = {"audio": 0.01, "motion": 2.0}
+Job = tuple[SourceTrack, str, int | None]
 
 
 def _decode(path: Path, tile: int | None, duration: float) -> list[float]:
@@ -94,7 +100,17 @@ def cached_loud_peaks(
     return []
 
 
-def _curve(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
+def _curve(
+    cache: Cache,
+    root: Path,
+    src: SourceTrack,
+    kind: str,
+    tile: int | None,
+    *,
+    missing: dict[str, Job] | None = None,
+    stop: threading.Event | None = None,
+) -> list[float] | None:
+    """Read a curve, decoding it on a cache miss. With `missing`, record the miss there instead of decoding."""
     path = root / src.media
     if not path.is_file():
         return None
@@ -105,9 +121,14 @@ def _curve(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | No
         try:
             return msgspec.json.decode(file.read_bytes(), type=list[float] | None)
         except (FileNotFoundError, msgspec.DecodeError):
+            if missing is not None:
+                missing[key] = src, kind, tile
+                return None
             try:
                 values: list[float] | None = _decode(path, tile, src.duration_s)
             except (OSError, ValueError, media.ToolFailed, TimeoutExpired):
+                if stop and stop.is_set():
+                    return None  # Shutdown killed the decoder. Caching this would mark good footage as unreadable.
                 values = None
             atomic(file, values)
             cache.register(key, "signals", file)
@@ -123,7 +144,13 @@ def _normalize(values: list[float], kind: str) -> list[float]:
     return [round(min(1.0, v / scale), 3) for v in values]
 
 
-def analyze_timeline(t: CompiledTimeline, root: Path, max_buckets: int = 240) -> Signals:
+def analyze_timeline(
+    t: CompiledTimeline,
+    root: Path,
+    max_buckets: int = 240,
+    curve: Callable[[Cache, Path, SourceTrack, str, int | None], list[float] | None] | None = None,
+) -> Signals:
+    read = curve or _curve
     if t.frames <= 0:
         return Signals(bucket_s=0.5, audio=[], motion=[])
     duration = t.frames / t.fps
@@ -159,7 +186,7 @@ def analyze_timeline(t: CompiledTimeline, root: Path, max_buckets: int = 240) ->
                 stop = min(last, base + TILE_BUCKETS) if tile is not None else last
                 key = (src.sha256 or src.media, kind, tile)
                 if key not in curves:
-                    curves[key] = _curve(cache, root, src, kind, tile)
+                    curves[key] = read(cache, root, src, kind, tile)
                 values = curves[key]
                 if values is not None:
                     seen[kind] = True
@@ -181,3 +208,113 @@ def analyze_timeline(t: CompiledTimeline, root: Path, max_buckets: int = 240) ->
         audio=_normalize(audio, "audio") if seen["audio"] else [],
         motion=_normalize(motion, "motion") if seen["motion"] else [],
     )
+
+
+def _worker_limit() -> int:
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(1, min(4, cores // 2))  # Each motion decode uses two threads.
+
+
+class CurveWorker:
+    """Decode missing curves behind the stage, each one once however many pages ask."""
+
+    def __init__(self, root: Path, stop: threading.Event) -> None:
+        self.root = root
+        self.stop = stop
+        # Bumped when a set of curves completes. Starts at the clock so a restarted server never repeats a number a page has seen.
+        self.generation = int(time.time() * 1000)
+        self.limit = _worker_limit()
+        self.lock = threading.Lock()
+        self.queue: dict[str, Job] = {}
+        self.running: dict[str, Job] = {}
+        self.waiting: list[set[str]] = []
+        self.failed: set[str] = set()  # Tried, but the result could not be stored. Retrying would loop forever.
+        self.threads: set[threading.Thread] = set()
+
+    def analyze(self, t: CompiledTimeline) -> tuple[Signals, int | None]:
+        """Return the finished signals, plus the generation they predate if more are on the way.
+
+        Levels are scaled by the 95th percentile of the whole program, so a signal with any curve missing would draw at the
+        wrong height and read as silence in the gaps. It stays empty until all its curves are in.
+        """
+        generation = self.generation
+        missing: dict[str, dict[str, Job]] = {"audio": {}, "motion": {}}
+
+        def read(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
+            found: dict[str, Job] = {}
+            values = _curve(cache, root, src, kind, tile, missing=found)
+            missing[kind].update({key: job for key, job in found.items() if key not in self.failed})
+            return values
+
+        signals = analyze_timeline(t, self.root, curve=read)
+        if not any(missing.values()):
+            return signals, None
+        self._request(missing["audio"], missing["motion"])
+        partial = Signals(
+            bucket_s=signals["bucket_s"],
+            audio=[] if missing["audio"] else signals["audio"],
+            motion=[] if missing["motion"] else signals["motion"],
+        )
+        return partial, generation
+
+    def _request(self, *groups: dict[str, Job]) -> None:
+        with self.lock:
+            wanted: dict[str, Job] = {}
+            for jobs in groups:
+                wanted.update((key, job) for key, job in jobs.items() if key not in self.running)
+                if jobs and set(jobs) not in self.waiting:
+                    self.waiting.append(set(jobs))
+            # The newest edit goes first.
+            self.queue = wanted | {key: job for key, job in self.queue.items() if key not in wanted}
+            while not self.stop.is_set() and len(self.threads) < min(self.limit, len(self.queue) + len(self.running)):
+                thread = threading.Thread(target=self._work, name="ve-curves", daemon=True)
+                self.threads.add(thread)
+                thread.start()
+
+    def _next(self) -> tuple[str, Job] | None:
+        with self.lock:
+            # An audio decode holds the whole track in memory, so only one runs at a time.
+            busy = any(kind == "audio" for _, kind, _ in self.running.values())
+            key = next((key for key, (_, kind, _) in self.queue.items() if kind != "audio" or not busy), None)
+            if key is None or self.stop.is_set():
+                self.threads.discard(threading.current_thread())
+                return None
+            self.running[key] = self.queue.pop(key)
+            return key, self.running[key]
+
+    def _work(self) -> None:
+        while item := self._next():
+            key, job = item
+            stored = self._store(job)
+            with self.lock:
+                del self.running[key]
+                if not stored:
+                    self.failed.add(key)
+                for keys in self.waiting:
+                    keys.discard(key)
+                if not all(self.waiting):
+                    self.waiting = [keys for keys in self.waiting if keys]
+                    self.generation += 1
+
+    def _store(self, job: Job) -> bool:
+        left: dict[str, Job] = {}
+        try:
+            cache = Cache(self.root)
+            with contextlib.closing(cache.db):
+                _curve(cache, self.root, *job, stop=self.stop)
+                _curve(cache, self.root, *job, missing=left)
+        except Exception:  # noqa: BLE001 - a page waits for every job to finish, whatever went wrong
+            return False
+        return not left
+
+    def close(self) -> None:
+        """Stop within seconds and take the decoders along."""
+        self.stop.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.lock:
+                live = [*self.threads]
+            if not live:
+                break
+            media.kill_all()  # Again each round: a decoder may have started just before the stop.
+            live[0].join(0.1)

@@ -32,7 +32,7 @@ from .core.timeline import CompiledTimeline, compile_timeline, resolve
 from .ingest import read_words
 from .layers import matte_for
 from .render import render
-from .signals import analyze_timeline
+from .signals import CurveWorker, analyze_timeline
 from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
 from .store import history, load
 
@@ -151,7 +151,8 @@ def _finding_time(t: CompiledTimeline, at: str) -> float | None:
         return None
 
 
-def stage_state(root: Path, alt: str | None = None, rev: int | None = None) -> dict[str, object]:
+def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curves: CurveWorker | None = None) -> dict[str, object]:
+    """Describe the stage. With `curves`, never wait for decoding: `signals_pending` marks signals still on the way."""
     root = root.resolve()
     snap = load_snapshot(root, alt, rev)
     stored = snap.doc
@@ -183,7 +184,8 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None) -> d
                 end_s=hi / fps,
             )
         )
-    tmap = timeline_map(t, signals=analyze_timeline(t, root), include_signals=True)
+    signals, pending = curves.analyze(t) if curves else (analyze_timeline(t, root), None)
+    tmap = timeline_map(t, signals=signals, include_signals=True)
     raw = cast(list[dict[str, float]], tmap["visual_droughts"])
     droughts = [dict(start_s=d["from_s"], end_s=d["to_s"], duration_s=d["duration_s"]) for d in raw]
     count = comments.open_count(root)
@@ -209,6 +211,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None) -> d
         duration_s=t.frames / fps,
         canvas=dict(width=doc.canvas.width, height=doc.canvas.height),
         signals=tmap["signals"],
+        **({} if pending is None else {"signals_pending": pending}),
         beats=tmap["beats"],
         cuts_per_min=tmap["cuts_per_min"],
         shots=shots,
@@ -276,6 +279,7 @@ class StageServer(ThreadingHTTPServer):
         self.root = root.resolve()
         self.alt = alt
         self.closing = threading.Event()
+        self.curves = CurveWorker(self.root, self.closing)
         super().__init__(("127.0.0.1", port), Handler)
 
     @property
@@ -285,6 +289,10 @@ class StageServer(ThreadingHTTPServer):
     def shutdown(self) -> None:
         self.closing.set()
         super().shutdown()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self.curves.close()
 
 
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -466,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(history(self.stage.root, limit, before, by, query.get("alt", [None])[0]))
 
     def _state(self) -> None:
-        self._json(stage_state(self.stage.root, *self._selection()))
+        self._json(stage_state(self.stage.root, *self._selection(), self.stage.curves))
 
     def _diff(self) -> None:
         root = self.stage.root
@@ -556,10 +564,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
-        root, closing = self.stage.root, self.stage.closing
+        root, closing, curves = self.stage.root, self.stage.closing, self.stage.curves
         generation = comments.book_generation(root)
+        decoded = curves.generation
         last = _stamp(root)
-        self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': last[1], 'fp': last[0], 'comments_generation': generation})}\n\n".encode())
+        hello = dict(rev=last[1], fp=last[0], comments_generation=generation, signals_generation=decoded)
+        self.wfile.write(f"event: rev\ndata: {json.dumps(hello)}\n\n".encode())
         self.wfile.flush()
         quiet = time.monotonic()
         while not closing.wait(POLL_S):
@@ -567,6 +577,11 @@ class Handler(BaseHTTPRequestHandler):
             if current != generation:
                 generation = current
                 self.wfile.write(f"event: comments\ndata: {json.dumps({'generation': generation})}\n\n".encode())
+                self.wfile.flush()
+                quiet = time.monotonic()
+            if curves.generation != decoded:
+                decoded = curves.generation
+                self.wfile.write(f"event: signals\ndata: {json.dumps({'generation': decoded})}\n\n".encode())
                 self.wfile.flush()
                 quiet = time.monotonic()
             now = _stamp(root)
