@@ -342,6 +342,43 @@ def test_replacing_ffprobe_in_a_running_process_measures_the_grid_again(tmp_path
         cache.db.close()
 
 
+def test_ffprobe_failure_keeps_the_shot_whole_and_retries(tmp_path, monkeypatch):
+    path = tmp_path / "source.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
+    src = SourceTrack("c0", "screen", str(path), width=128, height=72, duration_s=35, fps_num=5, fps_den=1)
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "35s"),))
+    t = compile_timeline(doc, {})
+    run = media.run
+    failure: list[Exception] = []
+
+    def version(args, **kwargs):
+        if list(args[:2]) == ["ffprobe", "-version"] and failure:
+            raise failure[0]
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", version)
+    renderer._ffprobe.cache_clear()
+    cache = Cache(tmp_path)
+    try:
+        for error in (media.ToolFailed("ffprobe exited 1"), FileNotFoundError("ffprobe")):
+            failure[:] = [error]
+            assert renderer._pieces(t, t.shots[0], cache) == [(0, 175)]
+        with monkeypatch.context() as m:
+            m.setattr(renderer, "_executable", lambda name: (_ for _ in ()).throw(PermissionError(name)))
+            assert renderer._pieces(t, t.shots[0], cache) == [(0, 175)]
+        # Nothing was filed, and the next render asks again.
+        assert cache.db.execute("SELECT count(*) FROM grids").fetchone() == (0,)
+        failure.clear()
+        assert renderer._pieces(t, t.shots[0], cache) == [(0, 150), (150, 175)]
+        failure[:] = [media.ToolStopped("cancelled")]
+        renderer._ffprobe.cache_clear()
+        with pytest.raises(media.ToolStopped):
+            renderer._pieces(t, t.shots[0], cache)
+    finally:
+        cache.db.close()
+        renderer._ffprobe.cache_clear()
+
+
 def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
     path = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])

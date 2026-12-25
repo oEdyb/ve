@@ -811,7 +811,17 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
         rate = Fraction(src.fps_num, src.fps_den)
         path = _opened(src.media)
         measure = partial(_even_ticks, path, rate)
-        ticks = cache.frame_grid(path, f"{rate} {_grid_rule()}", measure) if cache else measure()
+        if cache:
+            try:
+                rule = _grid_rule()
+            except media.ToolStopped:
+                raise
+            except (OSError, media.ToolFailed):
+                # Without FFprobe's identity an answer cannot be filed safely. The next render asks again.
+                return 0
+            ticks = cache.frame_grid(path, f"{rate} {rule}", measure)
+        else:
+            ticks = measure()
         if not ticks:
             return 0
         for step in (speed * rate / canvas, ticks / canvas):
