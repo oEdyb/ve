@@ -2,6 +2,8 @@
 
 import hashlib
 import math
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -97,15 +99,18 @@ def fade(n: int) -> FloatArray:
     return np.sin(np.linspace(0, np.pi / 2, n, dtype=np.float32))
 
 
-def room(src: SourceTrack, levels: FloatArray, need: int, start: float, end: float) -> FloatArray:
-    region = patch(levels, need, start, end)
-    if region is None:
-        return np.zeros((need, 2), dtype=np.float32)
-    offset, size = region
+def _decode_room(src: SourceTrack, offset: int, size: int) -> FloatArray:
     raw = media.run(
         [*FF, "-ss", str(offset / RATE), "-i", src.media, "-map", "0:a:0", "-t", str(size / RATE), *PCM, "-"], timeout=7200
     ).stdout
-    sound = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+    return np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+
+
+def room(decode: Callable[[int, int], FloatArray], levels: FloatArray, need: int, start: float, end: float) -> FloatArray:
+    region = patch(levels, need, start, end)
+    if region is None:
+        return np.zeros((need, 2), dtype=np.float32)
+    sound = decode(*region)
     if len(sound) >= need:
         return sound[:need]
     if not len(sound):
@@ -130,6 +135,16 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Appl
     seek = (lo - span.origin) * span.shot.speed / RATE
     media.run([*FF, "-ss", str(seek), "-i", src.media, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path], timeout=7200, nice=True)
     audio = np.memmap(path, dtype="<f4", mode="r+", shape=(hi - lo, 2))
+
+    # Nearby mutes often select the same quiet patch. Share only the raw
+    # recording within this splice, before looping it to each hold's length.
+    @lru_cache(maxsize=4)
+    def short_room(offset: int, size: int) -> FloatArray:
+        return _decode_room(src, offset, size)
+
+    def decode(offset: int, size: int) -> FloatArray:
+        return short_room(offset, size) if size <= RATE else _decode_room(src, offset, size)
+
     # Merge touching holds, then take the maximum of intersecting soft edges.
     regions: list[tuple[int, int, int, int]] = []
     for effect in mutes:
@@ -150,7 +165,7 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Appl
                 section = mask[i - left : j - left]
                 np.maximum(section, g, out=section)
         scale = span.shot.speed / HOP
-        tone = room(src, levels, right - left, (left - span.origin) * scale, (right - span.origin) * scale)
+        tone = room(decode, levels, right - left, (left - span.origin) * scale, (right - span.origin) * scale)
         voice = audio[left - lo : right - lo]
         gain = mask[:, None]
         voice[:] = voice * np.sqrt(1 - gain**2) + tone * gain
