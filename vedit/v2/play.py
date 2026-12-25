@@ -134,19 +134,15 @@ def _compile(root: Path, snap: Snapshot, *, check: bool = True) -> tuple[Compile
     return timeline, words
 
 
-def _finding_time(t: CompiledTimeline, at: str, words: Words) -> float | None:
+def _finding_time(t: CompiledTimeline, at: str, words: Words, pin_starts: dict[str, int]) -> float | None:
     if not at:
         return None
-    for shot in t.shots:
-        if shot.id == at:
-            return shot.start_frame / t.fps
-    for op, lo, _ in t.pins:
-        if op.id == at:
-            return lo / t.fps
+    if shot := t.shot_by_id.get(at):
+        return shot.start_frame / t.fps
+    if at in pin_starts:
+        return pin_starts[at] / t.fps
+    # resolve also handles prefixed cut IDs after removing the finding category.
     target = at.split(":", 1)[-1]
-    for shot in t.shots:
-        if shot.id == target:
-            return shot.start_frame / t.fps
     try:
         return resolve(t, target, words) / t.fps
     except (Refused, ValueError, KeyError, IndexError):
@@ -174,7 +170,9 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
         for s in t.shots
     ]
     tracks: dict[str, list[dict[str, object]]] = {field: [] for field in dict.fromkeys(FIELDS.values())}
+    pin_starts: dict[str, int] = {}
     for op, lo, hi in t.pins:
+        pin_starts.setdefault(op.id, lo)
         tracks[FIELDS[op.name]].append(
             dict(
                 id=op.id,
@@ -192,7 +190,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
     droughts = [dict(start_s=d["from_s"], end_s=d["to_s"], duration_s=d["duration_s"]) for d in raw]
     count = comments.open_count(root)
     findings = [
-        dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at, words))
+        dict(code=f.code, sev=f.sev, at=f.at, msg=f.msg, fix=f.fix, time_s=_finding_time(t, f.at, words, pin_starts))
         for f in (*t.findings, *comments.count_findings(count))
     ]
     query = snap.query()
