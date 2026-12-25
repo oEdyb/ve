@@ -200,6 +200,7 @@ def _size(t: CompiledTimeline, proxy: bool) -> tuple[int, int]:
 
 
 AddInput = Callable[[SourceTrack | Path, float, float], int]
+AddVideo = Callable[[SourceTrack, float, float], int]
 
 
 def _video_span(
@@ -211,7 +212,7 @@ def _video_span(
     rate: str,
     filters: list[str],
     add: AddInput,
-    add_video: Callable[[SourceTrack, float, float], tuple[int, str]],
+    add_video: AddVideo,
     cursor: _CursorFocus,
 ) -> None:
     parts: list[str] = []
@@ -240,14 +241,14 @@ def _video_span(
             pos = at - src.offset_s
             label = f"p{i}_{j}" if split or inset else f"v{i}"
             if src.width and pos < src.duration_s and pos + duration > 0:
-                idx, head = add_video(src, pos, duration)
+                idx = add_video(src, pos, duration)
                 fit = (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={width}:{height}"
                     if split or (inset and j)
                     else f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{height}:(ow-iw)/2:(oh-ih)/2"
                 )
                 seg_crop = _camera_crop(framing, inset) if src is cam and not split else crop if src is screen else ""
-                vf = f"[{idx}:v]{head}setpts=(PTS-STARTPTS)/{shot.speed},fps={rate},{seg_crop}{fit},setsar=1,format=yuv420p,tpad=start={max(0, round(-pos * t.fps / shot.speed))}:stop_mode=clone:stop={n}"
+                vf = f"[{idx}:v]setpts=(PTS-STARTPTS)/{shot.speed},fps={rate},{seg_crop}{fit},setsar=1,format=yuv420p,tpad=start={max(0, round(-pos * t.fps / shot.speed))}:stop_mode=clone:stop={n}"
             else:
                 vf = f"color=black:s={w}x{height}:r={rate}"
             branch = f"{vf},trim=end_frame={n},setpts=PTS-STARTPTS"
@@ -633,12 +634,15 @@ def _encode(
         count += 1
         return count - 1
 
-    def add_video(src: SourceTrack, at: float, duration: float) -> tuple[int, str]:
-        """Add a picture input, and the filter that gives the frames the CPU decoder would. NVDEC hands over NV12 or P010."""
-        pix_fmt = gpu_format(src.media) if nvdec else ""
-        if pix_fmt:
+    def add_video(src: SourceTrack, at: float, duration: float) -> int:
+        """Add a picture input, decoded on the GPU when its format allows.
+
+        NVDEC hands over NV12 or P010, which the filters read like the CPU's planar formats. No format filter forces them back:
+        a stream whose format changes partway would then be converted at its head, unlike on the CPU.
+        """
+        if nvdec and gpu_format(src.media):
             args.extend(["-hwaccel", "cuda"])
-        return add(src, at, duration), f"format={pix_fmt}," if pix_fmt else ""
+        return add(src, at, duration)
 
     v, audio = not audio_only, not still and not chunk
     if v:
@@ -723,6 +727,8 @@ def _encode(
 
 
 CHUNK_VERSION = 6
+# NVENC chunks before this could carry GPU-decoded frames converted at the wrong place. CPU chunk keys stay as they were.
+NVENC_VERSION = 1
 
 
 def _opened(name: str | Path) -> Path:
@@ -951,6 +957,7 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
         ops,
         layout,
         t.doc.over.get("captions"),
+        *((NVENC_VERSION,) if encoder.endswith("_nvenc") else ()),
     )
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
 

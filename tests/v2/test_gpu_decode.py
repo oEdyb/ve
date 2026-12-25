@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from vedit import gpu, media
+from vedit.v2 import play_cache
 from vedit.v2 import probe as prober
 from vedit.v2 import render as renderer
 from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
@@ -59,6 +60,34 @@ def test_gpu_decode_gives_the_same_frames(tmp_path, monkeypatch, codec, pix_fmt,
         renderer._encode(t, out, 0, t.frames, True, "libx264", chunk=True, nvdec=nvdec)
         hashes.append(hashlib.sha256(out.read_bytes()).hexdigest())
     assert decoded == [False, on_gpu]
+    assert hashes[0] == hashes[1]
+
+
+@pytest.mark.skipif(not Path("/dev/nvidia0").exists() or not prober._cuda(), reason="needs NVDEC")
+@pytest.mark.parametrize("later", ["yuv420p10le", "yuv444p"])
+def test_gpu_decode_follows_a_format_change_like_the_cpu(tmp_path, later):
+    # Joined recordings can switch picture format partway. The CPU filters convert the new frames where they scale them.
+    parts = []
+    for i, (pattern, pix_fmt) in enumerate((("testsrc2", "yuv420p"), ("smptehdbars", later))):
+        parts.append(tmp_path / f"{i}.ts")
+        hevc = ["-c:v", "libx265", "-x265-params", "log-level=error:keyint=30", "-pix_fmt", pix_fmt]
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"{pattern}=s=320x180:r=30:d=2", *hevc, parts[-1]])
+    listing = tmp_path / "list.txt"
+    listing.write_text("".join(f"file {p.name}\n" for p in parts))
+    path = tmp_path / "joined.ts"
+    media.run(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", path])
+    assert prober.gpu_format(str(path)) == "yuv420p"
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", str(path), width=320, height=180, duration_s=4)},
+        cuts=(CutItem("k1", "c0", "f30", "f90"),),
+    )
+    t = compile_timeline(doc, {})
+    hashes = []
+    for nvdec in (False, True):
+        out = tmp_path / f"{nvdec}.mp4"
+        renderer._encode(t, out, 0, t.frames, True, "libx264", chunk=True, nvdec=nvdec)
+        hashes.append(hashlib.sha256(out.read_bytes()).hexdigest())
     assert hashes[0] == hashes[1]
 
 
@@ -203,3 +232,18 @@ def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
         assert attempts[0][0] == "ffprobe"
     elif stage == "decode":
         assert "-hwaccel" in attempts[0]
+
+
+def test_gpu_decode_fix_drops_old_nvenc_chunks_and_previews_only(monkeypatch):
+    # Keys from before GPU-decoded frames went into the filters unconverted, for a fixed timeline.
+    monkeypatch.setattr(renderer, "_stamp", lambda path: (1, 2))
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", "a.mp4", width=320, height=180, duration_s=3, sha256="ab")},
+        cuts=(CutItem("k1", "c0", "f0", "f20"),),
+    )
+    t = compile_timeline(doc, {})
+    key = lambda encoder: renderer._chunk_key(t, t.shots[0], True, "h264", encoder)  # noqa: E731
+    assert key("libx264") == "edba5efcb7ba9c3586f8e009a8fd719dd44a91af8ca5673efdc96c4279453cee"
+    assert key("h264_nvenc") != "ada279b0307fa256ff7703a37d8294852220a90459fee1f93226900bc33192ca"
+    assert play_cache.render_key(doc) != "f0a9ad68ef39"
