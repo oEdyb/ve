@@ -9,9 +9,11 @@ from .core.timeline import segments as segments
 from .probe import seek_before
 
 
-def _frames(path: Path, first: int, last: int, fps: float, rate: str, pad: str = "") -> tuple[int, str]:
+def _frames(t: CompiledTimeline, path: Path, first: int, last: int, rate: str, pad: str = "") -> tuple[int, str]:
     """Seek and filters that select canvas frames [first, last) of a video."""
-    seek = seek_before(path, first / fps, fps)
+    # ve run html and ve run cutout write these kinds and record their hash.
+    sha = next((a.sha256 for a in t.doc.assets.values() if a.kind in ("plate_video", "alpha") and Path(a.path) == path), "")
+    seek = seek_before(path, first / t.fps, last / t.fps, t.fps, sha)
     if not seek:
         return 0, f"fps={rate},{pad}trim=start_frame={first}:end_frame={last}"
     # Restore absolute timestamps, so fps rounds exactly as it does without a seek, on fractional rates too.
@@ -30,7 +32,7 @@ def plate_input(
     last = cue + round(min(stop, hi) - lo)
     seek, timing = 0, ""
     if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
-        seek, timing = _frames(path, first, last, t.fps, rate, "tpad=stop_mode=clone:stop=-1,")
+        seek, timing = _frames(t, path, first, last, rate, "tpad=stop_mode=clone:stop=-1,")
         timing += ","
     attack, release = fades(options(op.args))
     if (attack or release) and not timing:
@@ -153,7 +155,7 @@ def picture(
             index += 1
         if behind:
             matte, a = matte_for(t, opts.get("matte", ""), lo, hi)
-            seek, chain = _frames(Path(matte), round(max(0, start - a)), round(min(stop, hi) - a), t.fps, rate)
+            seek, chain = _frames(t, Path(matte), round(max(0, start - a)), round(min(stop, hi) - a), rate)
             args.extend([*(["-ss", str(seek)] if seek else []), "-i", matte])
             filters.append(
                 f"[{index}:v]{chain},settb=expr=1/({rate}),setpts=N+{round(max(0, a - start))},scale={width}:{height},format=gray[alpha{i}]"
