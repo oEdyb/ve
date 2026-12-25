@@ -382,3 +382,27 @@ def test_checkmark_uses_the_installed_caption_font(worker, tmp_path, monkeypatch
     text = worker.requests[-1]["scene"]["annotations"][0]["text"]
     assert text["fontFamily"] == "Caption Symbols"
     assert text["content"] == "DONE ✅"
+
+
+def test_cross_cut_layout_retries_font_failure_and_expires_after_render(worker, tmp_path, monkeypatch):
+    from vedit.v2 import layers
+
+    calls = []
+
+    def font_for(text):
+        calls.append(text)
+        if len(calls) == 1:
+            raise OSError("font temporarily unavailable")
+        return SimpleNamespace(getname=lambda: (f"Family {len(calls)}", "Bold"), getlength=lambda s: len(s) * 4000)
+
+    monkeypatch.setattr(layers, "_text_font", font_for)
+    t = timeline(
+        tracks=Tracks(texts=(Op("text", ("f0", "one two", "to=f90"), "t"),)),
+        cuts=tuple(CutItem(f"k{i + 1}", "c0", f"{i}s", f"{i + 1}s") for i in range(3)),
+    )
+    for i, families in enumerate((["sans-serif", "Family 2", "Family 2"], ["Family 3"] * 3)):
+        render(t, tmp_path / f"{i}.png", backend="klippt")
+        annotations = worker.requests[-1]["scene"]["annotations"]
+        assert [a["text"]["fontFamily"] for a in annotations] == families
+        assert [a["text"]["content"] for a in annotations] == ["one two" if f == "sans-serif" else "one\ntwo" for f in families]
+    assert calls == ["one two"] * 3

@@ -119,14 +119,19 @@ def _text_font(text: str) -> ImageFont.FreeTypeFont:
     return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
 
 
-def scene_text(text: str) -> tuple[list[str], str]:
+def scene_text(text: str, *, layouts: dict[str, tuple[list[str], str]] | None = None) -> tuple[list[str], str]:
     """Use the same font for the whole caption on both backends, including symbols such as arrows and checkmarks."""
+    if layouts is not None and text in layouts:
+        return layouts[text]
     try:
         font = _text_font(text)
     except (OSError, Refused, media.ToolFailed):
         # Bitmap emoji may only exist at a fixed size. Let the native renderer lay them out.
         return text.split("\n"), "sans-serif"
-    return text_lines(text, font), font.getname()[0] or "sans-serif"
+    layout = text_lines(text, font), font.getname()[0] or "sans-serif"
+    if layouts is not None:
+        layouts[text] = layout
+    return layout
 
 
 def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
