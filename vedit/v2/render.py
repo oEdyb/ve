@@ -353,7 +353,9 @@ def _mix(
             # Leave a partial packet for atrim so fades see the same packet timestamps as a full decode.
             skip = (left - lo) // 4096 * 4096
         length = (hi - lo - skip) * shot.speed / RATE
-        chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
+        # A seek can leave only a few samples. FFmpeg rejects durations written in scientific notation.
+        trim = f"atrim=end_sample={hi - lo - skip}" if skip else f"atrim=duration={length}"
+        chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", trim]
         tempo = shot.speed
         while tempo < 0.5:
             chain.append("atempo=0.5")

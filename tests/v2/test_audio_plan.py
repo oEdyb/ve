@@ -175,3 +175,20 @@ def test_seek_rejects_ambiguous_wave_layout(tmp_path, damage):
     struct.pack_into("<I", data, 4, len(data) - 8)
     path.write_bytes(data)
     assert not _seekable_pcm(path, 100)
+
+
+def test_pcm_preview_with_two_samples_after_block_boundary(doc, tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "tail.wav"
+    frames = 60 * 4096 + 2
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(struct.pack("<h", 24000) * frames)
+    source = replace(doc.sources["sys"], path=str(path), duration_s=frames / 48000)
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    preview = audio_slice(t, 5.12, 5.2, tmp_path / "preview")
+    monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+    reference = audio_slice(t, 5.12, 5.2, tmp_path / "reference")
+    assert preview.read_bytes() == reference.read_bytes()
