@@ -3,10 +3,12 @@ import os
 import shutil
 from collections.abc import Callable
 from contextlib import suppress
+from errno import ELOOP
 from fractions import Fraction
 from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
+from stat import S_ISLNK
 from statistics import median
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
@@ -546,9 +548,36 @@ def _span(
 CHUNK_VERSION = 5
 
 
+def _opened(name: str | Path) -> Path:
+    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
+    return Path(str(name).removeprefix("file:"))
+
+
 def _stamp(path: str) -> tuple[int, int]:
-    stat = Path(path).stat()
+    stat = _opened(path).stat()
     return stat.st_size, stat.st_mtime_ns
+
+
+def _links(path: Path) -> list[os.stat_result]:
+    """Every link on the way to the file, parent folders included. One can be pointed elsewhere during a render and back."""
+    found: list[os.stat_result] = []
+    at, *rest = (Path.cwd() / path).parts
+    here, todo = Path(at), rest[::-1]
+    while todo:
+        # A part of ".." after a link leaves the folder the link points at, so follow the parts one at a time.
+        step = here / todo.pop()
+        stat = step.lstat()
+        if not S_ISLNK(stat.st_mode):
+            here = step.resolve() if step.name == ".." else step
+            continue
+        found.append(stat)
+        if len(found) > 40:
+            raise OSError(ELOOP, "Too many links", str(path))
+        target = step.readlink()
+        if target.is_absolute():
+            here = Path(target.anchor)
+        todo += [p for p in reversed(target.parts) if p != target.anchor]
+    return found
 
 
 def input_stamps(t: CompiledTimeline) -> Stamps:
@@ -562,13 +591,9 @@ def input_stamps(t: CompiledTimeline) -> Stamps:
         names.update(s.path + ".cursor.json" for s in doc.sources.values())
     stamps: Stamps = {}
     for name in names:
-        path = Path(name)
+        path = _opened(name)
         try:
-            stats = [path.stat()]
-            # A link can be pointed elsewhere and back, so stamp every link on the way to the file.
-            while path.is_symlink():
-                stats.append(path.lstat())
-                path = path.parent / path.readlink()
+            stats = [path.stat(), *_links(path)]
             stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
             stamps[name] = None
@@ -675,12 +700,14 @@ def _self_contained(stream: BinaryIO) -> bool:
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
-    if not Path(path).is_file():
+    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
+    if ":" in path.partition("/")[0] or not Path(path).is_file():
         return None
+    links = [x for s in _links(Path(path)) for x in (s.st_ino, s.st_ctime_ns)]
     with Path(path).open("rb") as stream:
         stat = os.fstat(stream.fileno())
         # ctime also catches a same-size replacement that kept the old mtime.
-        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, *links) if _self_contained(stream) else None
 
 
 def _code_state() -> list[tuple[str, int, int]]:
@@ -696,7 +723,7 @@ PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text",
 
 def _absolute(path: str) -> str:
     # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
-    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
+    # A name that FFmpeg reads as a URL stays as it is, and _file_state refuses it.
     return path if ":" in path.partition("/")[0] else str(Path.cwd() / path)
 
 

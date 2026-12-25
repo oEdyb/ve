@@ -559,14 +559,70 @@ def test_relative_and_absolute_sources_share_a_key(doc):
     assert key(replace(doc, sources=sources)) == key(doc)
 
 
-def test_a_relative_name_that_ffmpeg_reads_as_a_url_keeps_its_own_key(doc):
-    """FFmpeg opens mic.mp4 for file:mic.mp4, but the file of that name for its absolute path."""
+def test_a_relative_name_that_ffmpeg_reads_as_a_url_has_no_key(doc):
+    """FFmpeg opens mic.mp4 for file:mic.mp4, so stamping the file of that name would miss a change to mic.mp4."""
     Path("file:mic.mp4").write_bytes(WAV + b"other")
+    Path("file:ding.wav").write_bytes(WAV + b"other")
+
+    def has_key(doc):
+        t = compile_timeline(doc, {})
+        return renderer._audio_key(t, 0, t.frames, b"") is not None
 
     def named(path):
         return replace(doc, sources=doc.sources | {"mic": replace(doc.sources["mic"], path=path, normalized_path=None)})
 
-    assert key(named("file:mic.mp4")) != key(named(str(Path("file:mic.mp4").resolve())))
+    assert not has_key(named("file:mic.mp4"))
+    assert has_key(named(str(Path("file:mic.mp4").resolve())))
+    assert not has_key(edit(doc, "sfx 1s file:ding.wav"))
+
+
+def test_render_stamps_the_file_that_ffmpeg_opens(doc):
+    """FFmpeg opens ding.wav for file:ding.wav, also when a file is literally named file:ding.wav."""
+    Path("file:ding.wav").write_bytes(WAV + b"decoy")
+    t = compile_timeline(edit(doc, "sfx 1s file:ding.wav"), {})
+    stamps, stamp = renderer.input_stamps(t), renderer._stamp("file:ding.wav")
+    Path("file:ding.wav").write_bytes(WAV + b"another decoy")
+    assert (renderer.input_stamps(t), renderer._stamp("file:ding.wav")) == (stamps, stamp)
+    Path("ding.wav").write_bytes(WAV + b"replaced")
+    assert renderer.input_stamps(t) != stamps and renderer._stamp("file:ding.wav") != stamp
+
+
+@pytest.mark.parametrize("link", ["parent", "file", "chain"])
+def test_link_moved_during_the_mix_and_back_is_not_cached(take, monkeypatch, link):
+    """The mix hears B, then the link points at A again. The next render must hear A."""
+    for folder, pitch in (("A", 440), ("B", 880)):
+        Path(folder).mkdir()
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=f={pitch}:d=4", f"{folder}/t.wav"])
+    moving, music = {"parent": ("active", "active/t.wav"), "file": ("t.wav", "t.wav"), "chain": ("inner", "outer/t.wav")}[link]
+    if link == "chain":
+        Path("outer").symlink_to("inner")
+
+    def point(folder):
+        fresh = Path("fresh")
+        fresh.symlink_to(folder + "/t.wav" if link == "file" else folder)
+        fresh.replace(moving)
+
+    point("A")
+    doc = edit(take, f"music 0s {music} dur=1s")
+    t = compile_timeline(doc, {})
+    stamps, key = renderer.input_stamps(t), renderer._audio_key(t, 0, t.frames, b"")
+    span = renderer._span
+
+    def swapped(*args, **kwargs):
+        point("B")
+        try:
+            return span(*args, **kwargs)
+        finally:
+            point("A")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_span", swapped)
+        root = Path.cwd()
+        folder = root / "work"
+        folder.mkdir()
+        renderer._soundtrack(t, 0, t.frames, True, root, renderer.Cache(root), folder)
+    assert not entries()
+    assert renderer.input_stamps(t) != stamps and renderer._audio_key(t, 0, t.frames, b"") != key
 
 
 def test_a_soundtrack_that_cannot_be_removed_does_not_fail_the_render(take):
