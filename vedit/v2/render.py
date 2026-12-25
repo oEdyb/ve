@@ -81,6 +81,7 @@ def render(
     *,
     project_dir: Path | None = None,
     on_chunks: Callable[[dict[str, int]], None] | None = None,
+    decoder_threads: int = 0,
 ) -> Path:
     if backend == "klippt" and (reasons := klippt_unsupported(t)):
         raise BackendUnavailable(", ".join(reasons), FALLBACK)
@@ -132,7 +133,7 @@ def render(
     else:
         for encoder in _encoders(codec) if not (still or audio_only) else [""]:
             try:
-                _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir)
+                _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir, decoder_threads=decoder_threads)
                 break
             except media.ToolFailed:
                 if not encoder.endswith("_nvenc"):
@@ -379,6 +380,7 @@ def _span(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    decoder_threads: int = 0,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -449,6 +451,8 @@ def _span(
                         args += ["-x265-params", "open-gop=0"]
                 else:
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
+            if decoder_threads:
+                args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
             media.run([*args, tmp], timeout=7200, nice=True)
             if chunk:
                 video = next(v for v in probe(tmp).streams if v.codec_type == "video")
