@@ -1,5 +1,6 @@
 import sqlite3
 import time
+from contextlib import suppress
 from pathlib import Path
 from stat import S_ISREG
 
@@ -69,6 +70,19 @@ class Cache:
         except FileNotFoundError:
             return False
         return row is not None and S_ISREG(stat.st_mode) and stat.st_size == row[0]
+
+    def keep_recent(self, kind: str, count: int) -> None:
+        """Remove all but the count most recently used unpinned artifacts whose kind starts with kind."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            query = "SELECT key,path FROM artifacts WHERE substr(kind,1,?)=? AND pinned=0 ORDER BY last_used_at DESC LIMIT -1 OFFSET ?"
+            for k, p in self.db.execute(query, (len(kind), kind, count)).fetchall():
+                path = Path(p)
+                if path.resolve().is_relative_to(self.root.resolve()):
+                    # Housekeeping during a render must not fail it. An entry that cannot be removed is left for gc.
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                        self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
 
     def status(self) -> dict[str, int]:
         count, size = self.db.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM artifacts").fetchone()

@@ -4,15 +4,19 @@ import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from errno import ELOOP
 from fractions import Fraction
+from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
+from stat import S_ISLNK
 from statistics import median
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
+from msgspec.structs import replace
 
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
@@ -621,37 +625,60 @@ def _span(
 CHUNK_VERSION = 6
 
 
-def _stamp(path: str) -> tuple[int, int]:
+def _opened(name: str | Path) -> Path:
+    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
+    return Path(str(name).removeprefix("file:"))
+
+
+def _stamp(path: str | Path) -> tuple[int, int]:
     stat = Path(path).stat()
     return stat.st_size, stat.st_mtime_ns
+
+
+def _links(path: Path) -> list[os.stat_result]:
+    """Every link on the way to the file, parent folders included. One can be pointed elsewhere during a render and back."""
+    found: list[os.stat_result] = []
+    at, *rest = (Path.cwd() / path).parts
+    here, todo = Path(at), rest[::-1]
+    while todo:
+        # A part of ".." after a link leaves the folder the link points at, so follow the parts one at a time.
+        step = here / todo.pop()
+        stat = step.lstat()
+        if not S_ISLNK(stat.st_mode):
+            here = step.resolve() if step.name == ".." else step
+            continue
+        found.append(stat)
+        if len(found) > 40:
+            raise OSError(ELOOP, "Too many links", str(path))
+        target = step.readlink()
+        if target.is_absolute():
+            here = Path(target.anchor)
+        todo += [p for p in reversed(target.parts) if p != target.anchor]
+    return found
 
 
 def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
     doc = t.doc
-    names = {doc.assets[name].path if name in doc.assets else name for name in play_cache.asset_refs(doc)}
-    names.update(s.media for s in doc.sources.values())
+    paths = {_opened(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
+    paths.update(_opened(s.media) for s in doc.sources.values())
     if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
-        names.update(a.path for a in doc.assets.values() if a.kind == "alpha")
+        paths.update(_opened(a.path) for a in doc.assets.values() if a.kind == "alpha")
     if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
-        names.update(s.path + ".cursor.json" for s in doc.sources.values())
+        # ve reads these itself, under the name as written.
+        paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
     stamps: Stamps = {}
-    for name in names:
-        path = Path(name)
+    for path in paths:
         try:
-            stats = [path.stat()]
-            # A link can be pointed elsewhere and back, so stamp every link on the way to the file.
-            while path.is_symlink():
-                stats.append(path.lstat())
-                path = path.parent / path.readlink()
-            stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+            stats = [path.stat(), *_links(path)]
+            stamps[str(path)] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
-            stamps[name] = None
+            stamps[str(path)] = None
     return stamps
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder: str) -> str:
@@ -676,10 +703,10 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(_stamp(t.doc.assets[name].path if name in t.doc.assets else name))
+            stamps.append(_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_stamp(matte), origin - start))
+            stamps.append((_stamp(_opened(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
@@ -710,6 +737,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
 
 AUDIO_VERSION = 1
 AAC_RATE = ["-b:a", "192k"]
+# Each costs about 1.4 MB per minute of program. A few cover undo and A/B listening.
+SOUNDTRACKS = 4
 
 
 MPEG_AUDIO = (
@@ -729,6 +758,9 @@ MPEG_AUDIO = (
 def _self_contained(stream: BinaryIO) -> bool:
     """Recognise media that holds its own samples. A playlist can have any extension and point at files we never see."""
     head = stream.read(12)
+    if head[:1] == b"G":
+        # MPEG-TS: a sync byte every 188 bytes.
+        return all(stream.seek(n * 188) == n * 188 and stream.read(1) == b"G" for n in (1, 2))
     if head[:3] == b"ID3":
         # FFmpeg skips the tag and probes what follows, which could itself be a playlist.
         size = sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0), strict=False))
@@ -745,34 +777,66 @@ def _self_contained(stream: BinaryIO) -> bool:
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
-    if not Path(path).is_file():
+    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
+    if ":" in path.partition("/")[0] or not Path(path).is_file():
         return None
+    links = [x for s in _links(Path(path)) for x in (s.st_ino, s.st_ctime_ns)]
     with Path(path).open("rb") as stream:
         stat = os.fstat(stream.fileno())
         # ctime also catches a same-size replacement that kept the old mtime.
-        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, *links) if _self_contained(stream) else None
 
 
-def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
-    """Hash the plan the mixer reads. Whole structs, so a field added later is covered without touching this."""
-    c = t.doc.canvas
-    plans = planned_audio(t)
-    pins = [pin for pin in t.pins if pin[0].name in ("duck", "music", "sfx")]
-    names = [op.args[1] for op, _, _ in pins if op.name != "duck"]
-    paths = {n: t.doc.assets[n].path if n in t.doc.assets else n for n in names}
+def _code_state() -> list[tuple[str, int, int]]:
+    """Size and mtime of every module file. Any code change makes a new key, so no version needs bumping by hand."""
+    package = Path(__file__).parents[1]
+    return [(str(f.relative_to(package)), (s := f.stat()).st_size, s.st_mtime_ns) for f in sorted(package.rglob("*.py"))]
+
+
+# Taken at import, so a long-running ve play never files sound from its old code under a newer program's key.
+CODE = _code_state()
+PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text", "hook"})
+
+
+def _absolute(path: str) -> str:
+    # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
+    # A name that FFmpeg reads as a URL stays as it is, and _file_state refuses it.
+    return path if ":" in path.partition("/")[0] else str(Path.cwd() / path)
+
+
+def _located(plan: PlannedAudio) -> PlannedAudio:
+    src = plan.span.src
+    paths = {f: _absolute(v) for f in src.__struct_fields__ if f.endswith("path") and isinstance(v := getattr(src, f), str)}
+    return replace(plan, span=replace(plan.span, src=replace(src, **paths)))
+
+
+def _audio_key(t: CompiledTimeline, start: int, stop: int, tools: bytes) -> str | None:
+    """Hash what the mixer reads. Whole structs, and every op not known to be picture-only, so anything added later is covered."""
+    plans = [_located(p) for p in planned_audio(t)]
+    pins = [pin for pin in t.pins if pin[0].name not in PICTURE_OPS]
+    names = [op.args[1] for op, _, _ in pins if op.name in ("music", "sfx")]
+    paths = {n: _absolute(t.doc.assets[n].path if n in t.doc.assets else n) for n in names}
     try:
         files = {path: _file_state(path) for path in {*paths.values(), *(p.span.src.media for p in plans)}}
     except OSError:
         return None
     if None in files.values():
         return None  # Missing, or may read other files: mix every time and let FFmpeg report problems.
-    payload = (AUDIO_VERSION, RATE, AAC_RATE, c.fps_num, c.fps_den, start, stop, t.frames, plans, pins, paths, files)
+    # Width and height only size pictures.
+    canvas = replace(t.doc.canvas, width=0, height=0)
+    payload = (AUDIO_VERSION, CODE, tools, RATE, AAC_RATE, canvas, start, stop, t.frames, plans, pins, paths, files)
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
+
+
+def _tools() -> bytes:
+    """FFmpeg's build and numpy's version: an FFmpeg update changes the AAC bytes even when the mix is the same."""
+    return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
 def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
-    key = _audio_key(t, start, stop)
+    tools = _tools()
+    key = _audio_key(t, start, stop, tools)
     path = cache.soundtrack(key or "")
     if key and cache.reusable(key, path):
         cached = folder / "cached.m4a"
@@ -788,13 +852,14 @@ def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: P
     _span(t, master, start, stop, proxy, "", project_dir=root)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
-    if key and key == _audio_key(t, start, stop):
+    if key and key == _audio_key(t, start, stop, tools):
         path.parent.mkdir(exist_ok=True)
         entry = folder / "entry.m4a"
         entry.hardlink_to(encoded)
         entry.replace(path)
         with suppress(FileNotFoundError):
             cache.register(key, f"audio:{media.sha256(encoded)}", path)
+        cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
 
