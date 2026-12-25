@@ -1,0 +1,147 @@
+import pytest
+
+from vedit.v2 import render as renderer
+from vedit.v2.cache import Cache
+from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+
+SHOTS = 6
+
+
+@pytest.fixture
+def timeline(tmp_path):
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"source")
+    return compile_timeline(
+        ProjectDoc(
+            canvas=Canvas(160, 90),
+            sources={"c0": SourceTrack("c0", "screen", str(path), width=160, height=90, duration_s=9)},
+            cuts=tuple(CutItem(f"k{i}", "c0", f"f{i * 30}", f"f{i * 30 + 20}") for i in range(SHOTS)),
+        ),
+        {},
+    )
+
+
+@pytest.fixture
+def chunks(tmp_path, timeline, monkeypatch):
+    """Run the chunk pass with a stub encoder. Returns (rendered count, commits, the bytes this render would mux)."""
+    spans = []
+
+    def span(t, out, start, stop, *args, **kwargs):
+        spans.append(start)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"chunk %d" % start)
+
+    monkeypatch.setattr(renderer, "_span", span)
+
+    def run():
+        cache = Cache(tmp_path)
+        commits = []
+        cache.db.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
+        folder = tmp_path / f"work{len(list(tmp_path.glob('work*')))}"
+        folder.mkdir()
+        try:
+            listing, rendered = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "libx264")
+        finally:
+            cache.db.close()
+        names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
+        return rendered, len(commits), [(folder / name).read_bytes() for name in names]
+
+    run.spans = spans
+    return run
+
+
+def expected(timeline):
+    return [b"chunk %d" % s.start_frame for s in timeline.shots]
+
+
+def used(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        return dict(cache.db.execute("SELECT path,last_used_at FROM artifacts"))
+    finally:
+        cache.db.close()
+
+
+def test_reused_chunks_share_one_commit(tmp_path, timeline, chunks):
+    assert chunks() == (SHOTS, SHOTS, expected(timeline))
+    before = used(tmp_path)
+    assert chunks() == (0, 1, expected(timeline))
+    after = used(tmp_path)
+    assert before.keys() == after.keys()
+    assert min(after.values()) > max(before.values())
+
+
+def test_commits_never_exceed_one_per_shot(tmp_path, timeline, chunks):
+    chunks()
+    cache = Cache(tmp_path)
+    for shot in timeline.shots[1::2]:
+        cache.chunk(renderer._chunk_key(timeline, shot, True, "h264", "libx264")).unlink()
+    cache.db.close()
+    assert chunks() == (SHOTS // 2, SHOTS, expected(timeline))
+
+
+def test_interrupted_render_keeps_finished_chunks_and_recent_reuse(tmp_path, timeline, chunks, monkeypatch):
+    chunks()
+    stale = used(tmp_path)
+    cache = Cache(tmp_path)
+    paths = [cache.chunk(renderer._chunk_key(timeline, s, True, "h264", "libx264")) for s in timeline.shots]
+    for path in paths[2:]:
+        path.unlink()
+    cache.db.close()
+    span = renderer._span
+
+    def killed(t, out, start, *args, **kwargs):
+        if start == timeline.shots[4].start_frame:
+            # What another process can see at this moment is exactly what a SIGKILL here would leave.
+            now = used(tmp_path)
+            assert [now[str(p)] > stale[str(p)] for p in paths] == [True, True, True, True, False, False]
+            raise KeyboardInterrupt
+        span(t, out, start, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_span", killed)
+        with pytest.raises(KeyboardInterrupt):
+            chunks()
+    rendered, _, data = chunks()
+    assert (rendered, data) == (2, expected(timeline))
+
+
+def test_gc_between_lookup_and_use(tmp_path, timeline, chunks, monkeypatch):
+    chunks()
+    chunks.spans.clear()
+    reusable = Cache.reusable
+    calls = []
+
+    def raced(self, key, path):
+        hit = reusable(self, key, path)
+        calls.append(key)
+        if len(calls) == 3:
+            gc = Cache(tmp_path)
+            assert len(gc.evict_lru(0)) == SHOTS
+            gc.db.close()
+        return hit
+
+    monkeypatch.setattr(Cache, "reusable", raced)
+    rendered, _, data = chunks()
+    # Shots 1 and 2 were already linked. Shot 3 lost its file after the lookup, and 4 to 6 before it.
+    assert data == expected(timeline)
+    assert rendered == 4
+    assert chunks.spans == [s.start_frame for s in timeline.shots[2:]]
+    # Rows must never point at evicted files.
+    cache = Cache(tmp_path)
+    assert cache.verify() == [] and cache.status()["count"] == 4
+    cache.db.close()
+
+
+def test_touch_keeps_pins_and_sets_lru_order(tmp_path):
+    cache = Cache(tmp_path)
+    for key in "abc":
+        (cache.root / key).write_bytes(b"1")
+        cache.register(key, "chunk", cache.root / key, key == "c")
+    cache.touch(["a", "c", "evicted"])
+    cache.touch([])
+    assert cache.status()["count"] == 3
+    assert cache.evict_lru(2) == ["b"]
+    assert cache.evict_lru(0) == ["a"]
+    cache.db.close()

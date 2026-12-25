@@ -569,6 +569,7 @@ def _chunks(
     t: CompiledTimeline, shots: tuple[Shot, ...], cache: Cache, folder: Path, proxy: bool, codec: str, encoder: str
 ) -> tuple[Path, int]:
     rendered = 0
+    reused: list[str] = []
     listing = folder / "list.txt"
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
@@ -577,15 +578,27 @@ def _chunks(
         for i, shot in enumerate(shots):
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
-            if not cache.reusable(key, path):
-                _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
-                rendered += 1
-            cache.register(key, "chunk", path)
-            # Keep this render's files alive even if gc runs during the audio pass.
+            # The hardlink keeps this render's file alive even if gc runs before the mux. If gc got there first, render it again.
             link = folder / f"{encoder}-{i}.mp4"
-            link.hardlink_to(path)
+            try:
+                hit = cache.reusable(key, path)
+                if hit:
+                    link.hardlink_to(path)
+            except FileNotFoundError:
+                hit = False
+            if hit:
+                reused.append(key)
+            else:
+                cache.touch(reused)
+                reused.clear()
+                _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                link.hardlink_to(path)
+                # Commit each new chunk now, so a killed render keeps it.
+                cache.register(key, "chunk", path)
+                rendered += 1
             us = round(shot.end_frame * tick) - round(shot.start_frame * tick)
             stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
+    cache.touch(reused)
     return listing, rendered
 
 
