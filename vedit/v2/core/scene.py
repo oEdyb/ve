@@ -6,7 +6,7 @@ from unicodedata import category
 
 from .audio import audio_plan
 from .ops import focus, gain_db, options, text_content, zoom_ease, zoom_follow
-from .schema import BackendUnavailable
+from .schema import BackendUnavailable, Op
 from .timeline import CompiledTimeline, audio_sources, audio_window
 
 KLIPPT_LAYOUTS = {"split": "vertical-stack", "screen": "no-webcam"}
@@ -90,11 +90,14 @@ def needs_klippt(t: CompiledTimeline) -> bool:
     FFmpeg jumps to a zoom in one frame, draws no webcam for two cam modes, and draws each text with one font, so
     emoji become empty boxes and East Asian text can lose its bold.
     """
-    return any(
+    return any(prefers_native(op) for op, _, _ in t.pins)
+
+
+def prefers_native(op: Op) -> bool:
+    return (
         op.name == "zoom"
-        or (op.name == "cam" and op.args[1] in ("fullscreen", "emphasis"))
+        or (op.name == "cam" and len(op.args) > 1 and op.args[1] in ("fullscreen", "emphasis"))
         or (op.name in ("text", "hook") and _needs_font_fallback(text_content(op)))
-        for op, _, _ in t.pins
     )
 
 

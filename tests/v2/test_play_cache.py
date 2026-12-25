@@ -305,3 +305,20 @@ def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project
     assert first[0][0] == 200
     assert second[0][0] == 409 and json.loads(second[0][2])["code"] == "STALE_TARGET"
     assert len(rendered) == 1
+
+
+def test_stage_rechecks_native_renderer_for_zoom(project, monkeypatch):
+    monkeypatch.setattr(play, "render", fake_render)
+    doc = load(project)
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    plain = play_cache.render_key(doc, root=project)
+    zoom = Op("zoom", ("1s", "2", "dur=2s"), "z1")
+    changed = replace(doc, tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(changed))
+    fallback = play.ensure_preview(project)[0]
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    assert play_cache.render_key(doc, root=project) == plain
+    assert not play.stage_state(project)["video_ready"]
+    assert play.ensure_preview(project)[0] != fallback
+    monkeypatch.setenv("VE_RENDER_BIN", str(project / "missing"))
+    assert play.ensure_preview(project)[0] == fallback

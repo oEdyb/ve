@@ -14,7 +14,9 @@ from pathlib import Path
 import msgspec
 from msgspec.structs import replace
 
+from . import klippt
 from .core.ops import versioned, zoom_follow
+from .core.scene import prefers_native
 from .core.schema import ProjectDoc
 from .font_rules import caption_stamp
 
@@ -44,7 +46,12 @@ def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None
             except OSError:
                 stamps[name] = None
     fonts = (caption_stamp(effective.tracks.texts),) if effective.tracks.texts else ()
-    return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps, *fonts))).hexdigest()[:12]
+    tracks = effective.tracks
+    # Stage previews and storyboards use automatic renderer selection.
+    native = ()
+    if any(prefers_native(op) for lane in (tracks.zooms, tracks.cam_modes, tracks.texts) for op in lane):
+        native = (klippt.available() is not None,)
+    return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps, *fonts, *native))).hexdigest()[:12]
 
 
 def asset_refs(doc: ProjectDoc) -> set[str]:
