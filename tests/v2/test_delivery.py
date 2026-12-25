@@ -67,7 +67,7 @@ def test_delivery_key_tracks_linked_bytes_and_timing(tmp_path):
     audio.write_bytes(b"two")
 
     def key():
-        return renderer._delivery_key(timeline, listing, audio, b"build")
+        return renderer._delivery_key(timeline, listing, audio, b"build", {})
 
     original = key()
     assert original
@@ -163,3 +163,30 @@ def test_registration_failure_preserves_replacement(delivery, monkeypatch):
     export()
     assert out.read_bytes() == b"finished"
     assert (cache.root / "delivery/test.mp4").read_bytes() == b"other writer"
+
+
+def test_rewrite_during_mux_cannot_poison_later_exports(tmp_path, monkeypatch):
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    listing, chunk, audio, out = (tmp_path / name for name in ("list.txt", "a.mp4", "audio.m4a", "out.mp4"))
+    listing.write_text("file a.mp4\nduration 0.500000\n")
+    chunk.write_bytes(b"one")
+    audio.write_bytes(b"audio")
+    shared = tmp_path / "shared.mp4"
+    shared.hardlink_to(chunk)
+
+    def mux(args, **kwargs):
+        # A writer changes the shared inode after hashing, then restores it before FFmpeg exits.
+        if not out.exists():
+            shared.write_bytes(b"two")
+        args[-1].write_bytes(chunk.read_bytes())
+        shared.write_bytes(b"one")
+
+    monkeypatch.setattr(media, "run", mux)
+    cache = renderer.Cache(tmp_path)
+    try:
+        renderer._mux(timeline, out, listing, audio, cache, b"build")
+        assert out.read_bytes() == b"two"
+        renderer._mux(timeline, out, listing, audio, cache, b"build")
+        assert out.read_bytes() == b"one"
+    finally:
+        cache.db.close()
