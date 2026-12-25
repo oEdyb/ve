@@ -19,6 +19,10 @@ SEEK = """(async (i,fps,dur)=>{
  await Promise.all(Array.from(document.images,im=>im.decode().catch(()=>{})));
  const seek=a=>{a.pause();a.currentTime=t*1000};
  document.getAnimations().forEach(seek);
+ // SVG animations run on each SVG's own clock, which getAnimations() leaves out.
+ const svgs=()=>Array.from(document.querySelectorAll('svg'));
+ const clock=s=>{s.pauseAnimations();s.setCurrentTime(t)};
+ svgs().forEach(clock);
  // Wait for an async hook, whichever frame made its promise. A returned GSAP timeline or anime.js animation is also
  // thenable, but settles only when it ends.
  const settle=value=>Object.prototype.toString.call(value)==='[object Promise]'?value:undefined;
@@ -26,6 +30,7 @@ SEEK = """(async (i,fps,dur)=>{
  await settle(window.__veSeek?.(t));
  // Those functions can start animations. One they paused keeps the time they gave it.
  document.getAnimations().filter(a=>a.playState==='running').forEach(seek);
+ svgs().filter(s=>!s.animationsPaused()).forEach(clock);
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
 })"""
 

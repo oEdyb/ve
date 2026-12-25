@@ -280,6 +280,20 @@ def test_a_promise_from_another_frame_is_awaited(tmp_path, hook):
     assert pixels(plate) == ["ff0000ff", "00ff00ff"]
 
 
+@pytest.mark.parametrize("added", [False, True], ids=["in-page", "added-by-hook"])
+def test_svg_animations_follow_the_plate_clock(tmp_path, added):
+    # SMIL animations run on the SVG document's own clock, which getAnimations() does not list.
+    svg = "<svg width=160 height=90><rect width=16 height=90 fill=red><animate attributeName=x from=0 to=144 dur=1s fill=freeze /></rect></svg>"
+    page = tmp_path / "a.html"
+    body = f"<script>window.__veFrame=i=>{{if(!i)document.body.innerHTML='{svg}'}}</script>" if added else svg
+    page.write_text(f"<style>*{{margin:0}}</style><body>{body}")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 1, 4, dict)
+    raw = media.run(["ffmpeg", "-v", "error", "-i", plate, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
+    left = [next(x for x in range(W) if raw[(f * W * H + 45 * W + x) * 4 + 3]) for f in range(4)]
+    assert left == [0, 36, 72, 108]
+
+
 def group_is_gone(pgid):
     for _ in range(100):
         try:
