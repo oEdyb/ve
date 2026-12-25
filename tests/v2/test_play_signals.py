@@ -389,3 +389,32 @@ def test_page_ends_on_the_edit_that_landed_while_decoding(server, project, decod
         assert js("B.S.signals") == final["signals"] and js("B.S.beats") == final["beats"]
         assert not js("lanes.classList.contains('pending')")
     assert sorted(decodes.calls, key=str) == [0, None]
+
+
+def test_older_picture_gets_its_curves_when_the_newer_render_fails(server, project, decodes, tmp_path, monkeypatch):
+    renders = []
+
+    def render(_t, out, **_):
+        renders.append(out)
+        if len(renders) > 1:
+            raise RuntimeError("render failed")
+        shutil.copyfile(project / "a.mp4", out)
+
+    monkeypatch.setattr(play, "render", render)
+    folder = tmp_path / "chrome"
+    folder.mkdir()
+    with chrome(folder, 1200, 800) as page:
+
+        def js(expression):
+            return page.call("Runtime.evaluate", timeout=60, expression=expression, returnByValue=True)["result"].get("value")
+
+        page.call("Network.setBlockedURLs", urls=[])
+        page.call("Page.navigate", timeout=60, url=server.url)
+        until(lambda: js("typeof B === 'object' && !!B?.video && B.S.rev === 3 && !!B.S.signals_pending"))
+        monkeypatch.setattr("sys.argv", ["ve", "do", "drop k2"])
+        assert main() == 0
+        until(lambda: len(renders) == 2 and js("B.fp !== B.S.fp && !!B.message"), timeout=120)  # r4 failed; r3 stays up.
+        decodes.go.set()
+        until(lambda: js("!B.S.signals_pending"))
+        assert js("B.S.rev") == 3 and js("$('l-wave').querySelectorAll('path').length") == 2
+        assert js("B.S.signals") == stage_state(project, rev=3)["signals"]
