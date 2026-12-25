@@ -401,3 +401,28 @@ def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
     replacement.replace(badge)
     assert badge.stat().st_size == before.st_size
     assert preview_pixel()[2] > 200
+
+
+def test_current_stage_invalidates_changed_hashed_source(project):
+    doc = load(project)
+    assert doc.sources["c0"].sha256
+    target = play.ensure_preview(project)[0]
+    assert target.exists() and play.stage_state(project)["video_ready"]
+    source = project / doc.sources["c0"].media
+    replacement = project / "new.mp4"
+    replacement.write_bytes(source.read_bytes()[::-1])
+    os.utime(replacement, ns=(0, source.stat().st_mtime_ns))
+    replacement.replace(source)
+    assert not play.stage_state(project)["video_ready"]
+
+
+def test_file_url_overlay_stamps_the_file_ffmpeg_opens(project):
+    doc = load(project)
+    tracks = replace(doc.tracks, overlays=(Op("place", ("0s", "file:image.png")),))
+    doc = replace(doc, tracks=tracks)
+    (project / "file:image.png").write_bytes(b"decoy")
+    path = project / "image.png"
+    path.write_bytes(b"original")
+    before = play_cache.render_key(doc, root=project)
+    path.write_bytes(b"changed")
+    assert play_cache.render_key(doc, root=project) != before

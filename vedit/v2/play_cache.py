@@ -24,6 +24,11 @@ CACHE_VERSION = 8
 KEY = re.compile("[0-9a-f]{12}")
 
 
+def opened_media(name: str | Path) -> Path:
+    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
+    return Path(str(name).removeprefix("file:"))
+
+
 def file_stamp(path: Path) -> tuple[int, ...]:
     """A replacement or rewrite can preserve both size and modification time."""
     stat = path.stat()
@@ -42,9 +47,11 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
     stamps: dict[str, tuple[int, ...] | None] = {}
     if root is not None:
         paths = {asset.path for asset in effective.assets.values()}
-        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
         paths.update(asset_refs(effective) - effective.assets.keys())
-        paths.update(s.media for s in effective.sources.values() if s.normalized_path or not s.sha256)
+        paths = {str(opened_media(name)) for name in paths}
+        # Stage state for the current edit skips digest verification, even for hashed sources.
+        paths.update(s.media for s in effective.sources.values())
+        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
         if any(zoom_follow(op) == "cursor" for op in effective.tracks.zooms):
             paths.update(s.path + ".cursor.json" for s in effective.sources.values())
         for name in sorted(paths):
