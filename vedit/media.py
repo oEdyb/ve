@@ -9,9 +9,10 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 from typing import TypeVar
@@ -31,16 +32,18 @@ MAX_WORKERS = 6
 T = TypeVar("T")
 R = TypeVar("R")
 
-# Process group -> thread that started it.
-_LIVE_PGIDS: dict[int, int] = {}
+
+_LIVE_PGIDS: set[int] = set()
 _LIVE_LOCK = threading.Lock()
 
 
-def kill_all(threads: Sequence[threading.Thread] | None = None) -> None:
-    owners = None if threads is None else {t.ident for t in threads}
+def kill_all() -> None:
     with _LIVE_LOCK:
-        groups = {pid for pid, owner in _LIVE_PGIDS.items() if owners is None or owner in owners}
+        groups = _LIVE_PGIDS.copy()
+    _kill(groups)
 
+
+def _kill(groups: set[int]) -> None:
     def send(pgid: int, sig: int) -> bool:
         try:
             os.killpg(pgid, sig)
@@ -62,6 +65,32 @@ atexit.register(kill_all)
 
 class ToolFailed(Exception):
     pass
+
+
+class Owner:
+    """Tools started inside `owns()`, so they can be cancelled without touching anyone else's."""
+
+    def __init__(self) -> None:
+        self.pgids: set[int] = set()
+        self.cancelled = False
+
+    @contextmanager
+    def owns(self) -> Generator[None]:
+        token = _OWNER.set(self)
+        try:
+            yield
+        finally:
+            _OWNER.reset(token)
+
+    def cancel(self) -> None:
+        """Kill the running tools. One that is just starting sees the flag when it registers and dies there."""
+        with _LIVE_LOCK:
+            self.cancelled = True
+            groups = self.pgids.copy()
+        _kill(groups)
+
+
+_OWNER: ContextVar[Owner | None] = ContextVar("media_owner", default=None)
 
 
 def tool_env() -> dict[str, str]:
@@ -90,6 +119,7 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
+    owner = _OWNER.get()
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
@@ -106,7 +136,11 @@ def run(
     ):
         try:
             with _LIVE_LOCK:
-                _LIVE_PGIDS[proc.pid] = threading.get_ident()
+                _LIVE_PGIDS.add(proc.pid)
+                if owner:
+                    owner.pgids.add(proc.pid)
+                    if owner.cancelled:
+                        raise ToolFailed(f"{argv[0]} cancelled")
             stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -119,7 +153,9 @@ def run(
             raise
         finally:
             with _LIVE_LOCK:
-                _LIVE_PGIDS.pop(proc.pid, None)
+                _LIVE_PGIDS.discard(proc.pid)
+                if owner:
+                    owner.pgids.discard(proc.pid)
         done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
@@ -136,16 +172,18 @@ def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
 
     GPU jobs still queue in vedit.gpu, because each one goes through run().
     """
-    threads: list[threading.Thread] = []
-    with ThreadPoolExecutor(min(MAX_WORKERS, _cpus()), initializer=lambda: threads.append(threading.current_thread())) as pool:
+    tools = Owner()
+
+    def job(item: T) -> R:
+        with tools.owns():
+            return work(item)
+
+    with ThreadPoolExecutor(min(MAX_WORKERS, _cpus())) as pool:
         try:
-            return [future.result() for future in [pool.submit(work, item) for item in items]]
+            return [future.result() for future in [pool.submit(job, item) for item in items]]
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
-            # A worker may be about to start a child, so repeat until every worker has stopped.
-            while alive := [t for t in threads if t.is_alive()]:
-                kill_all(alive)
-                time.sleep(0.01)
+            tools.cancel()
             raise
 
 
