@@ -1,15 +1,19 @@
 import hashlib
 import math
 import os
-import shutil
 import struct
+import threading
+import time
 from bisect import bisect_right
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
+from errno import ELOOP
 from fractions import Fraction
 from functools import partial
+from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
+from stat import S_ISLNK
 from statistics import median
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
@@ -17,6 +21,7 @@ from uuid import uuid4
 
 import msgspec
 import numpy as np
+from msgspec.structs import replace
 
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
@@ -24,7 +29,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
-from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
+from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
@@ -307,6 +312,9 @@ def _mix(
 
 
 MIX_SPANS = 16
+MIX_TIMEOUT = 7200
+MIX_GRACE = 60
+STREAM = Path("pipe:0")
 
 
 def _doubles(spans: list[PlannedAudio]) -> bool:
@@ -317,46 +325,106 @@ def _doubles(spans: list[PlannedAudio]) -> bool:
     return any(s.sample_fmt.startswith(("dbl", "s64")) for s in streams)
 
 
+def _timed(effect: AppliedEffect, span: AudioSpan) -> bool:
+    return effect.op.name == "mute" or "enable=" in _gain_filter(effect.op, effect.start, effect.end, span.envelope[0], span.shot)
+
+
 def _edges(spans: list[PlannedAudio], first: int, last: int) -> list[int]:
     """Cut a long program into windows of about MIX_SPANS spans. A span that crosses an edge is rendered in both windows.
 
     One graph grows as spans x duration, because amix visits every input for every sample. Each input also costs a file and threads.
+    Timed gains switch per packet and mutes change the packets, so an edge never falls inside a span with either.
+    Each such span is mixed whole in one window, exactly as in one graph.
     """
     visible = [p for p in spans if p.span.window(first, last)]
     if len(visible) <= MIX_SPANS or _doubles(visible):
         return [first, last]
-    edges = [first]
-    for plan in visible[MIX_SPANS::MIX_SPANS]:
-        if edges[-1] < plan.span.start < last:
-            edges.append(plan.span.start)
+    held = [p.span.envelope for p in visible if any(_timed(e, p.span) for e in p.effects)]
+    edges, count = [first], 0
+    for plan in visible:
+        count += 1
+        edge = plan.span.envelope[0]
+        if count > MIX_SPANS and edges[-1] < edge < last and not any(lo < edge < hi for lo, hi in held):
+            edges.append(edge)
+            count = 1
     return [*edges, last]
 
 
-def _bus_pcm(spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> Path:
-    """Mix each window in span order, so every sample is the same 32-bit float sum as in one graph."""
-    out = folder / f"{label}.pcm"
-    script = folder / f"{label}.filters"
-    part = folder / f"{label}.part.pcm"
-    for first, last in pairwise(edges):
-        inputs: list[str | Path] = []
-        graph: list[str] = []
+class _Windows:
+    """FFmpeg runs that mix a bus window by window, in span order, so every sample is the same 32-bit float sum as in one graph."""
 
-        def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
-            idx = inputs.count("-i")
-            _input(inputs, src, at, length)
-            return idx
+    def __init__(self, spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> None:
+        self.jobs: list[list[str | Path]] = []
+        for i, (first, last) in enumerate(pairwise(edges)):
+            inputs: list[str | Path] = []
+            graph: list[str] = []
 
-        _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
-        script.write_text(";\n".join(graph))
-        args = [*FF, "-y", "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, part]
-        media.run(args, timeout=7200, nice=True)
-        if first == edges[0]:
-            part.replace(out)
-        else:
-            with part.open("rb") as stream, out.open("ab") as joined:
-                shutil.copyfileobj(stream, joined, 1 << 20)
-    part.unlink(missing_ok=True)
-    return out
+            def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
+                idx = inputs.count("-i")
+                _input(inputs, src, at, length)
+                return idx
+
+            _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
+            script = folder / f"{label}{i}.filters"
+            script.write_text(";\n".join(graph))
+            self.jobs.append(
+                [*FF, "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, "pipe:1"]
+            )
+
+    def write(self, out: int) -> None:
+        """Write the windows one after another to a file descriptor. The whole mix shares one time limit, as one graph did."""
+        deadline = time.monotonic() + MIX_TIMEOUT
+        for job in self.jobs:
+            media.run(job, stdout=out, timeout=max(0.001, deadline - time.monotonic()), nice=True)
+
+
+@contextmanager
+def _streamed(windows: _Windows | None) -> Generator[int | None]:
+    """Mix the windows into a pipe that the FFmpeg run inside reads, so the bus never lands on disk."""
+    if windows is None:
+        yield None
+        return
+    read, write = os.pipe()
+    failed: list[BaseException] = []
+    owner = media.Owner()
+    done = threading.Event()
+
+    def feed() -> None:
+        try:
+            with owner.owns():
+                windows.write(write)
+        except BaseException as error:
+            failed.append(error)
+        finally:
+            os.close(write)
+            done.set()
+
+    thread = threading.Thread(target=feed, name="audio-windows", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        os.close(read)
+        os.close(write)
+        raise
+    try:
+        yield read
+    except BaseException:
+        owner.cancel()
+        raise
+    finally:
+        # Closing our end stops a window that is still writing. One that hangs instead has no reader left to wait for,
+        # and an interrupt while we wait must not leave it running.
+        try:
+            os.close(read)
+            done.wait(MIX_GRACE)
+        finally:
+            # Not is_alive(): Python can report a running thread as stopped once its join is interrupted.
+            if not done.is_set():
+                owner.cancel()
+            thread.join()
+    if failed:
+        # The reader saw the stream end early and padded it with silence. Never keep that output.
+        raise failed[0]
 
 
 def _bus(
@@ -368,17 +436,22 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
-) -> None:
+) -> _Windows | None:
+    """Mix in the graph, or return the windows that stream a long mix into it."""
     edges = _edges(spans, first, last)
     if len(edges) == 2:
         _mix(spans, first, last, filters, add, folder, cache, label)
-    else:
-        idx = add(_bus_pcm(spans, edges, folder, cache, label), 0, (last - first) / RATE)
-        # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
-        filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
+        return None
+    idx = add(STREAM, 0, (last - first) / RATE)
+    # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
+    filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
+    return _Windows(spans, edges, folder, cache, label)
 
 
 def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: float) -> None:
+    if src == STREAM:
+        args.extend([*PCM, "-i", STREAM])
+        return
     if isinstance(src, Path) and src.suffix == ".pcm":
         args.extend(PCM)
     args.extend(["-ss", str(max(0, at)), "-t", str(length + 0.2), "-i", src if isinstance(src, Path) else src.media])
@@ -386,7 +459,7 @@ def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: f
 
 def _audio_master(
     t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None
-) -> int:
+) -> tuple[int, _Windows | None]:
     c = t.doc.canvas
 
     def sample(f: float) -> int:
@@ -402,14 +475,16 @@ def _audio_master(
     system = [s for s in spans if s.span.src.role == "system"]
     voices = [s for s in spans if s.span.src.role != "system"]
     if not ducks or not system or not voices:
-        _bus(spans, first, last, filters, add, folder, cache, "audio")
-        return samples
+        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio")
 
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
-    voice = _bus_pcm(voices, _edges(voices, begin, finish), folder, cache, "voice")
+    # The duck reads the whole voice, so it is written to a file, as one graph did.
+    voice = folder / "voice.pcm"
+    with voice.open("wb") as stream:
+        _Windows(voices, _edges(voices, begin, finish), folder, cache, "voice").write(stream.fileno())
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
-    _bus(system, first, last, filters, add, folder, cache, "system")
+    windows = _bus(system, first, last, filters, add, folder, cache, "system")
     vi = add(voice, 0, (finish - begin) / RATE)
     gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
@@ -421,7 +496,7 @@ def _audio_master(
             "[voice][sys_ducked]amix=inputs=2:duration=first:normalize=0[audio]",
         ]
     )
-    return samples
+    return samples, windows
 
 
 def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str) -> str:
@@ -491,7 +566,7 @@ def _span(
     with TemporaryDirectory(dir=scratch) as folder:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
-            samples = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else 0
+            samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else (0, None)
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
                 filters.append(
@@ -534,7 +609,8 @@ def _span(
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
             if decoder_threads:
                 args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
-            media.run([*args, tmp], timeout=7200, nice=True)
+            with _streamed(windows) as stdin:
+                media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
             if chunk:
                 video = next(v for v in probe(tmp).streams if v.codec_type == "video")
                 if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
@@ -550,37 +626,60 @@ def _span(
 CHUNK_VERSION = 5
 
 
-def _stamp(path: str) -> tuple[int, int]:
+def _opened(name: str | Path) -> Path:
+    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
+    return Path(str(name).removeprefix("file:"))
+
+
+def _stamp(path: str | Path) -> tuple[int, int]:
     stat = Path(path).stat()
     return stat.st_size, stat.st_mtime_ns
+
+
+def _links(path: Path) -> list[os.stat_result]:
+    """Every link on the way to the file, parent folders included. One can be pointed elsewhere during a render and back."""
+    found: list[os.stat_result] = []
+    at, *rest = (Path.cwd() / path).parts
+    here, todo = Path(at), rest[::-1]
+    while todo:
+        # A part of ".." after a link leaves the folder the link points at, so follow the parts one at a time.
+        step = here / todo.pop()
+        stat = step.lstat()
+        if not S_ISLNK(stat.st_mode):
+            here = step.resolve() if step.name == ".." else step
+            continue
+        found.append(stat)
+        if len(found) > 40:
+            raise OSError(ELOOP, "Too many links", str(path))
+        target = step.readlink()
+        if target.is_absolute():
+            here = Path(target.anchor)
+        todo += [p for p in reversed(target.parts) if p != target.anchor]
+    return found
 
 
 def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
     doc = t.doc
-    names = {doc.assets[name].path if name in doc.assets else name for name in play_cache.asset_refs(doc)}
-    names.update(s.media for s in doc.sources.values())
+    paths = {_opened(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
+    paths.update(_opened(s.media) for s in doc.sources.values())
     if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
-        names.update(a.path for a in doc.assets.values() if a.kind == "alpha")
+        paths.update(_opened(a.path) for a in doc.assets.values() if a.kind == "alpha")
     if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
-        names.update(s.path + ".cursor.json" for s in doc.sources.values())
+        # ve reads these itself, under the name as written.
+        paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
     stamps: Stamps = {}
-    for name in names:
-        path = Path(name)
+    for path in paths:
         try:
-            stats = [path.stat()]
-            # A link can be pointed elsewhere and back, so stamp every link on the way to the file.
-            while path.is_symlink():
-                stats.append(path.lstat())
-                path = path.parent / path.readlink()
-            stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+            stats = [path.stat(), *_links(path)]
+            stamps[str(path)] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
-            stamps[name] = None
+            stamps[str(path)] = None
     return stamps
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 PIECE_S = 30
@@ -680,10 +779,10 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(_stamp(t.doc.assets[name].path if name in t.doc.assets else name))
+            stamps.append(_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_stamp(matte), origin - start))
+            stamps.append((_stamp(_opened(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
@@ -715,6 +814,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
 
 AUDIO_VERSION = 1
 AAC_RATE = ["-b:a", "192k"]
+# Each costs about 1.4 MB per minute of program. A few cover undo and A/B listening.
+SOUNDTRACKS = 4
 
 
 MPEG_AUDIO = (
@@ -734,6 +835,9 @@ MPEG_AUDIO = (
 def _self_contained(stream: BinaryIO) -> bool:
     """Recognise media that holds its own samples. A playlist can have any extension and point at files we never see."""
     head = stream.read(12)
+    if head[:1] == b"G":
+        # MPEG-TS: a sync byte every 188 bytes.
+        return all(stream.seek(n * 188) == n * 188 and stream.read(1) == b"G" for n in (1, 2))
     if head[:3] == b"ID3":
         # FFmpeg skips the tag and probes what follows, which could itself be a playlist.
         size = sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0), strict=False))
@@ -750,34 +854,66 @@ def _self_contained(stream: BinaryIO) -> bool:
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
-    if not Path(path).is_file():
+    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
+    if ":" in path.partition("/")[0] or not Path(path).is_file():
         return None
+    links = [x for s in _links(Path(path)) for x in (s.st_ino, s.st_ctime_ns)]
     with Path(path).open("rb") as stream:
         stat = os.fstat(stream.fileno())
         # ctime also catches a same-size replacement that kept the old mtime.
-        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, *links) if _self_contained(stream) else None
 
 
-def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
-    """Hash the plan the mixer reads. Whole structs, so a field added later is covered without touching this."""
-    c = t.doc.canvas
-    plans = planned_audio(t)
-    pins = [pin for pin in t.pins if pin[0].name in ("duck", "music", "sfx")]
-    names = [op.args[1] for op, _, _ in pins if op.name != "duck"]
-    paths = {n: t.doc.assets[n].path if n in t.doc.assets else n for n in names}
+def _code_state() -> list[tuple[str, int, int]]:
+    """Size and mtime of every module file. Any code change makes a new key, so no version needs bumping by hand."""
+    package = Path(__file__).parents[1]
+    return [(str(f.relative_to(package)), (s := f.stat()).st_size, s.st_mtime_ns) for f in sorted(package.rglob("*.py"))]
+
+
+# Taken at import, so a long-running ve play never files sound from its old code under a newer program's key.
+CODE = _code_state()
+PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text", "hook"})
+
+
+def _absolute(path: str) -> str:
+    # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
+    # A name that FFmpeg reads as a URL stays as it is, and _file_state refuses it.
+    return path if ":" in path.partition("/")[0] else str(Path.cwd() / path)
+
+
+def _located(plan: PlannedAudio) -> PlannedAudio:
+    src = plan.span.src
+    paths = {f: _absolute(v) for f in src.__struct_fields__ if f.endswith("path") and isinstance(v := getattr(src, f), str)}
+    return replace(plan, span=replace(plan.span, src=replace(src, **paths)))
+
+
+def _audio_key(t: CompiledTimeline, start: int, stop: int, tools: bytes) -> str | None:
+    """Hash what the mixer reads. Whole structs, and every op not known to be picture-only, so anything added later is covered."""
+    plans = [_located(p) for p in planned_audio(t)]
+    pins = [pin for pin in t.pins if pin[0].name not in PICTURE_OPS]
+    names = [op.args[1] for op, _, _ in pins if op.name in ("music", "sfx")]
+    paths = {n: _absolute(t.doc.assets[n].path if n in t.doc.assets else n) for n in names}
     try:
         files = {path: _file_state(path) for path in {*paths.values(), *(p.span.src.media for p in plans)}}
     except OSError:
         return None
     if None in files.values():
         return None  # Missing, or may read other files: mix every time and let FFmpeg report problems.
-    payload = (AUDIO_VERSION, RATE, AAC_RATE, c.fps_num, c.fps_den, start, stop, t.frames, plans, pins, paths, files)
+    # Width and height only size pictures.
+    canvas = replace(t.doc.canvas, width=0, height=0)
+    payload = (AUDIO_VERSION, CODE, tools, RATE, AAC_RATE, canvas, start, stop, t.frames, plans, pins, paths, files)
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
+
+
+def _tools() -> bytes:
+    """FFmpeg's build and numpy's version: an FFmpeg update changes the AAC bytes even when the mix is the same."""
+    return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
 def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
-    key = _audio_key(t, start, stop)
+    tools = _tools()
+    key = _audio_key(t, start, stop, tools)
     path = cache.soundtrack(key or "")
     if key and cache.reusable(key, path):
         cached = folder / "cached.m4a"
@@ -793,13 +929,14 @@ def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: P
     _span(t, master, start, stop, proxy, "", project_dir=root)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
-    if key and key == _audio_key(t, start, stop):
+    if key and key == _audio_key(t, start, stop, tools):
         path.parent.mkdir(exist_ok=True)
         entry = folder / "entry.m4a"
         entry.hardlink_to(encoded)
         entry.replace(path)
         with suppress(FileNotFoundError):
             cache.register(key, f"audio:{media.sha256(encoded)}", path)
+        cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
 

@@ -6,8 +6,10 @@ from typing import TypedDict
 import msgspec
 from msgspec.structs import replace
 
+from .flow import midpoint
 from .schema import Refused
 from .timeline import CompiledTimeline, WordTiming, seconds
+from .word_windows import word_windows
 
 
 class Join(msgspec.Struct, frozen=True):
@@ -166,9 +168,10 @@ def search_unused(
     if search is not None and not query:
         raise Refused("Empty search phrase", "ve show unused --search TEXT")
     rows: list[GapRow] = []
+    window = word_windows(words, midpoint)
     for g in gaps:
         key = g.source
-        ws = [w for w in words.get(key, []) if g.start_s <= (w.start_s + w.end_s) / 2 < g.end_s]
+        ws = [w for _, w in window(key, g.start_s, g.end_s)]
         row: GapRow = {"source": key, "start_s": g.start_s, "end_s": g.end_s}
         if query:
             tokens = [(token, w.start_s) for w in ws for token in phrase_tokens(w.text)]
