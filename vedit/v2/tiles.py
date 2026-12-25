@@ -180,7 +180,8 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
             matte = Path(matte_for(t, options(op.args).get("matte", ""), lo, hi)[0])
             # Read the header even where no tile shows the cutout, so a broken matte fails as the whole render does.
             if matte not in mattes:
-                mattes[matte] = matte.is_file() and _has_video(matte)
+                # Path drops a leading ./, so FFprobe could read a matte name as a URL that FFmpeg opens literally.
+                mattes[matte] = not _ffmpeg_url(str(matte)) and matte.is_file() and _has_video(matte)
             if not mattes[matte]:
                 return None
 
