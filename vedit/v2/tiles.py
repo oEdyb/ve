@@ -16,7 +16,7 @@ from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, screen_plate, segments
 from .layers import caption, matte_for
 from .probe import probe
-from .render import ffmpeg_url, render
+from .render import _ffmpeg_url, render  # pyright: ignore[reportPrivateUsage]
 
 COUNT = 12
 PREROLL = 5
@@ -134,7 +134,7 @@ def _has_video(path: Path) -> bool:
 
 def _renders_alone(path: Path) -> bool:
     """Whether a plate shows the same picture from any start. Raises when it cannot be read, so the whole render reports it."""
-    if ffmpeg_url(str(path)):
+    if _ffmpeg_url(str(path)):
         # FFmpeg would open another input than the file read here.
         return False
     if path.suffix.lower() not in STILLS:
