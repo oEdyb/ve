@@ -28,7 +28,7 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 .tag { font-family: var(--mono); font-size: 11px; color: var(--dim); text-transform: lowercase; }
 #live { display: flex; align-items: center; gap: 6px; }
 #dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-#dot.on { background: var(--emerald); animation: pulse 2s ease-in-out infinite; }
+#dot.on { background: var(--emerald); animation: pulse 2s ease-in-out 3; /* endless would repaint an idle page */ }
 @keyframes pulse { 50% { box-shadow: 0 0 0 4px rgba(79,209,161,0.12); } }
 #versions { display: flex; gap: 4px; }
 #versions button { height: 22px; padding: 0 9px; font-family: var(--mono); font-size: 11px; border-radius: 11px; }
