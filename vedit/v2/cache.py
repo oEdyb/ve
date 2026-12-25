@@ -1,5 +1,6 @@
 import sqlite3
 import time
+from contextlib import suppress
 from pathlib import Path
 from stat import S_ISREG
 
@@ -78,8 +79,10 @@ class Cache:
             for k, p in self.db.execute(query, (len(kind), kind, count)).fetchall():
                 path = Path(p)
                 if path.resolve().is_relative_to(self.root.resolve()):
-                    path.unlink(missing_ok=True)
-                    self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
+                    # Housekeeping during a render must not fail it. An entry that cannot be removed is left for gc.
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                        self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
 
     def status(self) -> dict[str, int]:
         count, size = self.db.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM artifacts").fetchone()

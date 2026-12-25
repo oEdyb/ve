@@ -559,6 +559,26 @@ def test_relative_and_absolute_sources_share_a_key(doc):
     assert key(replace(doc, sources=sources)) == key(doc)
 
 
+def test_a_relative_name_that_ffmpeg_reads_as_a_url_keeps_its_own_key(doc):
+    """FFmpeg opens mic.mp4 for file:mic.mp4, but the file of that name for its absolute path."""
+    Path("file:mic.mp4").write_bytes(WAV + b"other")
+
+    def named(path):
+        return replace(doc, sources=doc.sources | {"mic": replace(doc.sources["mic"], path=path, normalized_path=None)})
+
+    assert key(named("file:mic.mp4")) != key(named(str(Path("file:mic.mp4").resolve())))
+
+
+def test_a_soundtrack_that_cannot_be_removed_does_not_fail_the_render(take):
+    export(take)
+    (old,) = entries()
+    old.unlink()
+    old.mkdir()
+    for gain in range(1, renderer.SOUNDTRACKS + 1):
+        export(edit(take, f"audio-fx k1 gain=-{gain}dB"))
+    assert old.is_dir()
+
+
 def test_only_recent_soundtracks_are_kept(take, mixes):
     for gain in range(renderer.SOUNDTRACKS + 2):
         export(edit(take, f"audio-fx k1 gain=-{gain}dB"))

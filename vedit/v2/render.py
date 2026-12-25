@@ -696,7 +696,8 @@ PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text",
 
 def _absolute(path: str) -> str:
     # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
-    return str(Path.cwd() / path)
+    # FFmpeg reads a relative name with a colon first, such as file:mic.wav, as a URL. It is not the file of that name.
+    return path if ":" in path.partition("/")[0] else str(Path.cwd() / path)
 
 
 def _located(plan: PlannedAudio) -> PlannedAudio:
