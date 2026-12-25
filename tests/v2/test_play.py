@@ -6,6 +6,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from vedit.v2 import play
+from vedit.v2.core.ops import WordTiming
+from vedit.v2.core.schema import Finding
 from vedit.v2.play import ensure_preview, stage_state
 
 
@@ -36,6 +39,23 @@ def test_stage_state(project):
     assert [x["id"] for x in alt["shots"]] == ["k1"] and alt["findings"] == []
     key = alt["key"]
     assert alt["storyboard_url"] == f"/media/storyboard.jpg?key={key}&rev=3&alt=alt"
+
+
+def test_finding_times_share_the_current_transcript(project, monkeypatch):
+    reads = 0
+
+    def words(doc):
+        nonlocal reads
+        reads += 1
+        return {"c0": [WordTiming(reads, reads + 0.5)]}
+
+    findings = tuple(Finding("TEST", "advisory", pin, "", "") for pin in ("c0.0", "c0.0>", "c0.1"))
+    monkeypatch.setattr(play, "read_words", words)
+    monkeypatch.setattr(play.comments, "count_findings", lambda count: findings)
+    for expected in (1, 2):
+        state = stage_state(project)
+        assert [f["time_s"] for f in state["findings"] if f["code"] == "TEST"] == [expected, expected + 0.5, None]
+        assert reads == expected
 
 
 def test_preview_cached_by_content(project):
