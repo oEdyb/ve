@@ -216,3 +216,40 @@ def test_cursor_stamps_only_for_following_version(tmp_path):
     assert key(None) == main
     path.unlink()
     assert key() == missing
+
+
+def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypatch):
+    from pathlib import Path
+
+    from vedit.v2 import render
+    from vedit.v2.core.schema import Refused
+
+    doc = load(project, 1)
+    zoom = Op("zoom", ("k1", "2", "follow=cursor"))
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="c0@0.3s"),), tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    path = project / "a.mp4.cursor.json"
+    path.write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    key = play_cache.render_key(doc, root=project)
+    target = play_cache.artifact(project, key)
+    monkeypatch.setattr(render, "auto_klippt", lambda t: False)
+    monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
+    read = Path.read_bytes
+    attempts = 0
+
+    def fail_once(file):
+        nonlocal attempts
+        if file == path:
+            attempts += 1
+            if attempts == 1:
+                raise OSError("Temporary read failure")
+        return read(file)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_once)
+    with pytest.raises(Refused, match="cursor"):
+        play.ensure_preview(project)
+    assert not target.exists()
+    assert not list((project / ".ve/cache/chunks").glob("*.mp4"))
+    assert play_cache.render_key(doc, root=project) == key
+    assert play.ensure_preview(project)[0] == target
+    assert target.is_file() and attempts == 2

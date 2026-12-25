@@ -83,11 +83,16 @@ class _CursorFocus:
 
     def focus(self, screen: SourceTrack, start: float, duration: float) -> tuple[float, float]:
         path = Path(screen.path + ".cursor.json")
-        key = (path, _input_stamp(path))
+        stamp = _input_stamp(path)
+        key = (path, stamp)
         if key != self.key:
             try:
                 self.points = samples(path)
-            except Refused:
+            except Refused as e:
+                # A temporary read error must not publish a centered chunk or preview under an unchanged key.
+                cause = e.__cause__
+                if isinstance(cause, OSError) and (stamp is not None or not isinstance(cause, FileNotFoundError)):
+                    raise Refused(f"Cannot read cursor file {path}: {cause}", "Render again") from e
                 return 0.5, 0.5
             self.key = key
         first = bisect_left(self.points, (start,))
