@@ -192,3 +192,38 @@ def test_pcm_preview_with_two_samples_after_block_boundary(doc, tmp_path, monkey
     monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: False)
     reference = audio_slice(t, 5.12, 5.2, tmp_path / "reference")
     assert preview.read_bytes() == reference.read_bytes()
+
+
+def test_encoded_audio_in_pcm_wave_keeps_decoder_history(doc, tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    # An S/PDIF recording can have an ordinary stereo PCM header. FFmpeg recognizes
+    # the AC-3 bursts in the payload even after a short lead-in of digital silence.
+    bursts = tmp_path / "audio.spdif"
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=6:seed=17", "-ac", "2", "-c:a", "ac3", "-f", "spdif", bursts]
+    )
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(8192) + bursts.read_bytes())
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    preview = audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+        reference = audio_slice(t, 3.123456, 5, tmp_path / "reference")
+    assert preview.read_bytes() == reference.read_bytes()
+    assert not renderer._seekable_pcm(path, 240000)
+
+
+@pytest.mark.parametrize("sync", ["7ffe8001", "fe7f0180", "1fffe800", "ff1f00e8"])
+def test_seek_defers_possible_dts_carriers_to_decoder(tmp_path, sync):
+    from vedit.v2.render import _seekable_pcm
+
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(262144) + bytes.fromhex(sync) + bytes(4096))
+    assert not _seekable_pcm(path, 48000)

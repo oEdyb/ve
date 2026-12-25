@@ -298,6 +298,10 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+# IEC 61937 burst preambles and 16/14-bit DTS core sync words in both byte orders.
+_ENCODED_SYNC = tuple(bytes.fromhex(word) for word in ("72f81f4e", "f8724e1f", "7ffe8001", "fe7f0180", "1fffe800", "ff1f00e8"))
+
+
 def _seekable_pcm(path: Path, end: int) -> bool:
     """Accept only a single native PCM format and a complete, final data chunk."""
     if path.suffix.lower() != ".wav" or not path.is_file():
@@ -317,7 +321,12 @@ def _seekable_pcm(path: Path, end: int) -> bool:
                 # FFmpeg normally writes encoder metadata between fmt and data.
                 wav.seek(count - 4 + count % 2, os.SEEK_CUR)
                 tag, count = struct.unpack("<4sI", wav.read(8))
-            return tag == b"data" and count % align == 0 and count >= end * align and wav.tell() + count == size
+            if tag != b"data" or count % align or count < end * align or wav.tell() + count != size:
+                return False
+            # FFmpeg can detect compressed audio inside a PCM carrier. Check the first MiB,
+            # including any lead-in silence. A coincidental match just keeps the full decode.
+            prefix = wav.read(min(count, 1 << 20))
+            return not any(sync in prefix for sync in _ENCODED_SYNC)
     except (OSError, struct.error):
         return False
 
