@@ -358,15 +358,33 @@ def test_text_is_bold():
     assert "Bold" in _text_font("A").getname()[1]
 
 
-@pytest.mark.parametrize("coverage", [b"20-7e", b"20-40 42-7e"])
-def test_caption_font_reuses_only_covered_characters(monkeypatch, tmp_path, coverage):
+@pytest.mark.parametrize(
+    ("text", "coverage", "expected"),
+    [
+        ("A first", b"20-7e", "default"),
+        ("A first", b"20-40 42-7e", "matched"),
+        ("a\u0308", b"20-7e 308", "default"),
+        ("a\u0308", b"20-7e e4", "matched"),
+        ("A Öva på nästa", b"20-7e a0-377", "default"),
+        ("A Öva på nästa", b"20-7e d6 e4-e5", "default"),
+        ("A Öva på nästa", b"20-7e", "matched"),
+        ("A Öva på nästa", b"20-40 42-7e a0-ff", "matched"),
+        ("A Öva på nästa", b"20-7e d6 e4", "matched"),
+        ("A Öva på nästa", b"20-7e a0-ff bad-range", "matched"),
+        ("A Öva på nästa", b"20-7e a0-ff ff-a0", "matched"),
+        ("A Öva på nästa", b"20-7e a0-110000", "matched"),
+        ("A Öva på nästa", b"20-7e a0-ff\nother", "matched"),
+        ("A Öva på nästa", b"20-7e a0-ff\xff", "matched"),
+    ],
+)
+def test_caption_font_reuses_only_covered_characters(monkeypatch, tmp_path, text, coverage, expected):
     from types import SimpleNamespace
 
     from vedit.v2 import font_rules, layers
 
     layers._load_font.cache_clear()
     font_rules.caption_rules.cache_clear()
-    font_rules._ascii_font.cache_clear()
+    font_rules._default_font.cache_clear()
     font_rules._font.cache_clear()
     calls = []
 
@@ -381,19 +399,18 @@ def test_caption_font_reuses_only_covered_characters(monkeypatch, tmp_path, cove
 
     monkeypatch.setattr(media, "run", match)
     monkeypatch.setattr(layers.ImageFont, "truetype", lambda path, size: path)
-    expected = "default" if coverage == b"20-7e" else "matched"
-    assert layers._text_font("A first 1") == layers._text_font("A next 2") == expected
+    assert layers._text_font(f"{text} 1") == layers._text_font(f"{text} 2") == expected
     assert layers._text_font("Next ✅") == "matched"
     assert len(calls) == (2 if expected == "default" else 4)
     assert "2705" in calls[-1]
     layers._load_font.cache_clear()
     font_rules.caption_rules.cache_clear()
-    font_rules._ascii_font.cache_clear()
+    font_rules._default_font.cache_clear()
     font_rules._font.cache_clear()
 
 
 @pytest.mark.parametrize("rules", ['<test name="charset"/>', None])
-def test_ascii_coverage_does_not_override_custom_font_rules(monkeypatch, tmp_path, rules):
+def test_caption_coverage_does_not_override_custom_font_rules(monkeypatch, tmp_path, rules):
     from types import SimpleNamespace
 
     from vedit.v2 import font_rules, layers
@@ -405,21 +422,22 @@ def test_ascii_coverage_does_not_override_custom_font_rules(monkeypatch, tmp_pat
     def match(args):
         if args == ["fc-conflist"]:
             return SimpleNamespace(stdout=f"+ {config}: No description\n".encode())
-        return SimpleNamespace(stdout=b"default\n20-7e" if args[-1] == "sans:bold" else args[-1].encode())
+        return SimpleNamespace(stdout=b"default\n20-7e a0-ff" if args[-1] == "sans:bold" else args[-1].encode())
 
     monkeypatch.setattr(media, "run", match)
     monkeypatch.setattr(layers.ImageFont, "truetype", lambda path, size: path)
     layers._load_font.cache_clear()
     font_rules.caption_rules.cache_clear()
-    font_rules._ascii_font.cache_clear()
+    font_rules._default_font.cache_clear()
     font_rules._font.cache_clear()
     try:
         assert layers._text_font("A") == "sans:bold:charset=41"
         assert layers._text_font("B") == "sans:bold:charset=42"
+        assert layers._text_font("Ö") == "sans:bold:charset=d6"
     finally:
         layers._load_font.cache_clear()
         font_rules.caption_rules.cache_clear()
-        font_rules._ascii_font.cache_clear()
+        font_rules._default_font.cache_clear()
         font_rules._font.cache_clear()
 
 
