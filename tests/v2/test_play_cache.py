@@ -378,10 +378,12 @@ def test_native_disappears_after_stage_snapshot(project, monkeypatch):
     assert not play_cache.artifact(project, snap.key).exists()
 
 
-def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
+@pytest.mark.parametrize("name", ["badge.png", "./file:badge.png"])
+def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch, name):
     from PIL import Image
 
     from vedit import media
+    from vedit.v2.render import input_stamps
 
     def preview_pixel():
         path = play.ensure_preview(project)[0]
@@ -391,8 +393,13 @@ def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
 
     badge = project / "badge.png"
     Image.new("RGB", (160, 90), "red").save(badge, compress_level=0)
-    monkeypatch.setattr(sys, "argv", ["ve", "do", "remove t1", "edge k1 end c0@0.6s", "place k1 badge.png"])
+    if name.startswith("./"):
+        # Path drops the leading ./ before FFmpeg sees the overlay. Keep a literal decoy for preflight.
+        Image.new("RGB", (160, 90), "green").save(project / name)
+    monkeypatch.setattr(sys, "argv", ["ve", "do", "remove t1", "edge k1 end c0@0.6s", f"place k1 {name}"])
     assert main() == 0
+    timeline = play._compile(project, play.load_snapshot(project, None, None))[0]
+    stamps = input_stamps(timeline)
     before = badge.stat()
     assert preview_pixel()[0] > 200
     replacement = project / "replacement.png"
@@ -401,6 +408,7 @@ def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
     replacement.replace(badge)
     assert badge.stat().st_size == before.st_size
     assert preview_pixel()[2] > 200
+    assert input_stamps(timeline) != stamps
 
 
 def test_current_stage_invalidates_changed_hashed_source(project):
