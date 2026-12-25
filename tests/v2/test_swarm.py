@@ -235,3 +235,17 @@ def test_merge_replace_and_dry_runs(ve, tmp_path):
     # Idempotent dry run does not report a phantom rev bump.
     noop = ve("do", "text k1 new", "--dry")
     assert noop["would_rev"] == doc.rev
+
+
+def test_promote_keep_run(ve, tmp_path):
+    ve("do", "version alt")
+    lines = ["keep c0@0s-c0@3s speed=2", "keep c0@0s-c0@3s", *(f"keep c0@{i}s-c0@{i + 1}s" for i in range(3, 10))]
+    data = ve("do", *lines, "keep c0@1s-c0@2s before=alt:k8", "text alt:k8 last", "--alt", "alt", "--by", "writer")
+    assert data["changes"] == ["keep"] * 9 + ["text"]
+    assert len(load(tmp_path).versions["alt"].ops) == 11
+    ve("do", "promote alt")
+    doc = load(tmp_path)
+    assert [c.id for c in doc.cuts] == [*(f"k{i}" for i in range(1, 10)), "k11", "k10"]
+    assert doc.cuts[2] == CutItem("k3", "c0", "c0@0s", "c0@3s", speed=2, by="writer")
+    assert doc.tracks.texts == (Op("text", ("k10", "last"), "t1", "writer"),)
+    assert doc.next_id == doc.counters["k"] == 12
