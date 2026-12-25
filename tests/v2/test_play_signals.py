@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -135,7 +136,7 @@ def test_curves_are_decoded_right_after_boot(server, decodes, monkeypatch):
     assert len(decodes.calls) == 2
 
 
-@pytest.mark.parametrize("how", ["timeout", "SIGTERM", "SIGKILL", "kill_all", "no ffmpeg"])
+@pytest.mark.parametrize("how", ["timeout", "SIGTERM", "SIGKILL", "kill_all", "no ffmpeg", "ffmpeg not executable"])
 def test_a_stopped_decoder_is_not_cached_as_unreadable(tmp_path, monkeypatch, how):
     """Only FFmpeg's own verdict on a file is cached. A decoder that was stopped says nothing about good footage."""
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=2", tmp_path / "a.wav"])
@@ -144,8 +145,6 @@ def test_a_stopped_decoder_is_not_cached_as_unreadable(tmp_path, monkeypatch, ho
     popen = media.subprocess.Popen
 
     def start(argv, **kwargs):
-        if how == "no ffmpeg":
-            raise FileNotFoundError("ffmpeg")
         # Reading in real time keeps the decoder busy until it is stopped.
         at = argv.index("-i")
         proc = popen([*argv[:at], "-re", *argv[at:]], **kwargs)
@@ -155,7 +154,16 @@ def test_a_stopped_decoder_is_not_cached_as_unreadable(tmp_path, monkeypatch, ho
         return proc
 
     with monkeypatch.context() as patch:
-        patch.setattr(media.subprocess, "Popen", start)
+        if "ffmpeg" in how:
+            # nice starts, finds no FFmpeg to run and exits by itself.
+            tools = tmp_path / "bin"
+            tools.mkdir()
+            (tools / "nice").symlink_to(shutil.which("nice"))
+            if how == "ffmpeg not executable":
+                (tools / "ffmpeg").touch(0o644)
+            patch.setenv("PATH", str(tools))
+        else:
+            patch.setattr(media.subprocess, "Popen", start)
         if how == "timeout":
             run = media.run
             patch.setattr(media, "run", lambda *args, **kwargs: run(*args, **{**kwargs, "timeout": 0.5}))

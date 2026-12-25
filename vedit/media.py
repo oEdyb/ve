@@ -68,11 +68,12 @@ class ToolFailed(Exception):
 
 
 class ToolStopped(ToolFailed):
-    """Someone stopped the tool. That says nothing about its input."""
+    """Someone stopped the tool, or it never started. That says nothing about its input."""
 
 
 # Ended by SIGHUP, SIGINT, SIGKILL or SIGTERM. FFmpeg handles all but SIGKILL itself and then exits with 255.
-STOPPED = frozenset({-1, -2, -9, -15, 255})
+# nice exits with 126 or 127 when it cannot start the tool.
+STOPPED = frozenset({-1, -2, -9, -15, 126, 127, 255})
 
 
 class Owner:
