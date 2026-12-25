@@ -135,13 +135,18 @@ def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
     return lines
 
 
-def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
-    """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
+def caption(text: str) -> tuple[ImageFont.FreeTypeFont, list[str]]:
+    """The font and wrapped lines drawtext gets for a caption. Raises as the FFmpeg render does when it cannot lay them out."""
     try:
         font = _text_font(text)
     except OSError as e:
         raise Refused("FFmpeg cannot load the caption font", "Use a scalable font or replace unsupported symbols") from e
-    lines = text_lines(text, font)
+    return font, text_lines(text, font)
+
+
+def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
+    """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
+    font, lines = caption(text)
     size = width / 18
     step = 1.4 * size
     ascent, descent = (x / 1000 for x in font.getmetrics())

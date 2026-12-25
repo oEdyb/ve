@@ -372,3 +372,16 @@ def test_camera_without_a_picture_between_tiles_reports_the_whole_render_error(t
         whole(t, 0, t.frames, tmp_path / "whole.png")
     with pytest.raises(media.ToolFailed):
         inspect.look_span(t, 0, 40, tmp_path / "out")
+
+
+@pytest.mark.parametrize("text", ["\x01x", "\x85x"])
+def test_caption_that_cannot_be_laid_out_between_tiles_reports_the_whole_render_error(tmp_path, footage, text):
+    # A control character picks a font FreeType cannot size, or one that raqm cannot lay out.
+    t = project(tmp_path, [footage / "a30.mp4"], f"text f400 '{text}' to=f420")
+    assert not any(400 <= f < 420 for f in tiles.sampled(t.frames))
+    errors = []
+    for look in (lambda: inspect.look_span(t, 0, 40, tmp_path / "out"), lambda: whole(t, 0, t.frames, tmp_path / "whole.png")):
+        with pytest.raises((Refused, RuntimeError)) as exc:
+            look()
+        errors.append((type(exc.value), str(exc.value)))
+    assert errors[0] == errors[1]
