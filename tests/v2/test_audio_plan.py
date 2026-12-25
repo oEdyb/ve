@@ -1,3 +1,4 @@
+import os
 import struct
 import wave
 from subprocess import TimeoutExpired
@@ -384,3 +385,59 @@ def test_directory_swap_during_probe_cannot_cache_another_files_codec(tmp_path, 
         first = renderer._seekable_pcm(path, 48000)
     assert not renderer._seekable_pcm(path, 48000)
     assert not first
+
+
+def test_pcm_seek_reads_the_verified_file_even_if_parent_is_swapped(doc, tmp_path, monkeypatch):
+    from vedit.v2.inspect import audio_slice
+
+    folder, other, saved = (tmp_path / name for name in ("source", "other", "saved"))
+    path = folder / "take.wav"
+    for parent, rate in [(folder, 48000), (other, 44100)]:
+        parent.mkdir()
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"anoisesrc=r={rate}:d=6:seed=17", parent / path.name])
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    reference = audio_slice(t, 3.123456, 5, tmp_path / "reference")
+    run = media.run
+
+    def swap_at_decode(args, **kwargs):
+        if args[0] != "ffmpeg":
+            return run(args, **kwargs)
+        folder.rename(saved)
+        other.rename(folder)
+        try:
+            return run(args, **kwargs)
+        finally:
+            folder.rename(other)
+            saved.rename(folder)
+
+    monkeypatch.setattr(media, "run", swap_at_decode)
+    preview = audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    assert preview.read_bytes() == reference.read_bytes()
+
+
+def test_pcm_seek_rejects_in_place_changes_and_closes_input(doc, tmp_path, monkeypatch):
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "take.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=6", path])
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    run = media.run
+    descriptors = []
+
+    def modify_at_decode(args, **kwargs):
+        if args[0] == "ffmpeg":
+            descriptors.extend(kwargs.get("pass_fds", ()))
+            with path.open("ab") as output:
+                output.write(b"changed")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", modify_at_decode)
+    with pytest.raises(media.ToolFailed, match="Audio input changed"):
+        audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    assert not list((tmp_path / "preview").glob("*.wav"))
+    assert descriptors
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)

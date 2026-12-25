@@ -9,7 +9,7 @@ import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from errno import ELOOP
 from fractions import Fraction
 from functools import lru_cache, partial
@@ -319,12 +319,16 @@ def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) 
     return len(streams) == 1 and streams[0].codec_type == "audio" and streams[0].codec_name == "pcm_s16le"
 
 
-def _seekable_pcm(path: Path, end: int) -> bool:
+def _local_wav(path: Path) -> bool:
+    return path.suffix.lower() == ".wav" and not _ffmpeg_url(str(path)) and path.is_file()
+
+
+def _seekable_pcm(path: Path, end: int, opened: BinaryIO | None = None) -> bool:
     """Accept only a single native PCM format and a complete, final data chunk."""
-    if _ffmpeg_url(str(path)) or path.suffix.lower() != ".wav" or not path.is_file():
+    if opened is None and not _local_wav(path):
         return False
     try:
-        with path.open("rb") as wav:
+        with path.open("rb") if opened is None else nullcontext(opened) as wav:
             stat = os.fstat(wav.fileno())
             size = stat.st_size
             # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
@@ -349,6 +353,36 @@ def _seekable_pcm(path: Path, end: int) -> bool:
         return False
 
 
+class _PcmInputs(ExitStack):
+    """Keep the recordings checked for direct seeks open through FFmpeg's last read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stamps: dict[int, tuple[int, ...]] = {}
+
+    def pin(self, path: Path, end: int) -> Path | None:
+        if not _local_wav(path):
+            return None
+        try:
+            with ExitStack() as pending:
+                wav = pending.enter_context(path.open("rb"))
+                fd = wav.fileno()
+                stamp = _pcm_stamp(os.fstat(fd))
+                if fd < 3 or not _seekable_pcm(path, end, wav):
+                    return None
+                # Rewind the underlying descriptor even if the buffered reader has read ahead.
+                os.lseek(fd, 0, os.SEEK_SET)
+                self.enter_context(pending.pop_all())
+                self.stamps[fd] = stamp
+                return Path(f"/dev/fd/{fd}")
+        except OSError:
+            return None
+
+    def verify(self) -> None:
+        if any(_pcm_stamp(os.fstat(fd)) != stamp for fd, stamp in self.stamps.items()):
+            raise media.ToolFailed("Audio input changed during decoding")
+
+
 def _mix(
     spans: list[PlannedAudio],
     first: int,
@@ -359,6 +393,7 @@ def _mix(
     cache: Cache | None,
     label: str,
     program: tuple[int, int] | None = None,
+    pcm: _PcmInputs | None = None,
 ) -> None:
     """Mix the samples from first to last. A window of a longer mix passes the whole range as program."""
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
@@ -376,13 +411,10 @@ def _mix(
         # A late preview of a long take otherwise decodes every sample before the requested range.
         # Keep the original clock for fades. Timed effects and tempo changes depend on packet boundaries or history.
         skip = 0
-        if (
-            program is None
-            and left - lo >= RATE
-            and shot.speed == 1
-            and not plan.effects
-            and _seekable_pcm(Path(src.media), right - span.origin)
-        ):
+        pinned = None
+        if pcm is not None and left - lo >= RATE and shot.speed == 1 and not plan.effects:
+            pinned = pcm.pin(Path(src.media), right - span.origin)
+        if pinned is not None:
             # Leave a partial packet for atrim so fades see the same packet timestamps as a full decode.
             skip = (left - lo) // 4096 * 4096
         length = (hi - lo - skip) * shot.speed / RATE
@@ -406,7 +438,7 @@ def _mix(
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
-            idx = add(src, (lo + skip - span.origin) * shot.speed / RATE, length)
+            idx = add(pinned or src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:
             op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
@@ -550,11 +582,12 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
+    pcm: _PcmInputs,
 ) -> _Windows | None:
     """Mix in the graph, or return the windows that stream a long mix into it."""
     edges = _edges(spans, first, last)
     if len(edges) == 2:
-        _mix(spans, first, last, filters, add, folder, cache, label)
+        _mix(spans, first, last, filters, add, folder, cache, label, pcm=pcm)
         return None
     idx = add(STREAM, 0, (last - first) / RATE)
     # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
@@ -572,7 +605,7 @@ def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: f
 
 
 def _audio_master(
-    t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None
+    t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None, pcm: _PcmInputs
 ) -> tuple[int, _Windows | None]:
     c = t.doc.canvas
 
@@ -589,7 +622,7 @@ def _audio_master(
     system = [s for s in spans if s.span.src.role == "system"]
     voices = [s for s in spans if s.span.src.role != "system"]
     if not ducks or not system or not voices:
-        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio")
+        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio", pcm)
 
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
@@ -598,7 +631,7 @@ def _audio_master(
     with voice.open("wb") as stream:
         _Windows(voices, _edges(voices, begin, finish), folder, cache, "voice").write(stream.fileno())
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
-    windows = _bus(system, first, last, filters, add, folder, cache, "system")
+    windows = _bus(system, first, last, filters, add, folder, cache, "system", pcm)
     vi = add(voice, 0, (finish - begin) / RATE)
     gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
@@ -729,10 +762,10 @@ def _encode(
     scratch = root / ".ve/cache" if root else None
     if scratch:
         scratch.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=scratch) as folder:
+    with TemporaryDirectory(dir=scratch) as folder, _PcmInputs() as pcm:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
-            samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else (0, None)
+            samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None)
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
                 filters.append(
@@ -782,7 +815,8 @@ def _encode(
                     raise _DecodeFailed("Insufficient GPU memory for all decoder inputs")
             try:
                 with _streamed(windows) as stdin:
-                    done = media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
+                    done = media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True, pass_fds=tuple(pcm.stamps))
+                    pcm.verify()
                 # FFmpeg reported a damaged or broken stream. NVDEC conceals damage differently from the CPU decoder.
                 if "-hwaccel" in args and done.stderr.strip():
                     raise media.ToolFailed(done.stderr.decode(errors="replace")[-1200:])
