@@ -1,6 +1,7 @@
 import fcntl
 import os
 import re
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -66,18 +67,48 @@ def head_header(root: Path) -> _Header:
     return msgspec.json.decode(path.read_bytes(), type=_Header)
 
 
-def history(root: Path, limit: int = 20, before: int | None = None, by: str | None = None, alt: str | None = None) -> dict[str, object]:
+class HistoryCache:
+    """Last stage page plus stamps for validated headers beyond it."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[int, ...], dict[str, object] | None] = {}
+
+
+def _history_files(folder: Path, head_rev: int, collect_stamps: bool) -> tuple[list[int], dict[int, tuple[int, ...]]]:
+    stamps: dict[int, tuple[int, ...]] = {}
+    revs: list[int] = []
+    for path in folder.glob("r*.json"):
+        match = re.fullmatch(r"r([1-9][0-9]*)\.json", path.name)
+        if not match or (rev := int(match[1])) > head_rev:
+            continue
+        if collect_stamps:
+            try:
+                s = path.stat()
+            except OSError:
+                if path.is_file():  # Preserve is_file's handling of broken links and permission errors.
+                    revs.append(rev)
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue
+            stamps[rev] = rev, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+        elif not path.is_file():
+            continue
+        revs.append(rev)
+    revs.sort(reverse=True)
+    return revs, stamps
+
+
+def history(
+    root: Path, limit: int = 20, before: int | None = None, by: str | None = None, alt: str | None = None, *, cache: HistoryCache | None = None
+) -> dict[str, object]:
     head = head_header(root)
     limit = max(1, min(200, limit))
     folder = root / ".ve/history"
-    revs = sorted(
-        (
-            int(p.stem[1:])
-            for p in folder.glob("r*.json")
-            if re.fullmatch(r"r[1-9][0-9]*", p.stem) and int(p.stem[1:]) <= head.rev and p.is_file()
-        ),
-        reverse=True,
-    )
+    if by is not None or alt is not None:
+        cache = None  # Filtered totals depend on each commit's metadata.
+    saved = cache.entries if cache else {}
+    fresh: dict[tuple[int, ...], dict[str, object] | None] = {}
+    revs, stamps = _history_files(folder, head.rev, cache is not None)
     entries: list[dict[str, object]] = []
     total = 0
     # Reuse the predecessor on contiguous pages. A filtered gap still needs the actual chronological parent.
@@ -86,6 +117,17 @@ def history(root: Path, limit: int = 20, before: int | None = None, by: str | No
         if before is not None and rev >= before:
             continue
         parent = revs[i + 1] if i + 1 < len(revs) else None
+        # A visible comparison depends on both files. A header beyond the page depends only on itself.
+        key = stamps.get(rev, ())
+        if key and total < limit:
+            predecessor = stamps.get(parent) if parent is not None else (0,)
+            key = key + predecessor if predecessor else ()
+        if key in saved:
+            hit = fresh[key] = saved[key]
+            if hit is not None:
+                entries.append(hit)
+            total += 1
+            continue
         entry: dict[str, object] = dict(rev=rev, parent_rev=parent)
         try:
             cached = previous if previous and previous.rev == rev else None
@@ -110,11 +152,16 @@ def history(root: Path, limit: int = 20, before: int | None = None, by: str | No
                     previous = None
                     raise ValueError
                 entry["changes"] = diff_docs(previous, current, info.alt if info else None)
+            if key:
+                fresh[key] = entry if total < limit else None
         except (OSError, ValueError, KeyError, IndexError):
             entry.update(error=f"Cannot compare history r{rev}", fix="ve show status")
         total += 1
         if total <= limit:
             entries.append(entry)
+    if cache:
+        # Replace as a unit so concurrent requests keep their own snapshot.
+        cache.entries = fresh
     truncated = total > limit
     return dict(entries=entries, head_rev=head.rev, total=total, truncated=truncated, next_before=entries[-1]["rev"] if truncated else None)
 

@@ -34,7 +34,7 @@ from .layers import matte_for
 from .render import auto_klippt, render
 from .signals import CurveWorker, analyze_timeline
 from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
-from .store import history, load
+from .store import HistoryCache, history, load
 
 PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
@@ -296,6 +296,7 @@ class StageServer(ThreadingHTTPServer):
     def __init__(self, root: Path, port: int, alt: str | None) -> None:
         self.root = root.resolve()
         self.alt = alt
+        self.history_cache = HistoryCache()
         self.closing = threading.Event()
         self.curves = CurveWorker(self.root, self.closing)
         super().__init__(("127.0.0.1", port), Handler)
@@ -489,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise Refused("Expected integer limit and before", "ve log --help") from exc
         by = valid_agent(query["by"][0]) if "by" in query else None
-        self._json(history(self.stage.root, limit, before, by, query.get("alt", [None])[0]))
+        self._json(history(self.stage.root, limit, before, by, query.get("alt", [None])[0], cache=self.stage.history_cache))
 
     def _state(self) -> None:
         self._json(stage_state(self.stage.root, *self._selection(), self.stage.curves))
