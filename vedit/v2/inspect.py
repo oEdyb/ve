@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import math
@@ -126,10 +127,12 @@ def _write_packets(packets: list[_Packet]) -> None:
             media.run(args)
         except media.ToolStopped:
             raise
-        except media.ToolFailed:
+        except (media.ToolFailed, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno != errno.E2BIG:
+                raise
             if len(batch) == 1:
                 raise
-            # FFmpeg may run out of worker threads with many simultaneous outputs.
+            # A batch can exceed the OS argument limit or exhaust FFmpeg worker threads.
             # Rewrite even partial files. A bad individual clip still fails normally.
             batch_size = 1
             for packet in batch:

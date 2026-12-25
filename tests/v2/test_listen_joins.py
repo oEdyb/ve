@@ -1,3 +1,4 @@
+import errno
 import json
 import sys
 import wave
@@ -292,3 +293,16 @@ def test_packet_failure_stops_at_first_bad_clip(tmp_path):
     with patch.object(media, "run", side_effect=errors) as run, pytest.raises(media.ToolFailed, match="bad clip"):
         inspect._write_packets(packets)
     assert run.call_count == 2
+
+
+def test_packet_batch_exceeds_argument_limit(tmp_path):
+    source = tmp_path / "tone.wav"
+    source.write_bytes(b"RIFF0000WAVE")
+    packets = [(source, 0, 0.5, tmp_path / f"clip{i}.wav") for i in range(3)]
+    with patch.object(media, "run", side_effect=[OSError(errno.E2BIG, "Argument list too long"), None, None, None]) as run:
+        inspect._write_packets(packets)
+    assert [call.args[0][-1] for call in run.call_args_list[1:]] == [p[-1] for p in packets]
+
+    with patch.object(media, "run", side_effect=PermissionError()) as run, pytest.raises(PermissionError):
+        inspect._write_packets(packets)
+    assert run.call_count == 1
