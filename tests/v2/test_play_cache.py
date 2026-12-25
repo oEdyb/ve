@@ -376,3 +376,28 @@ def test_native_disappears_after_stage_snapshot(project, monkeypatch):
     path, key = play._ensure(project, snap)
     assert path.is_file() and key != snap.key
     assert not play_cache.artifact(project, snap.key).exists()
+
+
+def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
+    from PIL import Image
+
+    from vedit import media
+
+    def preview_pixel():
+        path = play.ensure_preview(project)[0]
+        return media.run(
+            ["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1", "-vf", "crop=4:4,scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+        ).stdout
+
+    badge = project / "badge.png"
+    Image.new("RGB", (160, 90), "red").save(badge, compress_level=0)
+    monkeypatch.setattr(sys, "argv", ["ve", "do", "remove t1", "edge k1 end c0@0.6s", "place k1 badge.png"])
+    assert main() == 0
+    before = badge.stat()
+    assert preview_pixel()[0] > 200
+    replacement = project / "replacement.png"
+    Image.new("RGB", (160, 90), "blue").save(replacement, compress_level=0)
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(badge)
+    assert badge.stat().st_size == before.st_size
+    assert preview_pixel()[2] > 200

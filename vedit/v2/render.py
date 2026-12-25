@@ -802,11 +802,6 @@ def _opened(name: str | Path) -> Path:
     return Path(str(name).removeprefix("file:"))
 
 
-def _stamp(path: str | Path) -> tuple[int, int]:
-    stat = Path(path).stat()
-    return stat.st_size, stat.st_mtime_ns
-
-
 def _links(path: Path) -> list[os.stat_result]:
     """Every link on the way to the file, parent folders included. One can be pointed elsewhere during a render and back."""
     found: list[os.stat_result] = []
@@ -854,7 +849,7 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, play_cache.file_stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 PIECE_S = 30
@@ -996,10 +991,10 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
+            stamps.append(play_cache.file_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_stamp(_opened(matte)), origin - start))
+            stamps.append((play_cache.file_stamp(_opened(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
