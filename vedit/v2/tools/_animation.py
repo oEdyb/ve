@@ -19,8 +19,9 @@ SEEK = """(async (i,fps,dur)=>{
  await Promise.all(Array.from(document.images,im=>im.decode().catch(()=>{})));
  const seek=a=>{a.pause();a.currentTime=t*1000};
  document.getAnimations().forEach(seek);
- // Wait for an async hook. A returned GSAP timeline or anime.js animation is also thenable, but settles only when it ends.
- const settle=value=>value instanceof Promise?value:undefined;
+ // Wait for an async hook, whichever frame made its promise. A returned GSAP timeline or anime.js animation is also
+ // thenable, but settles only when it ends.
+ const settle=value=>Object.prototype.toString.call(value)==='[object Promise]'?value:undefined;
  await settle(window.__veFrame?.(i,fps,dur));
  await settle(window.__veSeek?.(t));
  // Those functions can start animations. One they paused keeps the time they gave it.

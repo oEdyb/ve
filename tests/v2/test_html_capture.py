@@ -255,9 +255,25 @@ def test_an_async_hook_is_awaited(tmp_path, hook):
     page = tmp_path / "a.html"
     page.write_text(f"""<style>*{{margin:0}}</style><body><script>
     window.{hook} = async t => {{
-      await new Promise(done => setTimeout(done, 50));
+      await new Promise(done => setTimeout(done, 300));
       document.body.style.background = t ? '#0f0' : '#f00';
     }};
+    </script>""")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.2, 10, dict)
+    assert pixels(plate) == ["ff0000ff", "00ff00ff"]
+
+
+@pytest.mark.parametrize("hook", ["__veSeek", "__veFrame"])
+def test_a_promise_from_another_frame_is_awaited(tmp_path, hook):
+    # Each frame has its own Promise class, so instanceof does not recognise this one.
+    page = tmp_path / "a.html"
+    page.write_text(f"""<style>*{{margin:0}}iframe{{display:none}}</style><body><script>
+    const other = document.body.appendChild(document.createElement('iframe')).contentWindow;
+    window.{hook} = t => new other.Promise(done => setTimeout(() => {{
+      document.body.style.background = t ? '#0f0' : '#f00';
+      done();
+    }}, 300));
     </script>""")
     plate = tmp_path / "plate.mkv"
     _animation.animate(page, plate, W, H, 0.2, 10, dict)
