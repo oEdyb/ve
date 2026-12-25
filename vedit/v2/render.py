@@ -797,16 +797,6 @@ CHUNK_VERSION = 6
 NVENC_VERSION = 2
 
 
-def _opened(name: str | Path) -> Path:
-    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
-    return Path(str(name).removeprefix("file:"))
-
-
-def _stamp(path: str | Path) -> tuple[int, int]:
-    stat = Path(path).stat()
-    return stat.st_size, stat.st_mtime_ns
-
-
 def _links(path: Path) -> list[os.stat_result]:
     """Every link on the way to the file, parent folders included. One can be pointed elsewhere during a render and back."""
     found: list[os.stat_result] = []
@@ -832,10 +822,10 @@ def _links(path: Path) -> list[os.stat_result]:
 def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
     doc = t.doc
-    paths = {_opened(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
-    paths.update(_opened(s.media) for s in doc.sources.values())
+    paths = {play_cache.opened_media(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
+    paths.update(play_cache.opened_media(s.media) for s in doc.sources.values())
     if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
-        paths.update(_opened(a.path) for a in doc.assets.values() if a.kind == "alpha")
+        paths.update(play_cache.opened_media(a.path) for a in doc.assets.values() if a.kind == "alpha")
     if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
         # ve reads these itself, under the name as written.
         paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
@@ -854,7 +844,7 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, play_cache.file_stamp(play_cache.opened_media(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 PIECE_S = 30
@@ -920,7 +910,7 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
         if not src.offset_s <= shot.start_s or src.offset_s + src.duration_s < shot.end_s or not src.fps_num:
             return 0
         rate = Fraction(src.fps_num, src.fps_den)
-        path = _opened(src.media)
+        path = play_cache.opened_media(src.media)
         measure = partial(_even_ticks, path, rate)
         if cache:
             try:
@@ -1036,10 +1026,10 @@ def _chunk_key(
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
+            stamps.append(play_cache.file_stamp(play_cache.opened_media(t.doc.assets[name].path if name in t.doc.assets else name)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_stamp(_opened(matte)), origin - start))
+            stamps.append((play_cache.file_stamp(play_cache.opened_media(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None

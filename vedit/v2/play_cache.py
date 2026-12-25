@@ -24,6 +24,17 @@ CACHE_VERSION = 8
 KEY = re.compile("[0-9a-f]{12}")
 
 
+def opened_media(name: str | Path) -> Path:
+    """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
+    return Path(str(name).removeprefix("file:"))
+
+
+def file_stamp(path: Path) -> tuple[int, ...]:
+    """A replacement or rewrite can preserve both size and modification time."""
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
+
+
 def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None) -> str:
     return render_identity(doc, alt, root)[0]
 
@@ -36,18 +47,16 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
     stamps: dict[str, tuple[int, ...] | None] = {}
     if root is not None:
         paths = {asset.path for asset in effective.assets.values()}
-        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
         paths.update(asset_refs(effective) - effective.assets.keys())
-        cursors = set[str]()
+        paths = {str(opened_media(name)) for name in paths}
+        # Stage state for the current edit skips digest verification, even for hashed sources.
+        paths.update(s.media for s in effective.sources.values())
+        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
         if any(zoom_follow(op) == "cursor" for op in effective.tracks.zooms):
-            cursors = {s.path + ".cursor.json" for s in effective.sources.values()}
-            paths.update(cursors)
+            paths.update(s.path + ".cursor.json" for s in effective.sources.values())
         for name in sorted(paths):
             try:
-                stat = (root / name).stat()
-                stamp = stat.st_size, stat.st_mtime_ns
-                # A cursor recording can be rewritten or replaced with its size and mtime preserved.
-                stamps[name] = (*stamp, stat.st_dev, stat.st_ino, stat.st_ctime_ns) if name in cursors else stamp
+                stamps[name] = file_stamp(root / name)
             except OSError:
                 stamps[name] = None
     fonts = (caption_stamp(effective.tracks.texts),) if effective.tracks.texts else ()

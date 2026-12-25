@@ -376,3 +376,53 @@ def test_native_disappears_after_stage_snapshot(project, monkeypatch):
     path, key = play._ensure(project, snap)
     assert path.is_file() and key != snap.key
     assert not play_cache.artifact(project, snap.key).exists()
+
+
+def test_replaced_overlay_refreshes_preview_and_chunks(project, monkeypatch):
+    from PIL import Image
+
+    from vedit import media
+
+    def preview_pixel():
+        path = play.ensure_preview(project)[0]
+        return media.run(
+            ["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1", "-vf", "crop=4:4,scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+        ).stdout
+
+    badge = project / "badge.png"
+    Image.new("RGB", (160, 90), "red").save(badge, compress_level=0)
+    monkeypatch.setattr(sys, "argv", ["ve", "do", "remove t1", "edge k1 end c0@0.6s", "place k1 badge.png"])
+    assert main() == 0
+    before = badge.stat()
+    assert preview_pixel()[0] > 200
+    replacement = project / "replacement.png"
+    Image.new("RGB", (160, 90), "blue").save(replacement, compress_level=0)
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(badge)
+    assert badge.stat().st_size == before.st_size
+    assert preview_pixel()[2] > 200
+
+
+def test_current_stage_invalidates_changed_hashed_source(project):
+    doc = load(project)
+    assert doc.sources["c0"].sha256
+    target = play.ensure_preview(project)[0]
+    assert target.exists() and play.stage_state(project)["video_ready"]
+    source = project / doc.sources["c0"].media
+    replacement = project / "new.mp4"
+    replacement.write_bytes(source.read_bytes()[::-1])
+    os.utime(replacement, ns=(0, source.stat().st_mtime_ns))
+    replacement.replace(source)
+    assert not play.stage_state(project)["video_ready"]
+
+
+def test_file_url_overlay_stamps_the_file_ffmpeg_opens(project):
+    doc = load(project)
+    tracks = replace(doc.tracks, overlays=(Op("place", ("0s", "file:image.png")),))
+    doc = replace(doc, tracks=tracks)
+    (project / "file:image.png").write_bytes(b"decoy")
+    path = project / "image.png"
+    path.write_bytes(b"original")
+    before = play_cache.render_key(doc, root=project)
+    path.write_bytes(b"changed")
+    assert play_cache.render_key(doc, root=project) != before
