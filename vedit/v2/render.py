@@ -903,6 +903,10 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+# Seconds a render waits for a chunk another process encodes, plus twice the shot's length.
+CLAIM_WAIT_S = 30.0
+
+
 def _chunks(
     t: CompiledTimeline,
     shots: tuple[Shot, ...],
@@ -920,40 +924,55 @@ def _chunks(
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
-    with listing.open("w") as stream:
-        for i, shot in enumerate(shots):
-            key = _chunk_key(t, shot, proxy, codec, encoder)
-            path = cache.chunk(key)
-            link = folder / f"{encoder}-{i}.mp4"
-            for attempt in range(3):
-                try:
-                    hit = cache.reusable(key, path)
-                    if not hit:
-                        cache.touch(reused)
-                        reused.clear()
-                        fresh = folder / "chunk.mp4"
-                        _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
-                        # Never file a picture under the key of an input it was not made from.
-                        if input_stamps(t) != inputs:
-                            raise Refused("An input changed while rendering", "Render again")
-                        path.parent.mkdir(exist_ok=True)
-                        fresh.replace(path)
+    keys = [_chunk_key(t, shot, proxy, codec, encoder) for shot in shots]
+    order = list(range(len(shots)))
+    patient = True
+    for n, i in enumerate(order):
+        shot, key = shots[i], keys[i]
+        path = cache.chunk(key)
+        link = folder / f"{encoder}-{i}.mp4"
+        for attempt in range(3):
+            try:
+                hit = cache.reusable(key, path)
+                if not hit:
+                    # A chunk another process (ve play beside ve render) is encoding goes last, and is then most likely ready to reuse.
+                    # A stopped or hung owner gets one bounded wait, then this render encodes alone as before.
+                    first = n < len(shots)
+                    wait = 0 if first or not patient else CLAIM_WAIT_S + 2 * (shot.end_frame - shot.start_frame) * c.fps_den / c.fps_num
+                    with cache.claim(key, wait) as claimed:
+                        if not claimed and first:
+                            order.append(i)
+                            break
+                        patient = patient and claimed
+                        hit = cache.reusable(key, path)
+                        if not hit:
+                            cache.touch(reused)
+                            reused.clear()
+                            fresh = folder / "chunk.mp4"
+                            _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                            # Never file a picture under the key of an input it was not made from.
+                            if input_stamps(t) != inputs:
+                                raise Refused("An input changed while rendering", "Render again")
+                            path.parent.mkdir(exist_ok=True)
+                            fresh.replace(path)
+                            link.hardlink_to(path)
+                            # Commit each new chunk now, so a killed render keeps it, and before the claim ends.
+                            cache.register(key, "chunk", path)
+                            rendered += 1
+                if hit:
                     # From here gc can drop the cache entry but not this render's file.
                     link.hardlink_to(path)
-                    if hit:
-                        reused.append(key)
-                    else:
-                        # Commit each new chunk now, so a killed render keeps it.
-                        cache.register(key, "chunk", path)
-                        rendered += 1
-                    break
-                except FileNotFoundError:
-                    # gc removed the chunk before it was linked or registered. Treat it as a miss.
-                    link.unlink(missing_ok=True)
-                    if attempt == 2:
-                        raise
+                    reused.append(key)
+                break
+            except FileNotFoundError:
+                # gc removed the chunk before it was linked or registered. Treat it as a miss.
+                link.unlink(missing_ok=True)
+                if attempt == 2:
+                    raise
+    with listing.open("w") as stream:
+        for i, shot in enumerate(shots):
             us = round(shot.end_frame * tick) - round(shot.start_frame * tick)
-            stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
+            stream.write(f"file {encoder}-{i}.mp4\nduration {us / 1_000_000:.6f}\n")
     cache.touch(reused)
     return listing, rendered
 

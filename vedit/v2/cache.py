@@ -1,6 +1,8 @@
+import fcntl
 import sqlite3
 import time
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from stat import S_ISREG
 
@@ -55,6 +57,35 @@ class Cache:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.executemany("UPDATE artifacts SET last_used_at=? WHERE key=?", [(now + i, key) for i, key in enumerate(keys)])
+
+    @contextmanager
+    def claim(self, key: str, wait: float) -> Generator[bool]:
+        """Lock the stripe of an artifact key, so two processes rarely make the same artifact at once.
+
+        Yields False when another process still holds it after wait seconds. A dead process holds nothing.
+        Without working locks it yields True unlocked, as if no other process ran. Keys sharing a stripe only wait for each other.
+        """
+        try:
+            folder = self.root / "locks"
+            folder.mkdir(exist_ok=True)
+            handle = (folder / f"{key[-2:]}.lock").open("a")
+        except OSError:
+            yield True
+            return
+        with handle:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    claimed = True
+                except BlockingIOError:
+                    claimed = False
+                except OSError:
+                    claimed = True  # No working locks here.
+                if claimed or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+            yield claimed
 
     def chunk(self, key: str) -> Path:
         return self.root / "chunks" / f"{key}.mp4"
