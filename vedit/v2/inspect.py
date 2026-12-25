@@ -1,6 +1,7 @@
 import hashlib
 import io
 import math
+import os
 import re
 import wave
 from bisect import bisect_left
@@ -134,13 +135,17 @@ def _write_packets(packets: list[_Packet]) -> None:
 
     # Independent seeks and resamplers, bounded open files. Only map streams
     # explicitly for WAV so other containers keep automatic track selection.
+    # FFmpeg holds an input and output per clip alongside stdin, stdout and stderr.
+    # Leave two extra descriptors free. An indeterminate limit keeps the usual cap.
+    limit = os.sysconf("SC_OPEN_MAX")
+    batch_size = 16 if limit < 0 else max(1, min(16, (limit - 5) // 2))
     batch: list[_Packet] = []
     for packet in packets:
         if not is_wave(packet[0]):
             write([packet])
             continue
         batch.append(packet)
-        if len(batch) == 16:
+        if len(batch) == batch_size:
             write(batch)
             batch.clear()
     if batch:
