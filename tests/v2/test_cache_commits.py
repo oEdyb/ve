@@ -41,7 +41,7 @@ def chunks(tmp_path, timeline, monkeypatch):
         folder = tmp_path / f"work{len(list(tmp_path.glob('work*')))}"
         folder.mkdir()
         try:
-            listing, rendered = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "libx264")
+            listing, rendered, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "libx264")
         finally:
             cache.db.close()
         names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
@@ -202,3 +202,78 @@ def test_touch_makes_the_last_key_the_newest(tmp_path):
     cache.touch(["c", "b", "a"])
     assert [cache.evict_lru(size) for size in (2, 1, 0)] == [["c"], ["b"], ["a"]]
     cache.db.close()
+
+
+def test_frame_grid_is_measured_once_per_file_state(tmp_path):
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"a")
+    calls = []
+
+    def measure():
+        calls.append(path.read_bytes())
+        return 15360
+
+    for _ in range(2):
+        cache = Cache(tmp_path)
+        assert cache.frame_grid(path, "60", measure) == 15360
+        cache.db.close()
+    assert calls == [b"a"]
+    cache = Cache(tmp_path)
+    assert cache.frame_grid(path, "30", measure) == 15360
+    path.write_bytes(b"bb")
+    assert cache.frame_grid(path, "60", measure) == 15360
+    assert calls == [b"a", b"a", b"bb"]
+
+    def replaced():
+        path.write_bytes(b"ccc")
+        return 15360
+
+    # A file that changes while it is measured is not remembered, and the answer is no.
+    path.write_bytes(b"dd")
+    assert cache.frame_grid(path, "60", replaced) == 0
+    assert cache.frame_grid(path, "60", measure) == 15360
+    assert calls[-1] == b"ccc"
+    cache.db.close()
+
+
+@pytest.mark.parametrize("vanish", ["before", "during"])
+def test_missing_grid_input_keeps_the_shot_whole(tmp_path, vanish):
+    path = tmp_path / "source.mp4"
+    cache = Cache(tmp_path)
+    if vanish == "during":
+        path.touch()
+
+    def measure():
+        path.unlink()
+        return 15360
+
+    try:
+        assert cache.frame_grid(path, "30", measure) == 0
+    finally:
+        cache.db.close()
+
+
+def test_busy_piece_waits_for_its_own_duration_and_keeps_mux_order(timeline, chunks, monkeypatch):
+    from contextlib import contextmanager
+
+    waits = []
+
+    @contextmanager
+    def claim(self, key, wait):
+        waits.append((key, wait))
+        yield len(waits) != 1
+
+    def pieces(t, shot, cache):
+        if shot.start_frame == 0:
+            return [(0, 6), (6, shot.end_frame)]
+        return [(shot.start_frame, shot.end_frame)]
+
+    monkeypatch.setattr(renderer, "_pieces", pieces)
+    monkeypatch.setattr(Cache, "claim", claim)
+    rendered, _, data = chunks()
+    assert rendered == SHOTS + 1
+    assert chunks.spans[-1] == 0
+    assert data == [b"chunk 0", b"chunk 6", *expected(timeline)[1:]]
+    assert waits[0][0] != waits[1][0]
+    assert waits[-1] == (waits[0][0], renderer.CLAIM_WAIT_S + 2 * 6 / 30)
+    assert chunks()[0] == 0

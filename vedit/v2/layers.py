@@ -1,8 +1,14 @@
 import re
+from functools import cache
 from pathlib import Path
+
+from PIL import ImageFont
+
+from vedit import media
 
 from .core.audio import sample_at
 from .core.ops import duration, fades, options, text_content
+from .core.scene import text_height
 from .core.schema import BackendUnavailable, Op, Refused
 from .core.timeline import CompiledTimeline, screen_plate, span_fingerprint
 from .core.timeline import segments as segments
@@ -85,6 +91,72 @@ def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | 
     return "[mix]"
 
 
+@cache
+def _font(charset: str) -> ImageFont.FreeTypeFont:
+    """Load the bold sans font that has the most of these characters, at 1000 px per em. drawtext uses one font per text."""
+    try:
+        path = media.run(["fc-match", "-f", "%{file}", f"sans:bold:charset={charset}"]).stdout.decode()
+    except FileNotFoundError as e:
+        raise Refused("Text needs fc-match to find a font", "Install fontconfig") from e
+    return ImageFont.truetype(path, 1000)
+
+
+def _text_font(text: str) -> ImageFont.FreeTypeFont:
+    return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
+
+
+def scene_text(text: str) -> tuple[list[str], str]:
+    """Use the same font for the whole caption on both backends, including symbols such as arrows and checkmarks."""
+    try:
+        font = _text_font(text)
+    except (OSError, Refused, media.ToolFailed):
+        # Bitmap emoji may only exist at a fixed size. Let the native renderer lay them out.
+        return text.split("\n"), "sans-serif"
+    return text_lines(text, font), font.getname()[0] or "sans-serif"
+
+
+def text_lines(text: str, font: ImageFont.FreeTypeFont) -> list[str]:
+    """Wrap where ve-render wraps: at 90% of the canvas width minus 0.2 em on each side. One em is 1/18 of the width."""
+    room = (0.9 * 18 - 0.4) * 1000
+    lines: list[str] = []
+    for paragraph in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = ""
+        for word in re.split(r"(?<=\s)(?=\S)|(?<=\w-)(?=[^\W\d])|(?<=/)(?=[^/])", paragraph):
+            if line and font.getlength((line + word).rstrip()) > room:
+                lines.append(line.rstrip())
+                line = ""
+            while font.getlength(word.rstrip()) > room:
+                fits = next(n for n in range(len(word), 0, -1) if n == 1 or font.getlength(word[:n]) <= room)
+                lines.append(word[:fits])
+                word = word[fits:]
+            line += word
+        lines.append(line.rstrip())
+    return lines
+
+
+def _drawtext(text: str, folder: Path, name: str, width: int, height: int, enable: str) -> str:
+    """Draw bold white lines centred on 80% of the height, as compile_scene places them for ve-render."""
+    font = _text_font(text)
+    lines = text_lines(text, font)
+    size = width / 18
+    step = 1.4 * size
+    ascent, descent = (x / 1000 for x in font.getmetrics())
+    block = len(lines) * step
+    top = max(0, height * (1 - text_height(len(lines), width, height) / 2) - block / 2)
+    baseline = top + (step + (ascent - descent) * size) / 2
+    filters: list[str] = []
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        path = folder / f"{name}-{i}.txt"
+        path.write_text(line)
+        filters.append(
+            f"drawtext=textfile={path}:expansion=none:fontfile='{font.path}':fontsize={round(size)}:fontcolor=white"
+            f":x=(w-tw)/2:y={round(baseline + i * step)}-ascent:{enable}"
+        )
+    return ",".join(filters) or "null"
+
+
 def matte_for(t: CompiledTimeline, key: str, lo: int, hi: int) -> tuple[str, int]:
     fix = f"ve run cutout target=f{lo}-f{hi}"
     if key:
@@ -142,11 +214,7 @@ def picture(
             filters.append(f"{label}split[bg{i}][fg{i}]")
             label = f"[bg{i}]"
         if op.name in ("text", "hook"):
-            path = folder / f"text{i}.txt"
-            path.write_text(text_content(op))
-            filters.append(
-                f"{label}drawtext=textfile={path}:expansion=none:fontsize={width // 18}:fontcolor=white:borderw=2:x=(w-tw)/2:y=h*0.7:{enable}{output}"
-            )
+            filters.append(f"{label}{_drawtext(text_content(op), folder, f'text{i}', width, height, enable)}{output}")
         else:
             path, seek, length, chain = plate_input(t, op, lo, hi, start, stop, width, rate)
             args.extend([*(["-ss", str(seek)] if seek else []), "-t", str(length), "-i", path])

@@ -7,11 +7,13 @@ import pytest
 from PIL import Image
 
 from vedit import media
+from vedit.v2 import render as renderer
+from vedit.v2.cache import Cache
 from vedit.v2.cli import main
-from vedit.v2.core.ops import parse_op
+from vedit.v2.core.ops import apply_ops, parse_op
 from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
-from vedit.v2.probe import grid, probe
+from vedit.v2.probe import grid, probe, track
 from vedit.v2.render import render
 
 
@@ -109,8 +111,6 @@ def test_plate_phase(tmp_path, num, den, held):
 
 
 def test_encoder_failure_restarts_all_shots(tmp_path, monkeypatch):
-    from vedit.v2 import render as renderer
-
     path = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=1", "-c:v", "libx264", path])
     doc = ProjectDoc(
@@ -145,3 +145,158 @@ def test_encoder_failure_restarts_all_shots(tmp_path, monkeypatch):
     out = render(timeline, tmp_path / "out.mp4", backend="ffmpeg")
     assert attempts == ["h264_nvenc", "h264_nvenc", "libx264", "libx264"]
     assert grid(out, probe(out).streams[0]) == (30, False)
+
+
+def test_long_shot_pieces(project, monkeypatch, capsys):
+    monkeypatch.setattr("vedit.v2.render.PIECE_S", 2)
+
+    def ve(*args):
+        monkeypatch.setattr(sys, "argv", ["ve", *args])
+        status = main()
+        result = json.loads(capsys.readouterr().out)
+        assert status == 0, result
+        return result["data"]
+
+    def rendered():
+        return ve("render", "--proxy", "--backend", "ffmpeg", "--out", "exports/out.mp4")["chunks"]
+
+    # k1 holds c0 0s-10s and splits at every 2s of source. k2 is shorter than a piece.
+    assert rendered() == dict(total=6, rendered=6, reused=0)
+    ve("do", "text 5s Mid dur=0.5s")
+    assert rendered() == dict(total=6, rendered=1, reused=5)
+    # Pieces sit on source time, so trimming either end keeps the pieces between.
+    ve("do", "edge k1 end c0@9s")
+    assert rendered() == dict(total=6, rendered=1, reused=5)
+    ve("do", "edge k1 start c0@0.5s")
+    # The text stays at 5s of the program, over other source frames now.
+    assert rendered() == dict(total=6, rendered=2, reused=4)
+    out = Path("exports/out.mp4")
+    video = next(s for s in probe(out).streams if s.codec_type == "video")
+    assert grid(out, video)[0] == round((8.5 + 0.3) * 30)
+
+
+class Encoded(Exception):
+    pass
+
+
+def picture_frames(t, lo, hi, tmp_path, monkeypatch):
+    """Hashes of the frames a chunk of [lo, hi) hands its encoder."""
+    run = media.run
+    found = []
+
+    def hashes(args, **kwargs):
+        if args[0] != "ffmpeg" or "-c:v" not in args:
+            return run(args, **kwargs)
+        args = [*args[: args.index("-r")], "-f", "framemd5", "-"]
+        found.extend(line.rsplit(",", 1)[1].strip() for line in run(args).stdout.decode().splitlines() if not line.startswith("#"))
+        raise Encoded
+
+    monkeypatch.setattr(media, "run", hashes)
+    try:
+        renderer._span(t, tmp_path / "chunk.mp4", lo, hi, True, "libx264", chunk=True)
+    except Encoded:
+        pass
+    finally:
+        monkeypatch.setattr(media, "run", run)
+    return found
+
+
+@pytest.mark.parametrize(
+    "screen,cam,speed,canvas",
+    [
+        # A 60 fps screen and a late 30 fps camera in a 30 fps project.
+        ("60", "30", 1.0, (30, 1)),
+        ("60", "30", 1.5, (30, 1)),
+        # 29.97 against 30 ties the fps filter's rounding. Pieces must start a whole number of source frames into a segment.
+        ("30000/1001", "30", 1.0, (30, 1)),
+        ("25", "", 1.25, (30000, 1001)),
+    ],
+)
+def test_pieces_match_the_whole_shot(tmp_path, monkeypatch, screen, cam, speed, canvas):
+    monkeypatch.setattr(renderer, "PIECE_S", 1)
+    cache = Cache(tmp_path)
+    sources = {}
+    for key, role, rate, offset in [("c0", "screen", screen, 0.0), ("c0.camera", "camera", cam, 0.044)]:
+        if rate:
+            path = tmp_path / f"{key}.mp4"
+            media.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=64x36:r={rate}:d=8", "-g", "300", "-c:v", "libx264", path]
+            )
+            sources[key] = track(cache, path, key, role, offset, "c0")
+    cache.db.close()
+    ops = ("layout 1.5s screen dur=1s", "zoom 2.2s 1.5 dur=1s", "text 3.4s Mid dur=0.5s", "transition k1 fade-out dur=0.5s")
+    doc, _ = apply_ops(
+        ProjectDoc(
+            state="ingested",
+            canvas=Canvas(128, 72, *canvas),
+            over={"layout": "split"},
+            sources=sources,
+            cuts=(CutItem("k1", "c0", "c0@0.35s", "c0@7.4s", speed=speed),),
+        ),
+        [parse_op(op) for op in ops],
+    )
+    t = compile_timeline(doc, {})
+    shot = t.shots[0]
+    pieces = renderer._pieces(t, shot)
+    assert len(pieces) > 2
+    whole = picture_frames(t, shot.start_frame, shot.end_frame, tmp_path, monkeypatch)
+    assert len(whole) == shot.end_frame - shot.start_frame
+    assert [h for lo, hi in pieces for h in picture_frames(t, lo, hi, tmp_path, monkeypatch)] == whole
+
+
+def test_uneven_frame_times_keep_the_shot_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(renderer, "PIECE_S", 1)
+    path = tmp_path / "a.mkv"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x36:r=30:d=4", "-c:v", "libx264", path])
+    cache = Cache(tmp_path)
+    src = track(cache, path, "c0", "screen")
+    cache.db.close()
+    doc = ProjectDoc(canvas=Canvas(64, 36), sources={"c0": src}, cuts=(CutItem("k1", "c0", "c0@0s", "c0@4s"),))
+    t = compile_timeline(doc, {})
+    # Matroska counts in milliseconds, so 30 fps frames sit 33 or 34 ticks apart.
+    assert renderer._pieces(t, t.shots[0]) == [(0, 120)]
+
+
+def test_delayed_video_keeps_the_whole_shot(tmp_path, monkeypatch):
+    path = tmp_path / "late.mp4"
+    media.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=36", "-itsoffset", "1",
+            "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", "-c:a", "aac", path,
+        ]
+    )  # fmt: skip
+    cache = Cache(tmp_path)
+    src = track(cache, path, "c0", "screen")
+    cache.db.close()
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "c0@0s", "c0@35s"),))
+    t = compile_timeline(doc, {})
+    whole = picture_frames(t, 0, 175, tmp_path, monkeypatch)
+    pieces = renderer._pieces(t, t.shots[0])
+    assert len(whole) == 175
+    assert [h for lo, hi in pieces for h in picture_frames(t, lo, hi, tmp_path, monkeypatch)] == whole
+    assert pieces == [(0, 175)]
+
+
+def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
+    path = tmp_path / "source.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
+    src = SourceTrack("c0", "screen", f"file:{path}", width=128, height=72, duration_s=35, fps_num=5, fps_den=1)
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "35s"),))
+    t = compile_timeline(doc, {})
+    cache = Cache(tmp_path)
+    try:
+        assert renderer._pieces(t, t.shots[0], cache) == [(0, 150), (150, 175)]
+    finally:
+        cache.db.close()
+
+    attempts = []
+
+    def stop(path):
+        attempts.append(path)
+        raise media.ToolStopped("cancelled")
+
+    monkeypatch.setattr(renderer, "probe", stop)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    with pytest.raises(media.ToolStopped):
+        render(t, tmp_path / "out.mp4", project_dir=tmp_path / "fresh", backend="ffmpeg")
+    assert attempts == [path]

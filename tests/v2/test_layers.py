@@ -4,12 +4,13 @@ from pathlib import Path
 
 import pytest
 from msgspec.structs import replace
-from PIL import Image
+from PIL import Image, ImageChops
 
 from vedit import media
 from vedit.v2.core.ops import parse_op
 from vedit.v2.core.schema import AssetItem, Canvas, CutItem, ProjectDoc, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.layers import _font
 from vedit.v2.render import render
 from vedit.v2.tools import _animation
 
@@ -313,3 +314,45 @@ def test_direct_camera_fit(doc, tmp_path, height):
         compile_timeline(framed("full zoom=61"), {})
     for missing in (replace(inset, sources={"c0": screen}), framed("inset", replace(cam, height=0))):
         assert still(missing, tmp_path / "missing.png").getpixel((308, 168))[2] > 220
+
+
+def ink(im) -> tuple[list[tuple[int, int]], int, int]:
+    """Rows of each line of white text, and its leftmost and rightmost pixel."""
+    red, _, blue = im.split()
+    white = ImageChops.darker(red, blue).point(lambda v: 255 * (v > 200))
+    left, _, right, _ = white.getbbox()
+    lit = [white.crop((0, y, white.width, y + 1)).getbbox() is not None for y in range(white.height)]
+    starts = [y for y, on in enumerate(lit) if on and not (y and lit[y - 1])]
+    stops = [y for y, on in enumerate([*lit, False]) if y and not on and lit[y - 1]]
+    # The edge between the blue and yellow of the source blends into one pale row.
+    return [(a, b) for a, b in zip(starts, stops, strict=True) if b - a > 1], left, right
+
+
+@pytest.mark.parametrize(
+    ("canvas", "text", "count"),
+    [
+        (Canvas(1280, 720), "HELLO THERE", 1),
+        (Canvas(1280, 720), "THIS LINE IS TOO LONG FOR ONE ROW OF TEXT", 2),
+        (Canvas(720, 1280), "THIS LINE IS TOO LONG FOR ONE ROW OF TEXT", 2),
+        (Canvas(1280, 720), "THIS TEXT GOES ON AND ON " * 5, None),
+        (Canvas(1280, 720), "W" * 40, None),
+    ],
+)
+@pytest.mark.parametrize("proxy", [False, True])
+def test_text_wraps_and_stays_in_the_picture(doc, tmp_path, canvas, text, count, proxy):
+    im = still(replace(doc, canvas=canvas, tracks=Tracks(texts=(parse_op(f"text k1 {text}"),))), tmp_path / "text.png", proxy=proxy)
+    rows, left, right = ink(im)
+    assert left >= 0.05 * im.width and right <= 0.95 * im.width
+    assert rows[-1][1] <= im.height
+    if count is None:
+        assert len(rows) > 2
+    else:
+        assert len(rows) == count
+        # Capitals sit a little above the middle of their line.
+        assert (rows[0][0] + rows[-1][1]) / 2 / im.height == pytest.approx(0.8, abs=0.01)
+    size = im.width / 18
+    assert all(b[0] - a[0] == pytest.approx(1.4 * size, abs=2) for a, b in zip(rows, rows[1:], strict=False))
+
+
+def test_text_is_bold():
+    assert "Bold" in _font("41").getname()[1]
