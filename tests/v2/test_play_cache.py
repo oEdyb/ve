@@ -3,7 +3,6 @@ import json
 import os
 import sys
 import threading
-import time
 
 import msgspec
 import pytest
@@ -258,14 +257,14 @@ def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypa
 
 
 def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project, monkeypatch):
-    class Turnstile:  # play's work lock, counting the requests waiting for it
+    class Turnstile:  # Signal when a different thread has to wait for the work lock
         def __init__(self):
-            self.lock, self.waiting = threading.RLock(), 0
+            self.lock, self.waiting = threading.RLock(), threading.Event()
 
         def __enter__(self):
-            self.waiting += 1
-            self.lock.acquire()
-            self.waiting -= 1
+            if not self.lock.acquire(blocking=False):
+                self.waiting.set()
+                self.lock.acquire()
 
         def __exit__(self, *exc):
             self.lock.release()
@@ -293,15 +292,16 @@ def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project
     first, second = [], []
     threads = [threading.Thread(target=post, args=(edit(1), first))]
     threads[0].start()
-    assert started.wait(30)
-    threads.append(threading.Thread(target=post, args=(edit(2), second)))
-    threads[1].start()
-    while not work.waiting:
-        time.sleep(0.01)
-    edit(3)  # the second snapshot is replaced before its turn comes
-    finish.set()
-    for thread in threads:
-        thread.join(30)
+    try:
+        assert started.wait(30)
+        threads.append(threading.Thread(target=post, args=(edit(2), second)))
+        threads[1].start()
+        assert work.waiting.wait(10)
+        edit(3)  # the second snapshot is replaced before its turn comes
+    finally:
+        finish.set()
+        for thread in threads:
+            thread.join(30)
     assert first[0][0] == 200
     assert second[0][0] == 409 and json.loads(second[0][2])["code"] == "STALE_TARGET"
     assert len(rendered) == 1
