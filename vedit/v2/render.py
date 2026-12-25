@@ -4,6 +4,7 @@ import shutil
 from collections.abc import Callable
 from contextlib import suppress
 from fractions import Fraction
+from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -12,6 +13,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
+from msgspec.structs import replace
 
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
@@ -633,6 +635,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
 
 AUDIO_VERSION = 1
 AAC_RATE = ["-b:a", "192k"]
+# Each costs about 1.4 MB per minute of program. A few cover undo and A/B listening.
+SOUNDTRACKS = 4
 
 
 MPEG_AUDIO = (
@@ -652,6 +656,9 @@ MPEG_AUDIO = (
 def _self_contained(stream: BinaryIO) -> bool:
     """Recognise media that holds its own samples. A playlist can have any extension and point at files we never see."""
     head = stream.read(12)
+    if head[:1] == b"G":
+        # MPEG-TS: a sync byte every 188 bytes.
+        return all(stream.seek(n * 188) == n * 188 and stream.read(1) == b"G" for n in (1, 2))
     if head[:3] == b"ID3":
         # FFmpeg skips the tag and probes what follows, which could itself be a playlist.
         size = sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0), strict=False))
@@ -676,26 +683,55 @@ def _file_state(path: str) -> tuple[int, ...] | None:
         return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
 
 
-def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
-    """Hash the plan the mixer reads. Whole structs, so a field added later is covered without touching this."""
-    c = t.doc.canvas
-    plans = planned_audio(t)
-    pins = [pin for pin in t.pins if pin[0].name in ("duck", "music", "sfx")]
-    names = [op.args[1] for op, _, _ in pins if op.name != "duck"]
-    paths = {n: t.doc.assets[n].path if n in t.doc.assets else n for n in names}
+def _code_state() -> list[tuple[str, int, int]]:
+    """Size and mtime of every module file. Any code change makes a new key, so no version needs bumping by hand."""
+    package = Path(__file__).parents[1]
+    return [(str(f.relative_to(package)), (s := f.stat()).st_size, s.st_mtime_ns) for f in sorted(package.rglob("*.py"))]
+
+
+# Taken at import, so a long-running ve play never files sound from its old code under a newer program's key.
+CODE = _code_state()
+PICTURE_OPS = frozenset({"transition", "place", "layout", "zoom", "cam", "text", "hook"})
+
+
+def _absolute(path: str) -> str:
+    # ve play stores absolute source paths and the CLI may keep relative ones. Both run in the project folder.
+    return str(Path.cwd() / path)
+
+
+def _located(plan: PlannedAudio) -> PlannedAudio:
+    src = plan.span.src
+    paths = {f: _absolute(v) for f in src.__struct_fields__ if f.endswith("path") and isinstance(v := getattr(src, f), str)}
+    return replace(plan, span=replace(plan.span, src=replace(src, **paths)))
+
+
+def _audio_key(t: CompiledTimeline, start: int, stop: int, tools: bytes) -> str | None:
+    """Hash what the mixer reads. Whole structs, and every op not known to be picture-only, so anything added later is covered."""
+    plans = [_located(p) for p in planned_audio(t)]
+    pins = [pin for pin in t.pins if pin[0].name not in PICTURE_OPS]
+    names = [op.args[1] for op, _, _ in pins if op.name in ("music", "sfx")]
+    paths = {n: _absolute(t.doc.assets[n].path if n in t.doc.assets else n) for n in names}
     try:
         files = {path: _file_state(path) for path in {*paths.values(), *(p.span.src.media for p in plans)}}
     except OSError:
         return None
     if None in files.values():
         return None  # Missing, or may read other files: mix every time and let FFmpeg report problems.
-    payload = (AUDIO_VERSION, RATE, AAC_RATE, c.fps_num, c.fps_den, start, stop, t.frames, plans, pins, paths, files)
+    # Width and height only size pictures.
+    canvas = replace(t.doc.canvas, width=0, height=0)
+    payload = (AUDIO_VERSION, CODE, tools, RATE, AAC_RATE, canvas, start, stop, t.frames, plans, pins, paths, files)
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
+
+
+def _tools() -> bytes:
+    """FFmpeg's build and numpy's version: an FFmpeg update changes the AAC bytes even when the mix is the same."""
+    return media.run(["ffmpeg", "-version"]).stdout + version("numpy").encode()
 
 
 def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
-    key = _audio_key(t, start, stop)
+    tools = _tools()
+    key = _audio_key(t, start, stop, tools)
     path = cache.soundtrack(key or "")
     if key and cache.reusable(key, path):
         cached = folder / "cached.m4a"
@@ -711,13 +747,14 @@ def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: P
     _span(t, master, start, stop, proxy, "", project_dir=root)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
-    if key and key == _audio_key(t, start, stop):
+    if key and key == _audio_key(t, start, stop, tools):
         path.parent.mkdir(exist_ok=True)
         entry = folder / "entry.m4a"
         entry.hardlink_to(encoded)
         entry.replace(path)
         with suppress(FileNotFoundError):
             cache.register(key, f"audio:{media.sha256(encoded)}", path)
+        cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
 
