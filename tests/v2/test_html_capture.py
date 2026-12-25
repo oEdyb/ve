@@ -337,8 +337,15 @@ def test_chrome_goes_when_ve_is_killed(project):
 
 @pytest.mark.parametrize(
     "setpriv",
-    [None, "#!/bin/sh\necho \"setpriv: unrecognized option '--pdeathsig'\" >&2\nexit 1\n"],
-    ids=["absent", "without-pdeathsig"],
+    [
+        None,
+        "#!/bin/sh\necho \"setpriv: unrecognized option '--pdeathsig'\" >&2\nexit 1\n",
+        # A broken setpriv can exit like a tool that was stopped. Nobody stopped it, so the plate goes on without it.
+        "#!/bin/sh\nexit 126\n",
+        "#!/bin/sh\nexit 127\n",
+        "#!/bin/sh\nexit 255\n",
+    ],
+    ids=["absent", "without-pdeathsig", "exit-126", "exit-127", "exit-255"],
 )
 def test_capture_works_without_a_usable_setpriv(tmp_path, monkeypatch, request, setpriv):
     if setpriv:
@@ -358,18 +365,26 @@ def test_capture_works_without_a_usable_setpriv(tmp_path, monkeypatch, request, 
     assert _cdp.reaper() == ()
 
 
-def test_a_cancelled_setpriv_check_is_not_remembered(monkeypatch, request):
-    # Cancelling says nothing about setpriv, so the next plate asks again.
-    real = media.run
-
-    def stopped(args, **kw):
-        raise media.ToolStopped("cancelled")
-
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/usr/bin/setpriv")
-    monkeypatch.setattr(media, "run", stopped)
+def setpriv_on_path(tmp_path, monkeypatch, request, script):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "setpriv").write_text(script)
+    (tools / "setpriv").chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join(filter(None, [str(tools), os.environ.get("PATH")])))
     _cdp.reaper.cache_clear()
     request.addfinalizer(_cdp.reaper.cache_clear)
-    with pytest.raises(media.ToolStopped):
+    return tools / "setpriv"
+
+
+@pytest.mark.parametrize("how", ["signal", "owner"])
+def test_a_cancelled_setpriv_check_is_not_remembered(tmp_path, monkeypatch, request, how):
+    # Cancelling says nothing about setpriv, so the plate stops and the next one asks again.
+    setpriv = setpriv_on_path(tmp_path, monkeypatch, request, "#!/bin/sh\nkill -TERM $$\n")
+    owner = media.Owner()
+    if how == "owner":
+        setpriv.write_text("#!/bin/sh\nexit 0\n")
+        owner.cancel()
+    with owner.owns(), pytest.raises(media.ToolStopped):
         _cdp.reaper()
-    monkeypatch.setattr(media, "run", lambda args, **kw: None if args[0] == "setpriv" else real(args, **kw))
+    setpriv.write_text("#!/bin/sh\nexit 0\n")
     assert _cdp.reaper() == ("setpriv", "--pdeathsig", "KILL")
