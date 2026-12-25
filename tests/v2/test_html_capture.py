@@ -188,6 +188,39 @@ def test_css_animation_starts_at_its_first_frame(tmp_path):
         assert pixels(plate)[0] == "00000000", k
 
 
+SLIDE = "[{transform:'translateX(-100%)'},{transform:'none'}],2000"
+# All three start inside the page's own frame function, after the seek of the animations already on the page.
+STARTED = {
+    "css-class": ("d.className='go'", ["00000000", "ff0000ff"]),
+    "script": (f"window.a??=d.animate({SLIDE})", ["00000000", "ff0000ff"]),
+    # A page that pauses its animation and sets the time itself keeps that time.
+    "own-clock": (f"const a=d.animate({SLIDE});a.pause();a.currentTime=i?0:2000", ["ff0000ff", "00000000"]),
+}
+
+
+@pytest.mark.parametrize("name", STARTED)
+def test_animation_started_by_the_frame_function_is_seeked(tmp_path, name):
+    start, expected = STARTED[name]
+    page = tmp_path / "a.html"
+    page.write_text(
+        "<style>*{margin:0}div{position:absolute;inset:0;background:#f00}.go{animation:a 100ms linear}"
+        "@keyframes a{from{transform:translateX(-100%)}}</style><div></div>"
+        f"<script>const d=document.querySelector('div');window.__veFrame=i=>{{{start}}}</script>"
+    )
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 4, 0.5, dict)
+    assert pixels(plate) == expected
+
+
+def test_motion_is_there_without_audio(tmp_path):
+    # A silent screen recording has motion but no audio levels.
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}</style><body><script>window.__veSeek=t=>{{const v=__veSignal(t).motion;{PAINT}}}</script>")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.3, 10, lambda: dict(audio=[], motion=[1.0], bucket_s=0.5))
+    assert pixels(plate) == ["ff0000ff"] * 3
+
+
 def group_is_gone(pgid):
     for _ in range(100):
         try:

@@ -17,9 +17,12 @@ SEEK = """(async (i,fps,dur)=>{
  const t=i/fps;
  if(document.fonts?.ready)await document.fonts.ready;
  await Promise.all(Array.from(document.images,im=>im.decode().catch(()=>{})));
- document.getAnimations().forEach(a=>{a.pause();a.currentTime=t*1000});
+ const seek=a=>{a.pause();a.currentTime=t*1000};
+ document.getAnimations().forEach(seek);
  await window.__veFrame?.(i,fps,dur);
  await window.__veSeek?.(t);
+ // Those functions can start animations. One they paused keeps the time they gave it.
+ document.getAnimations().filter(a=>a.playState==='running').forEach(seek);
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
 })"""
 
@@ -27,8 +30,8 @@ SEEK = """(async (i,fps,dur)=>{
 SIGNALS = """window.__veSignal = t => {
   const c = window.__veContext;
   const index = Math.floor((t + (c.offset_s || 0)) / c.bucket_s + 1e-9);
-  const i = Math.min(index, (c.audio?.length ?? 0) - 1);
-  return {audio:c.audio?.[i] ?? 0, motion:c.motion?.[i] ?? 0,
+  const at = levels => levels?.[Math.min(index, levels.length - 1)] ?? 0;
+  return {audio:at(c.audio), motion:at(c.motion),
           word:c.words?.find(w => w.start_s <= t && t < w.end_s) ?? null};
 };"""
 # The probe gives both names the shape the real run gives them. Any use of the context, short of passing it on,
