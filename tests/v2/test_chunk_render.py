@@ -139,6 +139,8 @@ def test_encoder_failure_restarts_all_shots(tmp_path, monkeypatch):
         return run(args, **kwargs)
 
     monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    # Decode on the CPU, so the failure is the encoder's on any machine.
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "")
     monkeypatch.setattr(media, "run", simulate)
     out = render(timeline, tmp_path / "out.mp4", backend="ffmpeg")
     assert attempts == ["h264_nvenc", "h264_nvenc", "libx264", "libx264"]

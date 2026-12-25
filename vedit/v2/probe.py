@@ -1,6 +1,6 @@
 import math
 from fractions import Fraction
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -53,6 +53,56 @@ def probe(path: Path) -> Info:
     return msgspec.json.decode(
         media.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]).stdout, type=Info
     )
+
+
+# Codecs and picture formats whose NVDEC frames, converted back to the format, hash the same as FFmpeg's own decoder's.
+# This held from the start and from seeks between keyframes, with B-frames, open GOPs, edit lists, odd sizes, variable
+# frame rates, rotation and full range. Damaged pictures are concealed differently, and are not detected.
+NVDEC = {
+    ("h264", "yuv420p"),
+    ("h264", "yuvj420p"),
+    ("hevc", "yuv420p"),
+    ("hevc", "yuv420p10le"),
+    ("hevc", "yuv444p"),
+    ("vp9", "yuv420p"),
+    ("vp9", "yuv420p10le"),
+    ("av1", "yuv420p"),
+}
+
+
+class _Picture(msgspec.Struct):
+    codec_name: str = ""
+    pix_fmt: str = ""
+
+
+@cache
+def _cuda() -> bool:
+    try:
+        return "cuda" in media.run(["ffmpeg", "-hide_banner", "-hwaccels"]).stdout.decode().split()
+    except media.ToolStopped:
+        raise
+    except (media.ToolFailed, OSError):
+        return False
+
+
+@lru_cache(maxsize=256)
+def _gpu_format(path: str, stamp: tuple[int, int]) -> str:
+    raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt", "-of", "json", path])
+    streams = msgspec.json.decode(raw.stdout, type=dict[str, list[_Picture]]).get("streams") or [_Picture()]
+    return streams[0].pix_fmt if (streams[0].codec_name, streams[0].pix_fmt) in NVDEC else ""
+
+
+def gpu_format(path: str) -> str:
+    """The picture format NVDEC can decode this video in with the same frames as the CPU, or "" to decode it on the CPU."""
+    if not _cuda():
+        return ""
+    try:
+        stat = Path(path).stat()
+        return _gpu_format(path, (stat.st_size, stat.st_mtime_ns))
+    except media.ToolStopped:
+        raise
+    except (media.ToolFailed, msgspec.DecodeError, OSError):
+        return ""
 
 
 def grid(path: Path, v: Stream) -> tuple[int, bool]:
@@ -134,6 +184,8 @@ def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") ->
             and _steady(path, 2 ** math.ceil(math.log2(end + 4)), sha, (stat.st_size, stat.st_mtime_ns))
         ):
             return k
+    except media.ToolStopped:
+        raise
     except (media.ToolFailed, msgspec.DecodeError, ValueError, IndexError, OSError):
         pass
     return 0

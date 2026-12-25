@@ -1,0 +1,205 @@
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+
+from vedit import gpu, media
+from vedit.v2 import probe as prober
+from vedit.v2 import render as renderer
+from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.probe import grid, probe
+from vedit.v2.render import render
+
+
+def _source(path: Path, codec: str, pix_fmt: str) -> Path:
+    encode = (
+        ["-c:v", "libx264", "-bf", "3", "-g", "45"] if codec == "h264" else ["-c:v", "libx265", "-x265-params", "log-level=error:keyint=45"]
+    )
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3", *encode, "-pix_fmt", pix_fmt, path])
+    return path
+
+
+def _timeline(path: Path):
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", str(path), width=320, height=180, duration_s=3)},
+        # The second cut starts between keyframes.
+        cuts=(CutItem("k1", "c0", "f0", "f20"), CutItem("k2", "c0", "f53", "f80")),
+    )
+    return compile_timeline(doc, {})
+
+
+def _spy(monkeypatch) -> list[bool]:
+    run = media.run
+    decoded: list[bool] = []
+
+    def spy(args, **kwargs):
+        if "-an" in args:
+            decoded.append("-hwaccel" in args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", spy)
+    return decoded
+
+
+@pytest.mark.skipif(not Path("/dev/nvidia0").exists() or not prober._cuda(), reason="needs NVDEC")
+@pytest.mark.parametrize(
+    ("codec", "pix_fmt", "on_gpu"),
+    [("h264", "yuv420p", True), ("h264", "yuvj420p", True), ("hevc", "yuv420p10le", True), ("h264", "yuv422p", False)],
+)
+def test_gpu_decode_gives_the_same_frames(tmp_path, monkeypatch, codec, pix_fmt, on_gpu):
+    t = _timeline(_source(tmp_path / f"{codec}-{pix_fmt}.mp4", codec, pix_fmt))
+    decoded = _spy(monkeypatch)
+    hashes = []
+    for nvdec in (False, True):
+        out = tmp_path / f"{nvdec}.mp4"
+        # libx264 encodes the same frames to the same bytes, so this compares the decoded pictures.
+        renderer._encode(t, out, 0, t.frames, True, "libx264", chunk=True, nvdec=nvdec)
+        hashes.append(hashlib.sha256(out.read_bytes()).hexdigest())
+    assert decoded == [False, on_gpu]
+    assert hashes[0] == hashes[1]
+
+
+def test_gpu_decode_failure_retries_on_cpu_with_same_encoder(tmp_path, monkeypatch):
+    path = _source(tmp_path / "source.mp4", "h264", "yuv420p")
+    run = media.run
+    attempts = []
+
+    def simulate(args, **kwargs):
+        if "-an" in args:
+            i = args.index("-c:v") + 1
+            attempts.append((args[i], "-hwaccel" in args))
+            if attempts == [("h264_nvenc", True)]:
+                raise media.ToolFailed("CUDA decoder unavailable")
+            # Run anywhere: encode on the CPU and decode on the CPU, keeping the format filter NVDEC needs.
+            args = [a for a in args if a not in ("-hwaccel", "cuda")]
+            if "-cq" in args:
+                args[args.index("-c:v") + 1] = "libx264"
+                args[args.index("-cq")] = "-crf"
+                args[args.index("p2")] = "veryfast"
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    monkeypatch.setattr(gpu, "room", lambda vram: True)
+    monkeypatch.setattr(media, "run", simulate)
+    out = render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg")
+    # The failed shot is decoded again on the CPU with the same encoder, and the next shot still decodes on the GPU.
+    assert attempts == [("h264_nvenc", True), ("h264_nvenc", False), ("h264_nvenc", True)]
+    assert grid(out, probe(out).streams[0]) == (47, False)
+
+
+@pytest.mark.parametrize(
+    ("encoder", "room", "on_gpu"), [("h264_nvenc", True, True), ("h264_nvenc", False, False), ("libx264", True, False)]
+)
+def test_gpu_decode_only_beside_nvenc_and_when_the_gpu_has_room(tmp_path, monkeypatch, encoder, room, on_gpu):
+    path = _source(tmp_path / "source.mp4", "h264", "yuv420p")
+    run = media.run
+    decoded = []
+
+    def simulate(args, **kwargs):
+        if "-an" in args:
+            decoded.append("-hwaccel" in args)
+            args = [a for a in args if a not in ("-hwaccel", "cuda")]
+            if "-cq" in args:
+                args[args.index("-c:v") + 1] = "libx264"
+                args[args.index("-cq")] = "-crf"
+                args[args.index("p2")] = "veryfast"
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: [encoder])
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    monkeypatch.setattr(gpu, "room", lambda vram: room)
+    monkeypatch.setattr(media, "run", simulate)
+    render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg")
+    assert decoded == [on_gpu, on_gpu]
+
+
+def test_gpu_format_keeps_unproven_formats_on_the_cpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(prober, "_cuda", lambda: True)
+    assert prober.gpu_format(str(_source(tmp_path / "a.mp4", "h264", "yuv420p"))) == "yuv420p"
+    assert prober.gpu_format(str(_source(tmp_path / "b.mp4", "h264", "yuv420p10le"))) == ""
+    assert prober.gpu_format(str(tmp_path / "missing.mp4")) == ""
+    monkeypatch.setattr(prober, "_cuda", lambda: False)
+    assert prober.gpu_format(str(tmp_path / "a.mp4")) == ""
+
+
+def test_room_counts_memory_not_the_queue(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(gpu, "_memory", lambda: (8192, 6000))
+    vram = media.vram_mb(2, 1)
+    assert gpu.room(vram)
+    # Work waiting for an encoder slot waits as long either way, so it does not move decoding to the CPU.
+    waiter = gpu._hold(gpu.lease_dir() / "wait-0-000.json", {"pid": 1, "label": "ahead"})
+    try:
+        assert gpu.room(vram)
+    finally:
+        os.close(waiter)
+    monkeypatch.setattr(gpu, "_memory", lambda: (8192, 1500))
+    assert not gpu.room(vram)
+
+
+def test_zoom_segments_check_the_full_decoder_budget_before_leasing(tmp_path, monkeypatch):
+    from vedit.v2.core.ops import parse_op
+    from vedit.v2.core.schema import Tracks
+
+    path = _source(tmp_path / "source.mp4", "h264", "yuv420p")
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", str(path), width=320, height=180, duration_s=3)},
+        cuts=(CutItem("k1", "c0", "f0", "f90"),),
+        tracks=Tracks(zooms=tuple(parse_op(f"zoom f{i} 2 dur=0.1s") for i in range(3, 83, 8))),
+    )
+    costs = []
+    run = media.run
+
+    def room(mb):
+        costs.append(mb)
+        return mb <= 8192
+
+    def simulate(args, **kwargs):
+        if "-an" in args:
+            assert "-hwaccel" not in args
+            args[args.index("-c:v") + 1] = "libx264"
+            args[args.index("-cq")] = "-crf"
+            args[args.index("p2")] = "veryfast"
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    monkeypatch.setattr(gpu, "room", room)
+    monkeypatch.setattr(media, "run", simulate)
+    renderer._span(compile_timeline(doc, {}), tmp_path / "out.mp4", 0, 90, True, "h264_nvenc", chunk=True)
+    assert costs == [10100]  # 21 inputs at 450 MB each plus 650 MB for the encoder and process.
+
+
+@pytest.mark.parametrize("stage", ["capabilities", "probe", "decode", "span"])
+def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
+    path = tmp_path / "source.mp4"
+    path.touch()
+    attempts = []
+    stopped = media.ToolStopped("cancelled")
+
+    def stop(args, **kwargs):
+        attempts.append(args)
+        raise stopped
+
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    monkeypatch.setattr(gpu, "room", lambda vram: True)
+    monkeypatch.setattr(media, "run", stop)
+    prober._cuda.cache_clear()
+    if stage != "capabilities":
+        monkeypatch.setattr(prober, "_cuda", lambda: True)
+    if stage == "decode":
+        monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    with pytest.raises(media.ToolStopped) as caught:
+        render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg", start=1 if stage == "span" else None)
+    assert caught.value is stopped
+    assert len(attempts) == 1
+    if stage == "capabilities":
+        assert "-hwaccels" in attempts[0]
+    elif stage == "probe":
+        assert attempts[0][0] == "ffprobe"
+    elif stage == "decode":
+        assert "-hwaccel" in attempts[0]

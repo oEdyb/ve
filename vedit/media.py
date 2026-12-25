@@ -114,7 +114,11 @@ def gpu_need(argv: Sequence[str]) -> gpu.Need | None:
     encoders = sum(1 for a in argv if a.endswith("_nvenc"))
     if not decoders and not encoders:
         return None
-    return gpu.Need(f"{Path(argv[0]).name} {argv[-1][-60:]}", 300 + 450 * decoders + 350 * encoders, encoders)
+    return gpu.Need(f"{Path(argv[0]).name} {argv[-1][-60:]}", vram_mb(decoders, encoders), encoders)
+
+
+def vram_mb(decoders: int, encoders: int) -> int:
+    return 300 + 450 * decoders + 350 * encoders
 
 
 def run(

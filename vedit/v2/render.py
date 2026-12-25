@@ -23,7 +23,7 @@ import msgspec
 import numpy as np
 from msgspec.structs import replace
 
-from vedit import media
+from vedit import gpu, media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
@@ -36,7 +36,7 @@ from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
 from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
-from .probe import grid, probe
+from .probe import gpu_format, grid, probe
 from .tools.builtin.cursor_zoom import samples
 
 Stamps = dict[str, tuple[int, ...] | None]
@@ -161,6 +161,8 @@ def render(
             try:
                 _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir, decoder_threads=decoder_threads)
                 break
+            except media.ToolStopped:
+                raise
             except media.ToolFailed:
                 if not encoder.endswith("_nvenc"):
                     raise
@@ -180,7 +182,17 @@ def _size(t: CompiledTimeline, proxy: bool) -> tuple[int, int]:
 AddInput = Callable[[SourceTrack | Path, float, float], int]
 
 
-def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str, filters: list[str], add: AddInput) -> None:
+def _video_span(
+    t: CompiledTimeline,
+    start: float,
+    stop: float,
+    w: int,
+    h: int,
+    rate: str,
+    filters: list[str],
+    add: AddInput,
+    add_video: Callable[[SourceTrack, float, float], tuple[int, str]],
+) -> None:
     parts: list[str] = []
     for i, (shot, a, b, active) in enumerate(segments(t, start, stop)):
         n = round(b - a)
@@ -207,14 +219,14 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
             pos = at - src.offset_s
             label = f"p{i}_{j}" if split or inset else f"v{i}"
             if src.width and pos < src.duration_s and pos + duration > 0:
-                idx = add(src, pos, duration)
+                idx, head = add_video(src, pos, duration)
                 fit = (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={width}:{height}"
                     if split or (inset and j)
                     else f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{height}:(ow-iw)/2:(oh-ih)/2"
                 )
                 seg_crop = _camera_crop(framing, inset) if src is cam and not split else crop if src is screen else ""
-                vf = f"[{idx}:v]setpts=(PTS-STARTPTS)/{shot.speed},fps={rate},{seg_crop}{fit},setsar=1,format=yuv420p,tpad=start={max(0, round(-pos * t.fps / shot.speed))}:stop_mode=clone:stop={n}"
+                vf = f"[{idx}:v]{head}setpts=(PTS-STARTPTS)/{shot.speed},fps={rate},{seg_crop}{fit},setsar=1,format=yuv420p,tpad=start={max(0, round(-pos * t.fps / shot.speed))}:stop_mode=clone:stop={n}"
             else:
                 vf = f"color=black:s={w}x{height}:r={rate}"
             branch = f"{vf},trim=end_frame={n},setpts=PTS-STARTPTS"
@@ -530,6 +542,10 @@ def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int,
     return ",".join(chain) + "," if chain else ""
 
 
+class _DecodeFailed(media.ToolFailed):
+    """A run that decoded on the GPU failed. The same run may still succeed on the CPU."""
+
+
 def _span(
     t: CompiledTimeline,
     out: Path,
@@ -542,6 +558,30 @@ def _span(
     chunk: bool = False,
     project_dir: Path | None = None,
     decoder_threads: int = 0,
+) -> None:
+    if chunk and encoder.endswith("_nvenc"):
+        try:
+            _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=True, project_dir=project_dir, nvdec=True)
+            return
+        except _DecodeFailed:
+            # A GPU decode that fails, or yields a wrong frame grid, is done again on the CPU as before.
+            pass
+    _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=chunk, project_dir=project_dir, decoder_threads=decoder_threads)
+
+
+def _encode(
+    t: CompiledTimeline,
+    out: Path,
+    start: float,
+    stop: float,
+    proxy: bool,
+    encoder: str,
+    video_filter: str = "",
+    *,
+    chunk: bool = False,
+    project_dir: Path | None = None,
+    decoder_threads: int = 0,
+    nvdec: bool = False,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -558,9 +598,16 @@ def _span(
         count += 1
         return count - 1
 
+    def add_video(src: SourceTrack, at: float, duration: float) -> tuple[int, str]:
+        """Add a picture input, and the filter that gives the frames the CPU decoder would. NVDEC hands over NV12 or P010."""
+        pix_fmt = gpu_format(src.media) if nvdec else ""
+        if pix_fmt:
+            args.extend(["-hwaccel", "cuda"])
+        return add(src, at, duration), f"format={pix_fmt}," if pix_fmt else ""
+
     v, audio = not audio_only, not still and not chunk
     if v:
-        _video_span(t, start, stop, w, h, rate, filters, add)
+        _video_span(t, start, stop, w, h, rate, filters, add, add_video)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
@@ -614,12 +661,24 @@ def _span(
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
             if decoder_threads:
                 args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
-            with _streamed(windows) as stdin:
-                media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
-            if chunk:
-                video = next(v for v in probe(tmp).streams if v.codec_type == "video")
-                if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
-                    raise media.ToolFailed("Invalid chunk frame grid")
+            # Each segment can open a fresh pair of decoders. Check the same command that the lease will count.
+            if "-hwaccel" in args:
+                need = media.gpu_need([str(a) for a in (*args, tmp)])
+                if need and not gpu.room(need.vram_mb):
+                    raise _DecodeFailed("Insufficient GPU memory for all decoder inputs")
+            try:
+                with _streamed(windows) as stdin:
+                    media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
+                if chunk:
+                    video = next(v for v in probe(tmp).streams if v.codec_type == "video")
+                    if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
+                        raise media.ToolFailed("Invalid chunk frame grid")
+            except media.ToolStopped:
+                raise
+            except media.ToolFailed as e:
+                if "-hwaccel" in args:
+                    raise _DecodeFailed(str(e)) from e
+                raise
             tmp.replace(out)
         finally:
             if cache:
