@@ -2,6 +2,7 @@ import hashlib
 import math
 import os
 import shutil
+import sqlite3
 import struct
 import threading
 import time
@@ -1128,9 +1129,11 @@ def _tools() -> bytes:
     return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
-def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
+def _soundtrack(
+    t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path, tools: bytes | None = None
+) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
-    tools = _tools()
+    tools = tools or _tools()
     key = _audio_key(t, start, stop, tools)
     path = cache.soundtrack(key or "")
     if key and cache.reusable(key, path):
@@ -1158,9 +1161,46 @@ def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: P
     return encoded
 
 
-def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
+# Opening many short clips dominates concat. For large clips reading and copying the bytes can cost more than remuxing.
+DELIVERY_LIMIT = 128 << 20
+
+
+def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes) -> str | None:
+    manifest = listing.read_bytes()
+    chunks = [listing.parent / line[5:].decode() for line in manifest.splitlines() if line.startswith(b"file ")]
+    size = audio.stat().st_size + sum(path.stat().st_size for path in chunks)
+    if size > min(DELIVERY_LIMIT, len(chunks) * 512 * 1024):
+        return None
+    # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
+    payload = (
+        "delivery",
+        CODE,
+        tools,
+        _executable("ffmpeg"),
+        t.doc.canvas.fps_num,
+        AAC_RATE,
+        manifest,
+        media.sha256(audio),
+        [media.sha256(path) for path in chunks],
+    )
+    return hashlib.sha256(msgspec.json.encode(payload)).hexdigest()
+
+
+def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
+        key = _delivery_key(t, listing, audio, tools) if cache and out.suffix == ".mp4" else None
+        path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
+        if path and key and cache:
+            # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
+            with suppress(OSError, sqlite3.Error):
+                if cache.reusable(key, path):
+                    shutil.copyfile(path, tmp)
+                    kind = f"delivery:{media.sha256(tmp)}"
+                    if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
+                        tmp.replace(out)
+                        return
+            tmp.unlink(missing_ok=True)
         media.run(
             [
                 "ffmpeg",
@@ -1193,6 +1233,15 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
             timeout=7200,
             nice=True,
         )
+        if path and key and cache:
+            with suppress(OSError, sqlite3.Error):
+                entry = listing.parent / "delivery.mp4"
+                path.parent.mkdir(exist_ok=True)
+                shutil.copyfile(tmp, entry)
+                kind = f"delivery:{media.sha256(tmp)}"
+                entry.replace(path)
+                cache.register(key, kind, path)
+                cache.keep_recent("delivery:", 1)
         tmp.replace(out)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1303,8 +1352,9 @@ def _chunked(
             else:
                 raise media.ToolFailed("No video encoder available")
             start, stop = shots[0].start_frame, shots[-1].end_frame
-            audio = _soundtrack(t, start, stop, proxy, root, cache, folder)
-            _mux(t, out, listing, audio)
+            tools = _tools()
+            audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
+            _mux(t, out, listing, audio, None if proxy else cache, tools)
             return dict(total=total, rendered=rendered, reused=total - rendered)
     finally:
         cache.db.close()
