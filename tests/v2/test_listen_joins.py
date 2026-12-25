@@ -194,7 +194,8 @@ def test_batched_packets_match_independent_seeks(tmp_path):
         assert dest.read_bytes() == reference.read_bytes()
 
 
-def test_packet_preserves_default_audio_stream(tmp_path):
+@pytest.mark.parametrize("file_url", [False, True])
+def test_packet_preserves_default_audio_stream(tmp_path, monkeypatch, file_url):
     # A misleading extension must not force selection of the silent first track.
     source = tmp_path / "video.wav"
     media.run(
@@ -225,6 +226,11 @@ def test_packet_preserves_default_audio_stream(tmp_path):
             source,
         ]
     )
+    if file_url:
+        # FFmpeg strips file: and reads the two-track container, even when a literal WAV exists.
+        monkeypatch.chdir(tmp_path)
+        source = Path("file:video.wav")
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", tmp_path / source])
     outputs = [tmp_path / f"{i}.wav" for i in range(2)]
     inspect._write_packets([(source, 0, 0.5, dest) for dest in outputs])
     assert all(samples(str(dest)).any() for dest in outputs)
