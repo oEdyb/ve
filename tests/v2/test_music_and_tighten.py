@@ -7,13 +7,15 @@ import pytest
 
 from vedit import media
 from vedit.v2.cli import main
-from vedit.v2.core.ops import parse_op
+from vedit.v2.core.ops import WordTiming, parse_op
 from vedit.v2.core.scene import klippt_unsupported
-from vedit.v2.core.schema import Refused
+from vedit.v2.core.schema import CutItem, ProjectDoc, Refused, SourceTrack
 from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.ingest import read_transcript
 from vedit.v2.render import render
 from vedit.v2.store import load
+from vedit.v2.tools.builtin import tighten
+from vedit.v2.tools.registry import ToolCtx
 
 
 @pytest.fixture
@@ -204,3 +206,42 @@ def test_tighten_dead_air(ve):
     ve("run", "tighten", "target=all")
     a, b = compile_timeline(load(Path.cwd()), {}).shots
     assert (a.end_s, b.start_s) == pytest.approx((1.14, 4.93), abs=0.06)
+
+
+def test_tighten_dialogue_offsets(tmp_path, monkeypatch):
+    doc = ProjectDoc(
+        sources={
+            "c0": SourceTrack("c0", "screen", "video", fps_num=100, duration_s=10),
+            "dialogue": SourceTrack("dialogue", "dialogue", "voice", audio=True, duration_s=10),
+        },
+        cuts=tuple(CutItem(f"k{i}", "c0", "0s", "6s", dialogue_offset_s=i) for i in (0, 1)),
+    )
+    monkeypatch.setattr(tighten, "speech", lambda *_: [(1, 2), (4, 5)])
+    ctx = ToolCtx(tmp_path, True, doc, compile_timeline(doc, {}))
+    result = tighten.run(ctx, {"target": "all", "gap": "1", "keep": "0"})
+    assert [op.args for op in result.ops if op.name == "skip"] == [
+        ("k0", "c0@2.00000000s", "c0@4.00000000s"),
+        ("k1", "c0@3.00000000s", "c0@5.00000000s"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "times, skips",
+    [
+        ([(1, 2.1), (2, 2.3), (3.8, 5)], [("k1", "c0@2.30000000s", "c0@3.80000000s")]),
+        ([(1, 2.3), (1.2, 1.4), (3.8, 5)], [("k1", "c0@2.30000000s", "c0@3.80000000s")]),
+        ([(3.8, 5), (1, 2.3)], []),
+        ([(1, 2.1), (2.5, 3), (3.8, 5)], []),
+    ],
+)
+def test_tighten_gap_words(tmp_path, monkeypatch, times, skips):
+    doc = ProjectDoc(
+        sources={"c0": SourceTrack("c0", "screen", "video", fps_num=100, duration_s=6, audio=True)},
+        cuts=(CutItem("k1", "c0", "0s", "6s"),),
+    )
+    words = {"c0": [WordTiming(a, b) for a, b in times]}
+    monkeypatch.setattr(tighten, "read_words", lambda _: words)
+    monkeypatch.setattr(tighten, "speech", lambda *_: [(1, 2), (4, 5)])
+    ctx = ToolCtx(tmp_path, True, doc, compile_timeline(doc, words))
+    result = tighten.run(ctx, {"target": "all", "gap": "1", "keep": "0"})
+    assert [op.args for op in result.ops if op.name == "skip"] == skips

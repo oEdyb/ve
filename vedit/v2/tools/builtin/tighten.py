@@ -1,10 +1,14 @@
 import math
 import shlex
+from bisect import bisect_left, bisect_right
+from itertools import pairwise
+from operator import attrgetter
 from pathlib import Path
 
 import numpy as np
 
 from vedit import media
+from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.schema import Op, Refused
 from vedit.v2.core.timeline import audio_sources
 from vedit.v2.ingest import read_words
@@ -32,6 +36,26 @@ def speech(path: Path, threshold: float | None) -> list[tuple[float, float]]:
     return runs
 
 
+def _guard_gap(inside: list[WordTiming], ordered: bool, a: float, b: float) -> tuple[float, float] | None:
+    # Word alignments may include a little silence on either side.
+    if ordered:
+        left = bisect_right(inside, a, key=attrgetter("start_s"))
+        right = bisect_left(inside, b, key=attrgetter("end_s"))
+        if left:
+            a = max(a, inside[left - 1].end_s)
+        if right < len(inside):
+            b = min(b, inside[right].start_s)
+        first = bisect_right(inside, a, key=attrgetter("end_s"))
+        if first < len(inside) and inside[first].start_s < b:
+            return None
+    else:
+        a = max([a] + [w.end_s for w in inside if w.start_s <= a])
+        b = min([b] + [w.start_s for w in inside if w.end_s >= b])
+        if any(w.start_s < b and w.end_s > a for w in inside):
+            return None
+    return a, b
+
+
 def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     t = ctx.compiled
     targets = {s.id for s in t.shots}
@@ -46,6 +70,9 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     if keep < 0 or (gap is not None and gap < 0):
         raise Refused("Expected nonnegative gap and keep", "ve tools")
     words = read_words(ctx.doc)
+    # Overlaps are fine if both endpoints are monotone. Otherwise preserve
+    # transcript order, which determines the first and last words of a cut.
+    ordered = {source for source, rows in words.items() if all(a.start_s <= b.start_s and a.end_s <= b.end_s for a, b in pairwise(rows))}
     ops: list[Op] = []
     tight: list[dict[str, str]] = []
     cache: dict[str, list[tuple[float, float]]] = {}
@@ -62,26 +89,42 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         if track.audio:
             if track.media not in cache:
                 cache[track.media] = speech(ctx.root / track.media, threshold)
-            runs = [(a + track.offset_s, b + track.offset_s) for a, b in cache[track.media]]
+            runs = cache[track.media]
+        offset = track.offset_s
         lo, hi = shot.start_s, shot.end_s
         transcript = words.get(src.id, [])
-        inside = [w for w in transcript if w.start_s < hi and w.end_s > lo]
+        lower = max(src.offset_s, track.offset_s)
+        upper = min(src.offset_s + src.duration_s, track.offset_s + track.duration_s)
+        if src.id in ordered:
+            left = bisect_right(transcript, lo, key=attrgetter("end_s"))
+            right = bisect_left(transcript, hi, key=attrgetter("start_s"))
+            inside = transcript[left:right]
+            if left:
+                lower = max(lower, transcript[left - 1].end_s)
+            if right < len(transcript):
+                upper = min(upper, transcript[right].start_s)
+        else:
+            inside = [w for w in transcript if w.start_s < hi and w.end_s > lo]
+            lower = max([lower] + [w.end_s for w in transcript if w.end_s <= lo])
+            upper = min([upper] + [w.start_s for w in transcript if w.start_s >= hi])
         first, last = (inside[0].start_s, inside[-1].end_s) if inside else (lo, hi)
-        lower = max([src.offset_s, track.offset_s, first - 0.45] + [w.end_s for w in transcript if w.end_s <= lo])
-        upper = min(
-            [src.offset_s + src.duration_s, track.offset_s + track.duration_s, last + 0.6]
-            + [w.start_s for w in transcript if w.start_s >= hi]
-        )
+        lower = max(lower, first - 0.45)
+        upper = min(upper, last + 0.6)
         # Process in program order. The preceding end may already have moved,
         # while the following start is still at its original source position.
         if i and (prev := t.shots[i - 1]).source == shot.source and prev.end_s <= lo:
             lower = max(lower, proposed_ends.get(prev.id, prev.end_s))
         if i + 1 < len(t.shots) and (following := t.shots[i + 1]).source == shot.source and following.start_s >= hi:
             upper = min(upper, following.start_s)
-        active = [(a, b) for a, b in runs if a < last and b > first]
-        # A nearby speech burst can precede/follow the selected words.
-        lower = max([lower] + [b for _, b in runs if b <= first])
-        upper = min([upper] + [a for a, _ in runs if a >= last])
+        # Speech runs are disjoint and chronological. The immediate
+        # neighbors bound how far either edge can move.
+        left = bisect_right(runs, first, key=lambda run, shift=offset: run[1] + shift)
+        right = bisect_left(runs, last, key=lambda run, shift=offset: run[0] + shift)
+        active = [(a + offset, b + offset) for a, b in runs[left:right]]
+        if left:
+            lower = max(lower, runs[left - 1][1] + offset)
+        if right < len(runs):
+            upper = min(upper, runs[right][0] + offset)
 
         def pin(value: float, source: str = src.id) -> str:
             return f"{source}@{value:.8f}s"
@@ -96,7 +139,8 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             # A previously squeezed pause is shared by the two adjacent cuts.
             if 0 <= neighbor < len(t.shots) and (other := t.shots[neighbor]).source == src.id:
                 left, right = (other.end_s, lo) if start else (hi, other.start_s)
-                if left < right and not any(a < right and b > left for a, b in runs):
+                pos = bisect_right(runs, left, key=lambda run, shift=offset: run[1] + shift)
+                if left < right and (pos == len(runs) or runs[pos][0] + offset >= right):
                     slack = boundary - old if start else old - boundary
                     retained = keep * (0.45 if start else 0.55) if gap is not None else air
                     if 0 <= slack <= max(air, retained) + 1 / fps:
@@ -118,10 +162,11 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         # Work backwards so every remaining gap belongs to the original ID.
         for j in range(len(active) - 1, 0, -1):
             a, b = active[j - 1][1], active[j][0]
-            # Word alignments may include a little silence on either side.
-            a = max([a] + [w.end_s for w in inside if w.start_s <= a])
-            b = min([b] + [w.start_s for w in inside if w.end_s >= b])
-            if b - a <= max(gap, keep) + 1e-9 or any(w.start_s < b and w.end_s > a for w in inside):
+            guarded = _guard_gap(inside, src.id in ordered, a, b)
+            if guarded is None:
+                continue
+            a, b = guarded
+            if b - a <= max(gap, keep) + 1e-9:
                 continue
             left, right = round((a + keep * 0.55) * fps), round((b - keep * 0.45) * fps)
             left, right = max(left, math.ceil(a * fps)), min(right, math.floor(b * fps))
