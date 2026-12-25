@@ -275,21 +275,20 @@ def test_sigterm_stops_storyboard(tmp_path, footage):
     assert not [pid for pid in pids if Path(f"/proc/{pid}").exists()]
 
 
-@pytest.mark.parametrize("supported", [True, False])
-def test_storyboard_keeps_ve_render_serial(tmp_path, footage, monkeypatch, supported):
+@pytest.mark.parametrize("uses_ve_render", [True, False])
+def test_storyboard_keeps_ve_render_serial(tmp_path, footage, monkeypatch, uses_ve_render):
     t = project(tmp_path, [footage / "a30.mp4"], cuts=[("c0", i, i + 1, 1) for i in range(4)])
     calls = []
 
-    def fake(_t, out, _proxy, *, backend, start, **kwargs):
+    def fake(_t, out, _proxy, *, backend="auto", start, **kwargs):
         calls.append((backend, threading.current_thread() is threading.main_thread(), kwargs.get("decoder_threads", 0)))
         Image.new("RGB", (160, 90)).save(out)
         return out
 
     monkeypatch.setattr(inspect, "render", fake)
-    monkeypatch.setattr(inspect.klippt, "available", lambda: Path("ve-render"))
-    monkeypatch.setattr(inspect, "klippt_unsupported", lambda _: [] if supported else ["place"])
+    monkeypatch.setattr(inspect, "auto_klippt", lambda _: uses_ve_render)
     inspect.storyboard(t, tmp_path)
-    assert calls == [("auto", True, 0) if supported else ("ffmpeg", False, 1)] * 4
+    assert calls == [("auto", True, 0) if uses_ve_render else ("ffmpeg", False, 1)] * 4
 
 
 def test_source_sheet_reports_first_failed_tile(tmp_path, footage, monkeypatch):

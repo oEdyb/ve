@@ -26,10 +26,10 @@ from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
-from .core.scene import FALLBACK, compile_scene, klippt_unsupported
+from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
-from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
+from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
 
@@ -83,6 +83,10 @@ def keep_sources(t: CompiledTimeline, out: Path) -> None:
         raise Refused("Would overwrite source", "ve render --out new.mp4")
 
 
+def auto_klippt(t: CompiledTimeline) -> bool:
+    return needs_klippt(t) and klippt.available() is not None and not klippt_unsupported(t)
+
+
 def render(
     t: CompiledTimeline,
     out: Path,
@@ -112,11 +116,12 @@ def render(
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
     partial_proxy = proxy and not full and project_dir is not None and not video_filter
-    if backend == "klippt" or (backend == "auto" and not partial_proxy and klippt.available()):
+    # The timeline alone decides, so a preview, its stills and the final look the same. FFmpeg keeps finished shots, ve-render keeps none.
+    if backend == "klippt" or (backend == "auto" and not partial_proxy and auto_klippt(t)):
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)
-            scene = compile_scene(t, proxy)
+            scene = compile_scene(t, proxy, layout_text=scene_text)
             kind = "still" if still else "audio" if audio_only else "video"
             interval = (int(start), int(start) + 1 if still else int(stop)) if still or start or stop != t.frames else None
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -617,7 +622,7 @@ def _span(
             tmp.unlink(missing_ok=True)
 
 
-CHUNK_VERSION = 5
+CHUNK_VERSION = 6
 
 
 def _opened(name: str | Path) -> Path:
