@@ -1,7 +1,7 @@
 import fcntl
 import sqlite3
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from stat import S_ISREG
@@ -17,6 +17,7 @@ class Cache:
         self.db.executescript("""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
     CREATE TABLE IF NOT EXISTS artifacts(key TEXT PRIMARY KEY,kind,path TEXT UNIQUE,size_bytes,last_used_at,pinned);
+    CREATE TABLE IF NOT EXISTS grids(dev,ino,size,mtime_ns,ctime_ns,rate,ticks,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns,rate));
     """)
 
     def file_fingerprint(self, path: Path) -> str:
@@ -37,6 +38,29 @@ class Cache:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO fingerprints VALUES(?,?,?,?,?,?)", (*key, sha))
         return sha
+
+    def frame_grid(self, path: Path, rate: str, measure: Callable[[], int]) -> int:
+        """Remember what measure() says about this file at this frame rate until the file changes."""
+
+        def identity() -> tuple[object, ...] | None:
+            try:
+                s = path.stat()
+            except OSError:
+                return None
+            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
+
+        key = identity()
+        if key is None:
+            return 0
+        row = self.db.execute("SELECT ticks FROM grids WHERE (dev,ino,size,mtime_ns,ctime_ns,rate)=(?,?,?,?,?,?)", key).fetchone()
+        if row:
+            return int(row[0])
+        ticks = measure()
+        if identity() != key:
+            return 0
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO grids VALUES(?,?,?,?,?,?,?)", (*key, ticks))
+        return ticks
 
     def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
         with self.db:
