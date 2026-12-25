@@ -192,8 +192,8 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
                 for k, (op, lo, hi) in enumerate(t.pins):
                     if not screen_plate(op) or not lo <= a < hi:
                         continue
-                    path, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
-                    idx = add(path, 0, length)
+                    path, seek, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
+                    idx = add(path, seek, length)
                     filters.append(f"{branch}[base{i}_{k}]")
                     filters.append(f"[{idx}:v]{chain}[screen{i}_{k}]")
                     branch = f"[base{i}_{k}][screen{i}_{k}]overlay=0:(H-h)/2"

@@ -26,6 +26,23 @@ class Info(msgspec.Struct):
     format: dict[str, object]
 
 
+class Packet(msgspec.Struct):
+    pts_time: str = ""
+    flags: str = ""
+
+
+class Start(msgspec.Struct):
+    start_time: str = ""
+    time_base: str = ""
+    format_name: str = ""
+
+
+class Window(msgspec.Struct):
+    packets: list[Packet]
+    streams: list[Start]
+    format: Start
+
+
 def probe(path: Path) -> Info:
     return msgspec.json.decode(
         media.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]).stdout, type=Info
@@ -46,6 +63,37 @@ def grid(path: Path, v: Stream) -> tuple[int, bool]:
     except (ValueError, KeyError, ZeroDivisionError, msgspec.DecodeError) as e:
         raise Refused("Incomplete packet grid or invalid frame rate", "ve init --help") from e
     return len(pts), any(abs(p - pts[0] - i * step) > tolerance for i, p in enumerate(pts))
+
+
+def seek_before(path: Path, at: float, fps: float) -> int:
+    """Whole second to input-seek to so every canvas frame from `at` seconds on decodes the same as from zero. 0 means do not seek."""
+    k = int(at) - 2
+    # Decoding a few seconds costs less than asking.
+    if k < 2:
+        return 0
+    entries = "format=format_name,start_time:stream=start_time,time_base:packet=pts_time,flags"
+    window = ["-read_intervals", f"{k}%{at}", "-show_entries", entries]
+    try:
+        raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", *window, "-of", "json", path], nice=True).stdout
+        info = msgspec.json.decode(raw, type=Window)
+        stream = info.streams[0]
+        zero = float(info.format.start_time)
+        shown = [float(p.pts_time) - zero for p in info.packets if p.pts_time and "D" not in p.flags]
+        if (
+            # These containers index keyframes. Others can land between them.
+            info.format.format_name.startswith(("mov,", "matroska,"))
+            and stream.time_base.startswith("1/")
+            # Unseeked plates count from their first frame, so it must be canvas frame 0.
+            and abs(float(stream.start_time) - zero) * fps < 0.49
+            and "K" in info.packets[0].flags
+            and shown[0] <= k
+            # fps repeats the latest frame. It needs one after the seek and no later than `at`, with a second to spare for decoder warmup.
+            and any(k + 1 <= x <= at for x in shown)
+        ):
+            return k
+    except (media.ToolFailed, msgspec.DecodeError, ValueError, IndexError):
+        pass
+    return 0
 
 
 def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, group: str = "", fps: int = 30) -> SourceTrack:
