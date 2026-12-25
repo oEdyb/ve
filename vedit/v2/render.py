@@ -488,8 +488,12 @@ def input_stamps(t: CompiledTimeline) -> Stamps:
     for name in names:
         path = Path(name)
         try:
-            # A link can be pointed elsewhere and back, so stamp it and the file it leads to.
-            stamps[name] = tuple(x for s in (path.lstat(), path.stat()) for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+            stats = [path.stat()]
+            # A link can be pointed elsewhere and back, so stamp every link on the way to the file.
+            while path.is_symlink():
+                stats.append(path.lstat())
+                path = path.parent / path.readlink()
+            stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
             stamps[name] = None
     return stamps

@@ -255,7 +255,8 @@ def test_layer_swapped_and_restored_never_enters_cache(ve, project, monkeypatch,
     red = project / "badge.png"
     if when == "link":
         red = red.rename(project / "red.png")
-        (project / "badge.png").symlink_to(red)
+        (project / "middle").symlink_to(red)
+        (project / "badge.png").symlink_to("middle")
     original, stat = red.read_bytes(), red.stat()
     blue = project / "blue.png"
     Image.new("RGB", (80, 80), "blue").save(blue)
@@ -271,7 +272,7 @@ def test_layer_swapped_and_restored_never_enters_cache(ve, project, monkeypatch,
         if when == "link":
             fresh = project / "fresh"
             fresh.symlink_to(color)
-            fresh.replace(project / "badge.png")
+            fresh.replace(project / "middle")
         else:
             red.write_bytes(data)
             os.utime(red, ns=(stat.st_atime_ns, stat.st_mtime_ns))
