@@ -1,10 +1,13 @@
+import base64
 import os
 import signal
 import subprocess
 import sys
 import time
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from vedit import media
 from vedit.v2.tools import _animation
@@ -143,6 +146,33 @@ def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, 
     assert info.split() == [stored]
     known = {"transparent": "00000000", "#f00": "ff0000ff", "#f008": "ff000088", "#00f": "0000ffff"}
     assert pixels(plate) == [known[c] for c in colors]
+
+
+@pytest.mark.parametrize("alpha", [1, 0.5])
+def test_stored_frames_keep_every_pixel_in_less_space(tmp_path, monkeypatch, alpha):
+    real, shots = Page.call, []
+
+    def call(self, method, *args, **kw):
+        result = real(self, method, *args, **kw)
+        if method == "Page.captureScreenshot":
+            shots.append(base64.b64decode(result["data"]))
+        return result
+
+    monkeypatch.setattr(Page, "call", call)
+    page = tmp_path / "a.html"
+    page.write_text(f"""<style>*{{margin:0}}</style><canvas width={W} height={H}></canvas><script>
+    const g=document.querySelector('canvas').getContext('2d');
+    window.__veFrame=i=>{{for(let x=0;x<{W};x++)for(let y=0;y<{H};y++){{
+      g.clearRect(x,y,1,1);g.fillStyle=`rgba(${{(x*7+i*40)%256}},${{y*2}},${{(x*y)%256}},{alpha})`;g.fillRect(x,y,1,1)}}}};
+    </script>""")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.3, 10, dict)
+    raw = media.run(["ffmpeg", "-v", "error", "-i", plate, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
+    assert raw == b"".join(Image.open(BytesIO(shot)).convert("RGBA").tobytes() for shot in shots)
+    packets = media.run(["ffprobe", "-v", "error", "-show_entries", "packet=size", "-of", "csv=p=0", plate]).stdout.split()
+    assert len(packets) == len(shots) == 3
+    assert sum(map(int, packets)) < 0.8 * sum(map(len, shots))
+    assert _animation.deflate(b"\x89PNG\r\n\x1a\nnot a png") == b"\x89PNG\r\n\x1a\nnot a png"
 
 
 def group_is_gone(pgid):

@@ -11,6 +11,7 @@ from vedit.v2.core.ops import parse_op
 from vedit.v2.core.schema import AssetItem, Canvas, CutItem, ProjectDoc, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.render import render
+from vedit.v2.tools import _animation
 
 
 @pytest.fixture
@@ -89,6 +90,31 @@ def test_behind(doc, tmp_path, legacy):
             ["ffmpeg", "-v", "error", "-i", clip, "-vf", "crop=2:2:20:80", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
         ).stdout
         assert [i for i in range(30) if pixels[i * 12] > 220] == list(range(6, 18))
+
+
+@pytest.mark.parametrize("depth", ["front", "behind", "screen"])
+def test_opaque_html_plate_renders_like_an_rgba_plate(doc, tmp_path, depth):
+    # Chrome writes a fully opaque plate as RGB, and the plate keeps that format. It must render like the RGBA copy.
+    page = tmp_path / "a.html"
+    page.write_text("""<style>*{margin:0}div{position:absolute;inset:0}</style><div></div><script>
+    window.__veFrame=i=>document.querySelector('div').style.background=['#f00','#0f0','#ff0'][i];</script>""")
+    rgb, rgba, matte = tmp_path / "rgb.mkv", tmp_path / "rgba.mkv", tmp_path / "matte.mkv"
+    _animation.animate(page, rgb, 360, 200, 0.1, 30, dict)
+    media.run(["ffmpeg", "-v", "error", "-i", rgb, "-c:v", "png", "-pix_fmt", "rgba", rgba])
+    for plate, fmt in ((rgb, b"rgb24"), (rgba, b"rgba")):
+        assert media.run(["ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", plate]).stdout.strip() == fmt
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+        + ["color=black:s=360x200:r=30:d=0.6,format=gray,drawbox=x=130:y=40:w=100:h=130:c=white:t=fill", "-c:v", "ffv1", matte]
+    )
+    frames = {}
+    for plate in (rgb, rgba):
+        op = parse_op(f"place f6 plate dur=0.1s depth={depth}" + (" matte=subject" if depth == "behind" else ""))
+        assets = {"plate": AssetItem(str(plate), "plate_video", ""), "subject": AssetItem(str(matte), "alpha", "", "3-21")}
+        shown = replace(doc, tracks=Tracks(overlays=(op,)), assets=assets)
+        frames[plate] = [still(shown, tmp_path / f"{plate.stem}{i}.png", i) for i in (6, 7, 8)]
+    assert [im.tobytes() for im in frames[rgb]] == [im.tobytes() for im in frames[rgba]]
+    assert [tuple(v > 128 for v in im.getpixel((20, 20))) for im in frames[rgb]] == [(1, 0, 0), (0, 1, 0), (1, 1, 0)]
 
 
 def test_cursor_source_clock(tmp_path, doc):

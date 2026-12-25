@@ -2,7 +2,10 @@ import base64
 import hashlib
 import json
 import math
+import struct
+import zlib
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor  # noqa: TID251 - zlib only, no GPU work
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -39,6 +42,36 @@ PROBE = f"""(() => {{
 }})();"""
 
 
+def deflate(data: bytes) -> bytes:
+    """Chrome's fast PNG with its pixel stream compressed again. Every other chunk and every pixel byte stays the same."""
+    head: list[bytes] = []
+    idat: list[bytes] = []
+    tail: list[bytes] = []
+    at = 8
+    try:
+        while at < len(data):
+            (n,) = struct.unpack_from(">I", data, at)
+            if data[at + 4 : at + 8] == b"IDAT":
+                idat.append(data[at + 8 : at + 8 + n])
+            else:
+                (tail if idat else head).append(data[at : at + 12 + n])
+            at += 12 + n
+        packed = zlib.compress(zlib.decompress(b"".join(idat)), 4)
+    except (struct.error, zlib.error):
+        return data
+    out = b"".join(
+        [data[:8], *head, struct.pack(">I", len(packed)), b"IDAT", packed, struct.pack(">I", zlib.crc32(b"IDAT" + packed)), *tail]
+    )
+    return out if len(out) < len(data) else data
+
+
+def _shrink(file: Path) -> None:
+    data = file.read_bytes()
+    if (smaller := deflate(data)) is not data:
+        file.with_suffix(".tmp").write_bytes(smaller)
+        file.with_suffix(".tmp").replace(file)
+
+
 def animate(path: Path, out: Path, w: int, h: int, dur: float, fps: float, context: Callable[[], dict[str, object]]) -> dict[str, object]:
     """Capture the page. Call context, which is slow, only for a page that reads __veContext or __veSignal."""
     html = path.read_bytes()
@@ -64,7 +97,9 @@ def _capture(
     total = max(1, math.ceil(dur * fps - 1e-9))
     names: set[str] = set()
     formats: set[bytes] = set()
-    with chrome(folder, w, h) as client:
+    shrunk: list[Future[None]] = []
+    # Two threads compress beside the capture and keep up with it. Waiting files stay on disk, not in memory.
+    with ThreadPoolExecutor(2) as pool, chrome(folder, w, h) as client:
         if context is None:
             client.call("Runtime.addBinding", name="__veRead")
             # Any exception, even a caught one, ends the probe. That covers a context passed into a structured clone.
@@ -82,10 +117,13 @@ def _capture(
                 names.add(name)
                 formats.add(data[24:29])  # IHDR bit depth to interlace
                 (folder / name).write_bytes(data)
+                shrunk.append(pool.submit(_shrink, folder / name))
             # One entry per output frame. Holding a still inside a filter loses frames when Chrome switches between RGB and RGBA.
             (folder / f"{i:06d}.png").symlink_to(name)
         # The page answers in order, so this also delivers a read made just before the last screenshot.
         client.call("Runtime.evaluate", expression="0")
+    for job in shrunk:
+        job.result()
     # Readers rebuild their filters when the pixel format changes, so copy Chrome's PNGs only when they all match.
     codec = ["-c", "copy"] if len(formats) == 1 else ["-c:v", "png", "-pix_fmt", "rgba"]
     # Run inside the folder: the image2 pattern would read a % in its path.
