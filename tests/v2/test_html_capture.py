@@ -1,10 +1,13 @@
+import base64
 import os
 import signal
 import subprocess
 import sys
 import time
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from vedit import media
 from vedit.v2.tools import _animation
@@ -57,7 +60,12 @@ READS = {
     "external-late": "<script>window.__veFrame=i=>{if(i==1){const s=document.createElement('script');s.src='lib.js';document.head.append(s)}}</script>",
     "module": f"<script type=module>const v=window[{NAME}].audio[0];{PAINT}</script>",
     "enumerated": f"<script>const v=Object.entries(window).find(([k])=>k.endsWith('veContext'))[1].audio[0];{PAINT}</script>",
-    "feature-test": f"<script>const v=typeof self[{NAME}]=='object'?1:0;{PAINT}</script>",
+    "descriptor": f"<script>const v=Object.getOwnPropertyDescriptor(window,{NAME}).value.audio[0];{PAINT}</script>",
+    "descriptor-signal": f"<script>const v=Object.getOwnPropertyDescriptor(window,'__ve'+'Signal').value(0).audio;{PAINT}</script>",
+    "all-descriptors": f"<script>const v=Object.getOwnPropertyDescriptors(window)[{NAME}].value.audio[0];{PAINT}</script>",
+    "copied-window": f"<script>const v=Object.assign({{}},window)[{NAME}].audio[0];{PAINT}</script>",
+    "cloned": f"<script>let v=0;try{{v=structuredClone(window[{NAME}]).audio[0]}}catch{{}};{PAINT}</script>",
+    "posted": f"<script>let v=0;const c=new MessageChannel();c.port2.onmessage=e=>{{v=e.data.audio[0];{PAINT}}};try{{c.port1.postMessage(window[{NAME}])}}catch{{}}</script>",
     "swallowed-error": f"<script>let v=0;try{{v=window[{NAME}].audio[0]}}catch{{}};{PAINT}</script>",
     "endless-loop": f"<script>const c=window[{NAME}];while(!c?.audio);const v=c.audio[0];{PAINT}</script>",
     "iframe": f"<script>const f=document.createElement('iframe');document.body.append(f);const v=f.contentWindow[{NAME}].audio[0];{PAINT}</script>",
@@ -79,6 +87,32 @@ def test_indirect_signal_reads_are_noticed(tmp_path, name):
     plate = tmp_path / "plate.mkv"
     data = _animation.animate(page, plate, W, H, 0.3, 10, context)
     assert (len(calls), data["total_frames"], pixels(plate)[-1]) == (1, 3, "ff0000ff")
+
+
+# What these pages see is the same with or without signals, so they need none.
+SAME = {
+    "feature-test": f"const v=typeof self[{NAME}]=='object'&&typeof self['__ve'+'Signal']=='function'?1:0;",
+    "listed": f"const v=Object.keys(window).includes({NAME})&&Object.getOwnPropertyDescriptor(window,{NAME}).writable?1:0;",
+    "source": "const v=window['__ve'+'Signal'].toString().includes('bucket_s')?1:0;",
+}
+
+
+@pytest.mark.parametrize("name", SAME)
+def test_pages_that_only_look_at_the_names_need_no_signals(tmp_path, name):
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}</style><body><script>{SAME[name]}{PAINT}</script>")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.2, 10, lambda: pytest.fail("computed signals"))
+    assert pixels(plate) == ["ff0000ff"] * 2
+
+
+def test_a_page_that_throws_gets_signals(tmp_path):
+    # A probe cannot tell an exception it caused from any other, so every exception falls back to the real values.
+    page = tmp_path / "a.html"
+    page.write_text("<style>*{margin:0}</style><body><script>try{null.x}catch{};document.body.style.background='#f00'</script>")
+    calls = []
+    _animation.animate(page, tmp_path / "plate.mkv", W, H, 0.2, 10, lambda: calls.append(1) or {})
+    assert calls == [1] and pixels(tmp_path / "plate.mkv") == ["ff0000ff"] * 2
 
 
 def test_pages_that_only_write_the_names_need_no_signals(tmp_path):
@@ -112,6 +146,79 @@ def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, 
     assert info.split() == [stored]
     known = {"transparent": "00000000", "#f00": "ff0000ff", "#f008": "ff000088", "#00f": "0000ffff"}
     assert pixels(plate) == [known[c] for c in colors]
+
+
+@pytest.mark.parametrize("alpha", [1, 0.5])
+def test_stored_frames_keep_every_pixel_in_less_space(tmp_path, monkeypatch, alpha):
+    real, shots = Page.call, []
+
+    def call(self, method, *args, **kw):
+        result = real(self, method, *args, **kw)
+        if method == "Page.captureScreenshot":
+            shots.append(base64.b64decode(result["data"]))
+        return result
+
+    monkeypatch.setattr(Page, "call", call)
+    page = tmp_path / "a.html"
+    page.write_text(f"""<style>*{{margin:0}}</style><canvas width={W} height={H}></canvas><script>
+    const g=document.querySelector('canvas').getContext('2d');
+    window.__veFrame=i=>{{for(let x=0;x<{W};x++)for(let y=0;y<{H};y++){{
+      g.clearRect(x,y,1,1);g.fillStyle=`rgba(${{(x*7+i*40)%256}},${{y*2}},${{(x*y)%256}},{alpha})`;g.fillRect(x,y,1,1)}}}};
+    </script>""")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.3, 10, dict)
+    raw = media.run(["ffmpeg", "-v", "error", "-i", plate, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
+    assert raw == b"".join(Image.open(BytesIO(shot)).convert("RGBA").tobytes() for shot in shots)
+    packets = media.run(["ffprobe", "-v", "error", "-show_entries", "packet=size", "-of", "csv=p=0", plate]).stdout.split()
+    assert len(packets) == len(shots) == 3
+    assert sum(map(int, packets)) < 0.8 * sum(map(len, shots))
+    assert _animation.deflate(b"\x89PNG\r\n\x1a\nnot a png") == b"\x89PNG\r\n\x1a\nnot a png"
+
+
+def test_css_animation_starts_at_its_first_frame(tmp_path):
+    # The compositor sometimes showed the first frame of a transform animation from before the seek.
+    page = tmp_path / "a.html"
+    page.write_text(
+        "<style>*{margin:0}div{position:absolute;inset:0;background:#f00;animation:a 2s linear}"
+        "@keyframes a{from{transform:translateX(-100%)}}</style><div></div>"
+    )
+    for k in range(8):
+        plate = tmp_path / f"plate{k}.mkv"
+        _animation.animate(page, plate, W, H, 0.1, 10, dict)
+        assert pixels(plate)[0] == "00000000", k
+
+
+SLIDE = "[{transform:'translateX(-100%)'},{transform:'none'}],2000"
+# All three start inside the page's own frame function, after the seek of the animations already on the page.
+STARTED = {
+    "css-class": ("d.className='go'", ["00000000", "ff0000ff"]),
+    "script": (f"window.a??=d.animate({SLIDE})", ["00000000", "ff0000ff"]),
+    # A page that pauses its animation and sets the time itself keeps that time.
+    "own-clock": (f"const a=d.animate({SLIDE});a.pause();a.currentTime=i?0:2000", ["ff0000ff", "00000000"]),
+}
+
+
+@pytest.mark.parametrize("name", STARTED)
+def test_animation_started_by_the_frame_function_is_seeked(tmp_path, name):
+    start, expected = STARTED[name]
+    page = tmp_path / "a.html"
+    page.write_text(
+        "<style>*{margin:0}div{position:absolute;inset:0;background:#f00}.go{animation:a 100ms linear}"
+        "@keyframes a{from{transform:translateX(-100%)}}</style><div></div>"
+        f"<script>const d=document.querySelector('div');window.__veFrame=i=>{{{start}}}</script>"
+    )
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 4, 0.5, dict)
+    assert pixels(plate) == expected
+
+
+def test_motion_is_there_without_audio(tmp_path):
+    # A silent screen recording has motion but no audio levels.
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}</style><body><script>window.__veSeek=t=>{{const v=__veSignal(t).motion;{PAINT}}}</script>")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.3, 10, lambda: dict(audio=[], motion=[1.0], bucket_s=0.5))
+    assert pixels(plate) == ["ff0000ff"] * 3
 
 
 def group_is_gone(pgid):
