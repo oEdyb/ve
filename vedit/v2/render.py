@@ -4,7 +4,7 @@ import os
 import struct
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from errno import ELOOP
@@ -37,7 +37,7 @@ from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transi
 from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
 from .probe import gpu_format, grid, probe
-from .tools.builtin.cursor_zoom import samples
+from .tools.builtin.cursor_zoom import Point, samples
 
 Stamps = dict[str, tuple[int, ...] | None]
 
@@ -74,14 +74,33 @@ def _inset(i: int, w: int, h: int, layout: str, filters: list[str]) -> tuple[int
     return iw, ih, f"[p{i}_1][im{i}]alphamerge=shortest=1[ia{i}];[p{i}_0][ia{i}]overlay={x}:{y}:shortest=1,format=yuv420p[v{i}]"
 
 
-def _cursor_focus(screen: SourceTrack, start: float, duration: float) -> tuple[float, float]:
-    try:
-        points = [p for p in samples(Path(screen.path + ".cursor.json")) if start <= p[0] < start + duration]
-    except Refused:
-        points = []
-    if not points:
-        return 0.5, 0.5
-    return median(p[1] for p in points), median(p[2] for p in points)
+class _CursorFocus:
+    """Keep only the most recent recording, scoped to this render."""
+
+    def __init__(self) -> None:
+        self.key: tuple[Path, tuple[int, ...] | None] | None = None
+        self.points: list[Point] = []
+
+    def focus(self, screen: SourceTrack, start: float, duration: float) -> tuple[float, float]:
+        path = Path(screen.path + ".cursor.json")
+        stamp = _input_stamp(path)
+        key = (path, stamp)
+        if key != self.key:
+            try:
+                self.points = samples(path)
+            except Refused as e:
+                # A temporary read error must not publish a centered chunk or preview under an unchanged key.
+                cause = e.__cause__
+                if isinstance(cause, OSError) and (stamp is not None or not isinstance(cause, FileNotFoundError)):
+                    raise Refused(f"Cannot read cursor file {path}: {cause}", "Render again") from e
+                return 0.5, 0.5
+            self.key = key
+        first = bisect_left(self.points, (start,))
+        last = bisect_left(self.points, (start + duration,), lo=first)
+        points = self.points[first:last]
+        if not points:
+            return 0.5, 0.5
+        return median(p[1] for p in points), median(p[2] for p in points)
 
 
 def keep_sources(t: CompiledTimeline, out: Path) -> None:
@@ -192,6 +211,7 @@ def _video_span(
     filters: list[str],
     add: AddInput,
     add_video: Callable[[SourceTrack, float, float], tuple[int, str]],
+    cursor: _CursorFocus,
 ) -> None:
     parts: list[str] = []
     for i, (shot, a, b, active) in enumerate(segments(t, start, stop)):
@@ -210,7 +230,7 @@ def _video_span(
         zoom = next((op for op in reversed(active) if op.name == "zoom"), None)
         crop = ""
         if zoom and (z := float(zoom.args[1])) > 1:
-            fx, fy = _cursor_focus(screen, at - screen.offset_s, duration) if zoom_follow(zoom) == "cursor" else focus(zoom)
+            fx, fy = cursor.focus(screen, at - screen.offset_s, duration) if zoom_follow(zoom) == "cursor" else focus(zoom)
             crop = (
                 f"crop=trunc(iw/{z}/2)*2:trunc(ih/{z}/2)*2:'max(0,min(iw-ow,trunc(iw*{fx}-ow/2)))':'max(0,min(ih-oh,trunc(ih*{fy}-oh/2)))',"
             )
@@ -558,15 +578,28 @@ def _span(
     chunk: bool = False,
     project_dir: Path | None = None,
     decoder_threads: int = 0,
+    cursor: _CursorFocus | None = None,
 ) -> None:
     if chunk and encoder.endswith("_nvenc"):
         try:
-            _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=True, project_dir=project_dir, nvdec=True)
+            _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=True, project_dir=project_dir, nvdec=True, cursor=cursor)
             return
         except _DecodeFailed:
             # A GPU decode that fails, or yields a wrong frame grid, is done again on the CPU as before.
             pass
-    _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=chunk, project_dir=project_dir, decoder_threads=decoder_threads)
+    _encode(
+        t,
+        out,
+        start,
+        stop,
+        proxy,
+        encoder,
+        video_filter,
+        chunk=chunk,
+        project_dir=project_dir,
+        decoder_threads=decoder_threads,
+        cursor=cursor,
+    )
 
 
 def _encode(
@@ -582,6 +615,7 @@ def _encode(
     project_dir: Path | None = None,
     decoder_threads: int = 0,
     nvdec: bool = False,
+    cursor: _CursorFocus | None = None,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -607,7 +641,7 @@ def _encode(
 
     v, audio = not audio_only, not still and not chunk
     if v:
-        _video_span(t, start, stop, w, h, rate, filters, add, add_video)
+        _video_span(t, start, stop, w, h, rate, filters, add, add_video, cursor or _CursorFocus())
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
@@ -734,12 +768,16 @@ def input_stamps(t: CompiledTimeline) -> Stamps:
         paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
     stamps: Stamps = {}
     for path in paths:
-        try:
-            stats = [path.stat(), *_links(path)]
-            stamps[str(path)] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
-        except OSError:
-            stamps[str(path)] = None
+        stamps[str(path)] = _input_stamp(path)
     return stamps
+
+
+def _input_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        stats = [path.stat(), *_links(path)]
+        return tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    except OSError:
+        return None
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
@@ -845,8 +883,7 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
         if op.name in ("layout", "cam"):
             layouts.add(op.args[1])
         if op.name == "zoom" and zoom_follow(op) == "cursor":
-            path = screen.path + ".cursor.json"
-            cursor = _stamp(path) if Path(path).exists() else None
+            cursor = _input_stamp(Path(screen.path + ".cursor.json"))
         if op.name == "transition":
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
@@ -1076,6 +1113,7 @@ def _chunks(
     pieces = [(shot, piece) for shot in shots for piece in _pieces(t, shot, cache)]
     keys = [_chunk_key(t, shot, proxy, codec, encoder, piece) for shot, piece in pieces]
     order = list(range(len(pieces)))
+    cursor = _CursorFocus()
     patient = True
     for n, i in enumerate(order):
         (_, (lo, hi)), key = pieces[i], keys[i]
@@ -1099,7 +1137,7 @@ def _chunks(
                             cache.touch(reused)
                             reused.clear()
                             fresh = folder / "chunk.mp4"
-                            _span(t, fresh, lo, hi, proxy, encoder, chunk=True)
+                            _span(t, fresh, lo, hi, proxy, encoder, chunk=True, cursor=cursor)
                             # Never file a picture under the key of an input it was not made from.
                             if input_stamps(t) != inputs:
                                 raise Refused("An input changed while rendering", "Render again")

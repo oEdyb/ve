@@ -182,3 +182,74 @@ def test_external_stamps(project):
         before = play_cache.render_key(doc, root=project)
         path.write_bytes(b"second")
         assert play_cache.render_key(doc, root=project) != before
+
+
+def test_cursor_stamps_only_for_following_version(tmp_path):
+    from vedit.v2.core.schema import PRESETS, SourceTrack
+    from vedit.v2.snapshot import load_snapshot
+
+    screen = SourceTrack("c0", "screen", "screen.mp4", normalized_path="normalized.mp4")
+    fixed = Op("zoom", ("0s", "2", "dur=1s"))
+    follow = Op("zoom", ("1s", "2", "dur=1s", "follow=cursor"))
+    doc = replace(PRESETS["youtube"], state="edited", sources={"c0": screen}, versions={"follow": VersionPatch((follow,))})
+    doc = replace(doc, tracks=replace(doc.tracks, zooms=(fixed,)))
+    (tmp_path / "ve.json").write_bytes(msgspec.json.encode(doc))
+
+    def key(alt="follow"):
+        return load_snapshot(tmp_path, alt, None).key
+
+    path = tmp_path / "screen.mp4.cursor.json"
+    missing, main = key(), key(None)
+    path.write_text('[{"timeMs":1000,"cx":0.2,"cy":0.7}]')
+    os.utime(path, ns=(0, 0))
+    created = key()
+    assert created != missing
+    path.write_text('[{"timeMs":1000,"cx":0.4,"cy":0.7}]')
+    os.utime(path, ns=(0, 0))
+    edited = key()
+    assert edited != created
+    replacement = tmp_path / "replacement"
+    replacement.write_text('[{"timeMs":1000,"cx":0.6,"cy":0.7}]')
+    os.utime(replacement, ns=(0, 0))
+    replacement.replace(path)
+    assert key() != edited
+    assert key(None) == main
+    path.unlink()
+    assert key() == missing
+
+
+def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypatch):
+    from pathlib import Path
+
+    from vedit.v2 import render
+    from vedit.v2.core.schema import Refused
+
+    doc = load(project, 1)
+    zoom = Op("zoom", ("k1", "2", "follow=cursor"))
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="c0@0.3s"),), tracks=replace(doc.tracks, zooms=(zoom,)))
+    (project / "ve.json").write_bytes(msgspec.json.encode(doc))
+    path = project / "a.mp4.cursor.json"
+    path.write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    key = play_cache.render_key(doc, root=project)
+    target = play_cache.artifact(project, key)
+    monkeypatch.setattr(render, "auto_klippt", lambda t: False)
+    monkeypatch.setattr(render, "_encoders", lambda codec: ["libx264"])
+    read = Path.read_bytes
+    attempts = 0
+
+    def fail_once(file):
+        nonlocal attempts
+        if file == path:
+            attempts += 1
+            if attempts == 1:
+                raise OSError("Temporary read failure")
+        return read(file)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_once)
+    with pytest.raises(Refused, match="cursor"):
+        play.ensure_preview(project)
+    assert not target.exists()
+    assert not list((project / ".ve/cache/chunks").glob("*.mp4"))
+    assert play_cache.render_key(doc, root=project) == key
+    assert play.ensure_preview(project)[0] == target
+    assert target.is_file() and attempts == 2
