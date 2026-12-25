@@ -253,3 +253,23 @@ def test_uneven_frame_times_keep_the_shot_whole(tmp_path, monkeypatch):
     t = compile_timeline(doc, {})
     # Matroska counts in milliseconds, so 30 fps frames sit 33 or 34 ticks apart.
     assert renderer._pieces(t, t.shots[0]) == [(0, 120)]
+
+
+def test_delayed_video_keeps_the_whole_shot(tmp_path, monkeypatch):
+    path = tmp_path / "late.mp4"
+    media.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=36", "-itsoffset", "1",
+            "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", "-c:a", "aac", path,
+        ]
+    )  # fmt: skip
+    cache = Cache(tmp_path)
+    src = track(cache, path, "c0", "screen")
+    cache.db.close()
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "c0@0s", "c0@35s"),))
+    t = compile_timeline(doc, {})
+    whole = picture_frames(t, 0, 175, tmp_path, monkeypatch)
+    pieces = renderer._pieces(t, t.shots[0])
+    assert len(whole) == 175
+    assert [h for lo, hi in pieces for h in picture_frames(t, lo, hi, tmp_path, monkeypatch)] == whole
+    assert pieces == [(0, 175)]

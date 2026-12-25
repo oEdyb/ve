@@ -690,7 +690,12 @@ def _even_ticks(path: str, rate: Fraction) -> int:
     try:
         with Path(path).open("rb") as f:
             pts, scale = frame_times(f)
-    except (OSError, struct.error, LookupError, ValueError, ArithmeticError):
+        # Input seeks use the container clock. A later video start shifts every independent seek.
+        info = probe(Path(path))
+        video = next((s for s in info.streams if s.codec_type == "video"), None)
+        if not video or not video.start_time or video.start_time != info.format.get("start_time"):
+            return 0
+    except (OSError, struct.error, LookupError, ValueError, ArithmeticError, media.ToolFailed):
         return 0
     step = scale / rate
     return scale if step.denominator == 1 and len(pts) > 1 and bool((np.diff(pts) == step.numerator).all()) else 0

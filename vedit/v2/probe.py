@@ -16,6 +16,7 @@ from .mp4_index import indexed_grid
 
 class Stream(msgspec.Struct):
     codec_type: str
+    start_time: str = ""
     nb_frames: str = ""
     width: int = 0
     height: int = 0
