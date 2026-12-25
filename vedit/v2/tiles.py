@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import msgspec
+from PIL import Image
 
 from vedit import media
 
@@ -14,10 +15,12 @@ from .core.ops import duration, options, zoom_follow
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, screen_plate, segments
 from .layers import matte_for
+from .probe import probe
 from .render import render
 
 COUNT = 12
 PREROLL = 5
+STILLS = (".png", ".jpg", ".jpeg", ".webp")
 
 
 class _Stream(msgspec.Struct):
@@ -58,10 +61,11 @@ def _tracks(t: CompiledTimeline, shot: Shot, layout: str) -> list[SourceTrack]:
 
 def _probe(src: SourceTrack, windows: list[tuple[float, float]]) -> _Probe:
     # Pad the end: ffprobe stops at the first packet past it, and B-frames arrive out of order.
-    intervals = ",".join(f"{max(0, a - 0.1):.6f}%{b + 0.5:.6f}" for a, b in windows)
+    # A source no tile shows only needs its stream facts. Without an interval ffprobe would list every packet.
+    intervals = ",".join(f"{max(0, a - 0.1):.6f}%{b + 0.5:.6f}" for a, b in windows) or "%+#1"
     entries = "packet=pts,flags:stream=time_base,start_pts,pix_fmt,color_range,color_space:format=start_time"
     args = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"]
-    raw = media.run([*args, *(["-read_intervals", intervals] if windows else []), src.media]).stdout
+    raw = media.run([*args, "-read_intervals", intervals, src.media]).stdout
     return msgspec.json.decode(raw, type=_Probe)
 
 
@@ -107,10 +111,24 @@ def _lead(info: _Probe, position: float) -> float:
     return position - max(keys, default=0.0)
 
 
+def _plate_path(t: CompiledTimeline, op: Op) -> Path:
+    name = op.args[1]
+    return Path(t.doc.assets[name].path if name in t.doc.assets else name)
+
+
+def _renders_alone(path: Path) -> bool:
+    """Whether a plate shows the same picture from any start. Raises when it cannot be read, so the whole render reports it."""
+    if path.suffix.lower() not in STILLS:
+        probe(path)
+        return True
+    with Image.open(path) as im:
+        im.load()
+        return not getattr(im, "is_animated", False)
+
+
 def _plate_s(t: CompiledTimeline, op: Op, lo: int, stop: int) -> float:
     """Seconds of a plate decoded to reach a frame. Plates are read from their start, and a matte doubles the work."""
-    name = op.args[1]
-    if Path(t.doc.assets[name].path if name in t.doc.assets else name).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+    if _plate_path(t, op).suffix.lower() in STILLS:
         return 0
     opts = options(op.args)
     return (duration(opts.get("cue", "0s"), zero=True) + (stop - lo) / t.fps + 1) * (2 if opts.get("depth") == "behind" else 1)
@@ -128,9 +146,8 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
         if op.name == "zoom" and zoom_follow(op) == "cursor":
             return None
         if op.name == "place":
-            name = op.args[1]
-            path = Path(t.doc.assets[name].path if name in t.doc.assets else name)
-            if not path.is_file() or path.suffix.lower() in (".html", ".htm"):
+            path = _plate_path(t, op)
+            if path.suffix.lower() in (".html", ".htm") or not _renders_alone(path):
                 return None
             if not screen_plate(op):
                 whole += _plate_s(t, op, lo, min(b, hi))

@@ -129,7 +129,7 @@ def test_short_span_renders_whole(tmp_path, footage, rendered):
         inspect.look_span(t, 3, 3, tmp_path / "out")
 
 
-@pytest.mark.parametrize("case", ["cursor", "colour", "late plate"])
+@pytest.mark.parametrize("case", ["cursor", "colour", "late plate", "animated image"])
 def test_unproven_span_renders_whole(tmp_path, footage, rendered, case):
     files, cuts, ops = [footage / "a30.mp4"], [("c0", 0, 40, 1)], []
     if case == "cursor":
@@ -137,6 +137,10 @@ def test_unproven_span_renders_whole(tmp_path, footage, rendered, case):
     elif case == "colour":
         files.append(footage / "tagged.mp4")
         cuts = [("c0", 0, 20, 1), ("c1", 0, 20, 1)]
+    elif case == "animated image":
+        plate = tmp_path / "plate.png"
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=5:d=5", "-f", "apng", plate])
+        ops = [f"place f0 {plate} to=f1200"]
     else:
         # Every tile would decode the plate from its start.
         plate = make_video(tmp_path / "plate.mp4", seconds=5)
@@ -160,6 +164,34 @@ def test_missing_file_reports_the_whole_render_error(tmp_path, footage, missing)
             look()
         errors.append(re.sub(r"0x[0-9a-f]+", "", str(exc.value)))
     assert errors[0] == errors[1] and paths[missing].name in errors[0]
+
+
+@pytest.mark.parametrize("name", ["plate.png", "plate.mp4"])
+def test_broken_plate_between_tiles_reports_the_whole_render_error(tmp_path, footage, name):
+    plate = tmp_path / name
+    plate.write_bytes(
+        (footage / "plate.png").read_bytes() if name == "plate.png" else make_video(tmp_path / "ok.mp4", seconds=2).read_bytes()
+    )
+    t = project(tmp_path, [footage / "a30.mp4"], f"place f60 {plate} to=f90")
+    assert tiles._plan(t, 0, t.frames)
+    plate.write_bytes(b"bad")
+    with pytest.raises(media.ToolFailed):
+        inspect.look_span(t, 0, 40, tmp_path)
+
+
+def test_source_without_a_tile_is_not_scanned(tmp_path, footage, monkeypatch):
+    t = project(tmp_path, [footage / "a30.mp4", footage / "a60.mp4"], cuts=[("c0", 0, 2, 1), ("c1", 0, 0.2, 1), ("c0", 2, 39, 1)])
+    seen = {}
+    real = tiles._probe
+
+    def record(src, windows):
+        info = real(src, windows)
+        seen[Path(src.media).name] = len(windows), len(info.packets)
+        return info
+
+    monkeypatch.setattr(tiles, "_probe", record)
+    assert tiles._plan(t, 0, t.frames)
+    assert seen["a60.mp4"][0] == 0 and seen["a60.mp4"][1] <= 1 and seen["a30.mp4"][0] > 0
 
 
 def test_parallel_order_limit_and_first_error(monkeypatch):
