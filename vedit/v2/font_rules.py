@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from functools import cache, lru_cache
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from .core.schema import Op, Refused
 
 @cache
 def caption_rules() -> tuple[str, bool]:
-    """Only share an ASCII face if no active rule can test the requested charset."""
+    """Only share a face if no active rule can test the requested charset."""
     try:
         listing = media.run(["fc-conflist"]).stdout.decode().splitlines()
         paths = [Path(row[2:].split(": ", 1)[0]) for row in listing if row.startswith("+ ")]
@@ -35,15 +36,34 @@ def _match(pattern: str, fmt: str) -> str:
         raise Refused("Text needs fc-match to find a font", "Install fontconfig") from e
 
 
+_LATIN_MARKS_END = 0x036F
+
+
 @cache
-def _ascii_font() -> str | None:
+def _default_font() -> tuple[str, set[str]] | None:
+    """A fully covering winner stays first when adding a charset under the same rules."""
     if not caption_rules()[1]:
         return None
-    # Only reuse the unconstrained winner if it covers all printable ASCII.
-    path, _, coverage = _match("sans:bold", "%{file}\n%{charset}").partition("\n")
-    if "20-7e" in coverage.split():
-        return path
-    return None
+    try:
+        path, _, coverage = _match("sans:bold", "%{file}\n%{charset}").partition("\n")
+    except media.ToolStopped:
+        raise
+    except (UnicodeError, media.ToolFailed):
+        return None
+    if not path or "\x00" in path or "\n" in coverage:
+        return None
+    covered: set[str] = set()
+    previous = -1
+    for token in coverage.split():
+        if not re.fullmatch(r"[0-9a-f]{1,6}(-[0-9a-f]{1,6})?", token):
+            return None
+        first, _, last = token.partition("-")
+        start, end = int(first, 16), int(last or first, 16)
+        if not previous < start <= end <= 0x10FFFF:
+            return None
+        covered.update(map(chr, range(start, min(end, _LATIN_MARKS_END) + 1)))
+        previous = end
+    return (path, covered) if covered else None
 
 
 @lru_cache(maxsize=128)
@@ -53,9 +73,12 @@ def _font(charset: str) -> str:
 
 
 def font_path(text: str) -> str:
-    if text.isascii() and all(c.isprintable() or c.isspace() for c in text) and (font := _ascii_font()):
-        return font
-    return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
+    chars = {c for c in text if not c.isspace()}
+    if all(ord(c) <= _LATIN_MARKS_END and c.isprintable() for c in chars):
+        default = _default_font()
+        if default and chars <= default[1]:
+            return default[0]
+    return _font(" ".join(sorted(f"{ord(c):x}" for c in chars)))
 
 
 @cache
