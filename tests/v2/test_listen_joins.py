@@ -245,3 +245,11 @@ _write_packets([(Path("tone.wav"), 0, 0.5, Path(f"clip{i}.wav")) for i in range(
     media.run([sys.executable, "-c", script], cwd=tmp_path)
     for i in range(16):
         assert len(samples(str(tmp_path / f"clip{i}.wav"))) == 12000
+
+
+def test_indeterminate_limit_keeps_normal_batches(tmp_path):
+    source = tmp_path / "tone.wav"
+    source.write_bytes(b"RIFF0000WAVE")
+    with patch.object(inspect.os, "sysconf", return_value=-1), patch.object(media, "run") as run:
+        inspect._write_packets([(source, 0, 0.5, tmp_path / f"{i}.wav") for i in range(17)])
+    assert [call.args[0].count("-i") for call in run.call_args_list] == [16, 1]
