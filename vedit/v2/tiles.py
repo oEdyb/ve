@@ -163,9 +163,8 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
             if not screen_plate(op):
                 whole += _plate_s(t, op, lo, min(b, hi))
         if options(op.args).get("depth") == "behind":
-            matte, _ = matte_for(t, options(op.args).get("matte", ""), lo, hi)
-            if not Path(matte).is_file():
-                return None
+            # Read the header even where no tile shows the cutout, so a broken matte fails as the whole render does.
+            probe(Path(matte_for(t, options(op.args).get("matte", ""), lo, hi)[0]))
 
     frames = [a + n for n in sampled(b - a)]
     windows: dict[str, list[tuple[float, float]]] = {}
