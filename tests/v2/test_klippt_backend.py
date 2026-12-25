@@ -406,3 +406,37 @@ def test_cross_cut_layout_retries_font_failure_and_expires_after_render(worker, 
         assert [a["text"]["fontFamily"] for a in annotations] == families
         assert [a["text"]["content"] for a in annotations] == ["one two" if f == "sans-serif" else "one\ntwo" for f in families]
     assert calls == ["one two"] * 3
+
+
+def test_native_caption_work_follows_output(worker, tmp_path, monkeypatch):
+    laid_out = []
+
+    def layout(text, *, layouts):
+        laid_out.append(text)
+        return [text], "sans-serif"
+
+    monkeypatch.setattr("vedit.v2.render.scene_text", layout)
+    tracks = replace(
+        ZOOM,
+        texts=tuple(Op("text", (f"f{i * 15}", word, "dur=0.5s"), word) for i, word in enumerate(("one", "two", "three", "four"))),
+        audio_fx=(Op("audio-fx", ("k1", "gain=-6dB")),),
+    )
+    t = timeline(tracks=tracks)
+    render(t, tmp_path / "frame.png", start=20)
+    assert laid_out == ["two"]
+    scene = worker.requests[-1]["scene"]
+    assert [a["id"] for a in scene["annotations"]] == ["two"]
+    assert scene["zoomRegions"] == compile_scene(t)["zoomRegions"]
+
+    laid_out.clear()
+    render(t, tmp_path / "boundary.png", start=30)
+    assert laid_out == ["two", "three"]
+
+    laid_out.clear()
+    render(t, tmp_path / "sound.wav")
+    scene = worker.requests[-1]["scene"]
+    assert not laid_out and not scene["annotations"]
+    assert scene["clips"][0]["volume"] == pytest.approx(10 ** (-6 / 20))
+
+    render(t, tmp_path / "movie.mp4")
+    assert laid_out == ["one", "two", "three", "four"]

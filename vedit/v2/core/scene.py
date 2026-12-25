@@ -104,7 +104,12 @@ def text_height(lines: int, width: int, height: int) -> float:
 
 
 def compile_scene(
-    compiled: CompiledTimeline, proxy: bool = False, *, layout_text: Callable[[str], tuple[list[str], str]] | None = None
+    compiled: CompiledTimeline,
+    proxy: bool = False,
+    *,
+    layout_text: Callable[[str], tuple[list[str], str]] | None = None,
+    audio_only: bool = False,
+    still_frame: int | None = None,
 ) -> dict[str, object]:
     t = compiled
     if reasons := klippt_unsupported(t):
@@ -121,6 +126,14 @@ def compile_scene(
         if op.name == "audio-fx":
             gains_db[op.args[0]] = gains_db.get(op.args[0], 0.0) + gain_db(op)
     gains = {cut_id: 10 ** (db / 20) for cut_id, db in gains_db.items()}
+    # Keep neighbouring frames for cumulative source-time rounding at caption boundaries.
+    # Zoom and camera motion can depend on regions outside the requested frame.
+    regions = [
+        (op, lo, hi)
+        for op, lo, hi in t.pins
+        if not audio_only
+        and (op.name in ("zoom", "cam") or (op.name in ("text", "hook") and (still_frame is None or lo - 1 <= still_frame <= hi)))
+    ]
     for i, s in enumerate(t.shots):
         tracks = t.tracks(s)
         screen = tracks[0]
@@ -160,7 +173,7 @@ def compile_scene(
             clips[-1]["volume"] = gains[s.id]
         if s.speed != 1:
             speeds.append(dict(clipIndex=i, startSec=first, endSec=last, speed=s.speed))
-        for op, lo, hi in t.pins:
+        for op, lo, hi in regions:
             if hi <= s.start_frame or lo >= s.end_frame:
                 continue
             region = dict(
