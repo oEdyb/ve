@@ -301,8 +301,10 @@ def test_damage_ffmpeg_reports_is_decoded_on_the_cpu(tmp_path, monkeypatch):
     t = compile_timeline(doc, {})
     attempts = _attempts(monkeypatch, tmp_path)
     cpu, out = tmp_path / "cpu.mp4", tmp_path / "out.mp4"
-    renderer._encode(t, cpu, 0, t.frames, True, "h264_nvenc", chunk=True)
-    renderer._span(t, out, 0, t.frames, True, "h264_nvenc", chunk=True)
+    # CPU error concealment varies with frame scheduling on this damaged input.
+    # Pin both CPU runs to one decoder thread so their frames are comparable.
+    renderer._encode(t, cpu, 0, t.frames, True, "h264_nvenc", chunk=True, decoder_threads=1)
+    renderer._span(t, out, 0, t.frames, True, "h264_nvenc", chunk=True, decoder_threads=1)
     assert [hw for hw, _ in attempts] == [False, True, False]
     # The GPU run's pictures differ, so only the retry on the CPU gives today's chunk.
     assert attempts[1][1].read_bytes() != cpu.read_bytes()
