@@ -139,3 +139,36 @@ def test_room_counts_memory_not_the_queue(tmp_path, monkeypatch):
         os.close(waiter)
     monkeypatch.setattr(gpu, "_memory", lambda: (8192, 1500))
     assert not gpu.room(vram)
+
+
+def test_zoom_segments_check_the_full_decoder_budget_before_leasing(tmp_path, monkeypatch):
+    from vedit.v2.core.ops import parse_op
+    from vedit.v2.core.schema import Tracks
+
+    path = _source(tmp_path / "source.mp4", "h264", "yuv420p")
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", str(path), width=320, height=180, duration_s=3)},
+        cuts=(CutItem("k1", "c0", "f0", "f90"),),
+        tracks=Tracks(zooms=tuple(parse_op(f"zoom f{i} 2 dur=0.1s") for i in range(3, 83, 8))),
+    )
+    costs = []
+    run = media.run
+
+    def room(mb):
+        costs.append(mb)
+        return mb <= 8192
+
+    def simulate(args, **kwargs):
+        if "-an" in args:
+            assert "-hwaccel" not in args
+            args[args.index("-c:v") + 1] = "libx264"
+            args[args.index("-cq")] = "-crf"
+            args[args.index("p2")] = "veryfast"
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    monkeypatch.setattr(gpu, "room", room)
+    monkeypatch.setattr(media, "run", simulate)
+    renderer._span(compile_timeline(doc, {}), tmp_path / "out.mp4", 0, 90, True, "h264_nvenc", chunk=True)
+    assert costs == [10100]  # 21 inputs at 450 MB each plus 650 MB for the encoder and process.

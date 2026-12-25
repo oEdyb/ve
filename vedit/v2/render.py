@@ -546,9 +546,7 @@ def _span(
     project_dir: Path | None = None,
     decoder_threads: int = 0,
 ) -> None:
-    # Decoding on the GPU too saves most of the CPU time of a chunk. A chunk decodes at most a screen and a camera.
-    # Their decoders only add memory. When the GPU has too little now, the CPU decodes as before rather than wait for it.
-    if chunk and encoder.endswith("_nvenc") and gpu.room(media.vram_mb(2, 1)):
+    if chunk and encoder.endswith("_nvenc"):
         try:
             _encode(t, out, start, stop, proxy, encoder, video_filter, chunk=True, project_dir=project_dir, nvdec=True)
             return
@@ -650,6 +648,11 @@ def _encode(
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
             if decoder_threads:
                 args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
+            # Each segment can open a fresh pair of decoders. Check the same command that the lease will count.
+            if "-hwaccel" in args:
+                need = media.gpu_need([str(a) for a in (*args, tmp)])
+                if need and not gpu.room(need.vram_mb):
+                    raise _DecodeFailed("Insufficient GPU memory for all decoder inputs")
             try:
                 with _streamed(windows) as stdin:
                     media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
