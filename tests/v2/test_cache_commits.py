@@ -134,6 +134,53 @@ def test_gc_between_lookup_and_use(tmp_path, timeline, chunks, monkeypatch):
     cache.db.close()
 
 
+@pytest.mark.parametrize("moment", ["before link", "before register", "after register"])
+def test_gc_around_publishing_a_new_chunk(tmp_path, timeline, chunks, monkeypatch, moment):
+    path = Cache(tmp_path).chunk(renderer._chunk_key(timeline, timeline.shots[0], True, "h264", "libx264"))
+    span, register = renderer._span, Cache.register
+    raced = []
+
+    def gc():
+        # Another process rendered and registered the same chunk, then gc evicted it.
+        if not raced:
+            raced.append(True)
+            other = Cache(tmp_path)
+            register(other, path.stem, "chunk", path)
+            assert other.evict_lru(0) == [path.stem]
+            other.db.close()
+
+    def spanned(*args, **kwargs):
+        span(*args, **kwargs)
+        if moment == "before link":
+            gc()
+
+    def registered(self, *args):
+        if moment == "before register":
+            gc()
+        register(self, *args)
+        if moment == "after register":
+            gc()
+
+    monkeypatch.setattr(renderer, "_span", spanned)
+    monkeypatch.setattr(Cache, "register", registered)
+    rendered, _, data = chunks()
+    assert raced and (rendered, data) == (SHOTS, expected(timeline))
+    assert len(chunks.spans) == SHOTS + (moment != "after register")
+
+
+def test_chunk_that_keeps_vanishing_stops_the_render(chunks, timeline, monkeypatch):
+    span = renderer._span
+
+    def vanishing(t, out, *args, **kwargs):
+        span(t, out, *args, **kwargs)
+        out.unlink()
+
+    monkeypatch.setattr(renderer, "_span", vanishing)
+    with pytest.raises(FileNotFoundError):
+        chunks()
+    assert chunks.spans == [timeline.shots[0].start_frame] * 3
+
+
 def test_touch_keeps_pins_and_sets_lru_order(tmp_path):
     cache = Cache(tmp_path)
     for key in "abc":

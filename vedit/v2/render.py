@@ -578,24 +578,28 @@ def _chunks(
         for i, shot in enumerate(shots):
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
-            # The hardlink keeps this render's file alive even if gc runs before the mux. If gc got there first, render it again.
             link = folder / f"{encoder}-{i}.mp4"
-            try:
-                hit = cache.reusable(key, path)
-                if hit:
+            for attempt in range(3):
+                try:
+                    hit = cache.reusable(key, path)
+                    if not hit:
+                        cache.touch(reused)
+                        reused.clear()
+                        _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                    # From here gc can drop the cache entry but not this render's file.
                     link.hardlink_to(path)
-            except FileNotFoundError:
-                hit = False
-            if hit:
-                reused.append(key)
-            else:
-                cache.touch(reused)
-                reused.clear()
-                _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
-                link.hardlink_to(path)
-                # Commit each new chunk now, so a killed render keeps it.
-                cache.register(key, "chunk", path)
-                rendered += 1
+                    if hit:
+                        reused.append(key)
+                    else:
+                        # Commit each new chunk now, so a killed render keeps it.
+                        cache.register(key, "chunk", path)
+                        rendered += 1
+                    break
+                except FileNotFoundError:
+                    # gc removed the chunk before it was linked or registered. Treat it as a miss.
+                    link.unlink(missing_ok=True)
+                    if attempt == 2:
+                        raise
             us = round(shot.end_frame * tick) - round(shot.start_frame * tick)
             stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
     cache.touch(reused)
