@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import os
 import signal
 import subprocess
@@ -296,3 +297,26 @@ def test_sigterm_during_capture_leaves_nothing_behind(project):
         proc.wait()
     assert len(chromes) == 1 and group_is_gone(chromes[0])
     assert not any(assets.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+def test_chrome_goes_when_ve_is_killed(project):
+    # SIGKILL runs no cleanup in ve, so Chrome has to notice on its own.
+    solid(project / "a.html", ["#f00"])
+    ve = [sys.executable, "-c", "import sys; from vedit.v2.cli import main; sys.exit(main())"]
+    proc = subprocess.Popen([*ve, "run", "html", "file=a.html", "target=0s", "dur=30s", "fps=60"], cwd=project, stdout=subprocess.DEVNULL)
+    chromes = []
+    try:
+        deadline = time.monotonic() + 60
+        while not any((project / ".ve/assets").glob("tmp*/tmp*/000003.png")):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        listing = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+        chromes = [int(pid) for pid, parent in map(str.split, listing.splitlines()) if int(parent) == proc.pid]
+        proc.kill()
+        proc.wait()
+        assert len(chromes) == 1 and group_is_gone(chromes[0])
+    finally:
+        for pgid in chromes:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)

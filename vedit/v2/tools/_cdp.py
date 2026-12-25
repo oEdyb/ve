@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -122,8 +123,11 @@ class Page:
 @contextmanager
 def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
     profile = folder / "profile"
+    # A SIGKILL of ve runs no cleanup. On Linux the kernel then kills Chrome, which takes its helpers with it.
+    reaper = ["setpriv", "--pdeathsig", "KILL"] if shutil.which("setpriv") else []
     proc = media.spawn(
         [
+            *reaper,
             "google-chrome-stable",
             "--headless=new",
             "--hide-scrollbars",
