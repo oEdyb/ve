@@ -9,7 +9,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from errno import ELOOP
 from fractions import Fraction
-from functools import partial
+from functools import lru_cache, partial
 from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
@@ -767,6 +767,16 @@ def _even_ticks(path: Path, rate: Fraction) -> int:
     return scale if step.denominator == 1 and len(pts) > 1 and bool((np.diff(pts) == step.numerator).all()) else 0
 
 
+def _grid_rule() -> str:
+    """Name the code and FFprobe that judged a frame grid, so an answer is measured again when the rule may have changed."""
+    return hashlib.sha256(msgspec.json.encode((CODE, _ffprobe()))).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _ffprobe() -> bytes:
+    return media.run(["ffprobe", "-version"], nice=True).stdout
+
+
 def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> int:
     """Step in program frames, counted from a segment's start, at which a piece may start, or 0 to keep the shot whole.
 
@@ -788,7 +798,7 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
         rate = Fraction(src.fps_num, src.fps_den)
         path = _opened(src.media)
         measure = partial(_even_ticks, path, rate)
-        ticks = cache.frame_grid(path, str(rate), measure) if cache else measure()
+        ticks = cache.frame_grid(path, f"{rate} {_grid_rule()}", measure) if cache else measure()
         if not ticks:
             return 0
         for step in (speed * rate / canvas, ticks / canvas):

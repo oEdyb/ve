@@ -277,6 +277,29 @@ def test_delayed_video_keeps_the_whole_shot(tmp_path, monkeypatch):
     assert pieces == [(0, 175)]
 
 
+def test_remembered_frame_grid_is_measured_again_by_new_code(tmp_path, monkeypatch):
+    path = tmp_path / "late.mp4"
+    media.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=36", "-itsoffset", "1",
+            "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", "-c:a", "aac", path,
+        ]
+    )  # fmt: skip
+    cache = Cache(tmp_path)
+    src = track(cache, path, "c0", "screen")
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "c0@0s", "c0@35s"),))
+    t = compile_timeline(doc, {})
+    try:
+        # A build whose rule missed the delayed start remembered a grid for this file.
+        with monkeypatch.context() as old:
+            old.setattr(renderer, "_even_ticks", lambda path, rate: 15360)
+            assert len(renderer._pieces(t, t.shots[0], cache)) == 2
+        monkeypatch.setattr(renderer, "CODE", [*renderer.CODE, ("newer.py", 1, 1)])
+        assert renderer._pieces(t, t.shots[0], cache) == [(0, 175)]
+    finally:
+        cache.db.close()
+
+
 def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
     path = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
