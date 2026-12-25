@@ -15,7 +15,7 @@ from vedit.v2.cli import main
 from vedit.v2.core.scene import compile_scene, klippt_unsupported
 from vedit.v2.core.schema import PRESETS, BackendUnavailable, Canvas, CommitInfo, CutItem, Op, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
-from vedit.v2.inspect import look_at
+from vedit.v2.inspect import look_at, look_clip
 from vedit.v2.render import render
 from vedit.v2.store import save
 
@@ -149,68 +149,86 @@ def worker(monkeypatch):
                 thread.join()
 
 
-@pytest.mark.parametrize("backend", ["auto", "klippt"])
-def test_warm_worker(worker, tmp_path, backend):
+def test_warm_worker(worker, tmp_path):
     assert klippt.Client().hello()["gpu"] == "mock"
-    assert render(timeline(), tmp_path / "video.mp4", backend=backend).read_bytes() == b"gpu"
+    assert render(timeline(), tmp_path / "video.mp4", backend="klippt").read_bytes() == b"gpu"
     req = worker.requests[-1]
     assert req["output"] == dict(path=str(tmp_path / "video.mp4"), kind="video", codec="h264", profile="master")
     assert "range" not in req
-    assert look_at(timeline(), 12, tmp_path).read_bytes() == b"gpu"
+    assert render(timeline(), tmp_path / "f.png", True, backend="klippt", start=12, end=13).read_bytes() == b"gpu"
     req = worker.requests[-1]
     assert req["range"] == dict(start=12, end=13)
     assert req["output"]["kind"] == "still" and req["output"]["profile"] == "proxy"
 
 
-def test_fallback(worker, tmp_path, monkeypatch):
-    # The backend-selection fixture has no media files. Stub the full FFmpeg
-    # pass before fingerprinting, and exercise real chunk I/O in test_chunk_render.
-    def ffmpeg(t, out, root, proxy, codec, inputs, **_):
+ZOOM = Tracks(zooms=(Op("zoom", ("0.5s", "2", "dur=1s"), "z"),))
+
+
+@pytest.fixture
+def cpu(monkeypatch):
+    """Stand in for FFmpeg, whose real output test_chunk_render covers, and record what it drew."""
+    drawn = []
+
+    def chunked(t, out, root, proxy, codec, inputs, **_):
+        drawn.append("proxy" if proxy else "final")
         out.write_bytes(b"cpu")
         return dict(total=len(t.shots), rendered=len(t.shots), reused=0)
 
-    monkeypatch.setattr("vedit.v2.render._chunked", ffmpeg)
+    def span(t, out, start, stop, *_, **__):
+        drawn.append((start, stop))
+        out.write_bytes(b"cpu")
+
+    monkeypatch.setattr("vedit.v2.render._chunked", chunked)
+    monkeypatch.setattr("vedit.v2.render._span", span)
+    return drawn
+
+
+def test_fallback(worker, cpu, tmp_path, monkeypatch):
     out = tmp_path / "out.mp4"
-    assert render(j_cut(), out).read_bytes() == b"cpu"
-    assert render(timeline(), out, backend="ffmpeg").read_bytes() == b"cpu"
+    t = timeline(tracks=ZOOM)
+    assert render(t, out, backend="ffmpeg").read_bytes() == b"cpu"
+    assert render(replace(j_cut(), pins=t.pins), out).read_bytes() == b"cpu"
     with pytest.raises(BackendUnavailable, match="J/L"):
         render(j_cut(), out, backend="klippt")
     assert not worker.requests
     worker.error = "unsupported_feature"
-    assert render(timeline(), out).read_bytes() == b"cpu"
+    assert render(t, out).read_bytes() == b"cpu"
     assert worker.requests[-1]["op"] == "render"
     with pytest.raises(BackendUnavailable, match="unsupported_feature"):
-        render(timeline(), out, backend="klippt")
+        render(t, out, backend="klippt")
     worker.error = "missing_media"
-    assert render(timeline(), out).read_bytes() == b"cpu"
+    assert render(t, out).read_bytes() == b"cpu"
     with pytest.raises(Refused, match="missing_media"):
-        render(timeline(), out, backend="klippt")
+        render(t, out, backend="klippt")
     monkeypatch.setenv("VE_RENDER_BIN", str(tmp_path / "missing"))
+    assert render(t, out).read_bytes() == b"cpu"
     with pytest.raises(BackendUnavailable, match="executable"):
-        render(timeline(), out, backend="klippt")
+        render(t, out, backend="klippt")
 
 
-def test_preview_uses_chunks(worker, tmp_path, monkeypatch):
-    # A whole preview must keep unchanged shots, so auto skips ve-render for it. Finals, stills and --backend klippt do not.
-    chunked = []
-
-    def ffmpeg(t, out, root, proxy, codec, inputs, **_):
-        chunked.append(proxy)
-        out.write_bytes(b"cpu")
-        return dict(total=len(t.shots), rendered=len(t.shots), reused=0)
-
-    monkeypatch.setattr("vedit.v2.render._chunked", ffmpeg)
-    out = tmp_path / "proxy.mp4"
-    assert render(timeline(), out, proxy=True, project_dir=tmp_path).read_bytes() == b"cpu"
-    assert render(timeline(), out, proxy=True).read_bytes() == b"cpu"
-    assert chunked == [True, True] and not worker.requests
-    assert render(timeline(), out, proxy=True, backend="klippt").read_bytes() == b"gpu"
-    assert worker.requests[-1]["output"]["profile"] == "proxy"
-    assert render(timeline(), tmp_path / "final.mp4").read_bytes() == b"gpu"
-    assert worker.requests[-1]["output"]["profile"] == "master"
-    assert render(timeline(), tmp_path / "f.png", proxy=True, start=12, end=13).read_bytes() == b"gpu"
-    assert worker.requests[-1]["output"]["kind"] == "still"
-    assert chunked == [True, True]
+@pytest.mark.parametrize(
+    ("t", "drawn_by"),
+    [
+        (timeline(), b"cpu"),
+        (timeline(tracks=Tracks(texts=(Op("text", ("k1", "Hi"), "t"),))), b"cpu"),
+        (timeline("split", True), b"cpu"),
+        # FFmpeg would jump to this zoom in one frame and leave the webcam out of these layouts.
+        (timeline(tracks=ZOOM), b"gpu"),
+        (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "fullscreen")),))), b"gpu"),
+        (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "emphasis")),))), b"gpu"),
+    ],
+    ids=["cuts", "text", "split", "zoom", "fullscreen", "emphasis"],
+)
+def test_preview_stills_and_final_use_one_renderer(worker, cpu, tmp_path, t, drawn_by):
+    assert not klippt_unsupported(t)
+    outputs = [
+        render(t, tmp_path / "preview.mp4", proxy=True),
+        render(t, tmp_path / "final.mp4", project_dir=tmp_path),
+        look_at(t, 12, tmp_path),
+        look_clip(t, 0, 1, tmp_path),
+    ]
+    assert [out.read_bytes() for out in outputs] == [drawn_by] * 4
+    assert bool(cpu) != bool(worker.requests)
 
 
 def test_disconnect_and_connect_retry(worker, tmp_path, monkeypatch):

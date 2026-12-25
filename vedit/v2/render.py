@@ -21,7 +21,7 @@ from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
-from .core.scene import FALLBACK, compile_scene, klippt_unsupported
+from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
 from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
@@ -78,6 +78,10 @@ def keep_sources(t: CompiledTimeline, out: Path) -> None:
         raise Refused("Would overwrite source", "ve render --out new.mp4")
 
 
+def auto_klippt(t: CompiledTimeline) -> bool:
+    return needs_klippt(t) and klippt.available() is not None and not klippt_unsupported(t)
+
+
 def render(
     t: CompiledTimeline,
     out: Path,
@@ -107,9 +111,8 @@ def render(
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
     partial_proxy = proxy and not full and project_dir is not None and not video_filter
-    # A preview video reuses every unchanged shot from the chunk cache. ve-render would encode all of it again.
-    chunked_proxy = partial_proxy or (proxy and full and not still and not audio_only)
-    if backend == "klippt" or (backend == "auto" and not chunked_proxy and klippt.available()):
+    # The timeline alone decides, so a preview, its stills and the final look the same. FFmpeg keeps finished shots, ve-render keeps none.
+    if backend == "klippt" or (backend == "auto" and not partial_proxy and auto_klippt(t)):
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)

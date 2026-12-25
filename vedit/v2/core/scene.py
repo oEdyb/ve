@@ -77,6 +77,11 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
     return reasons
 
 
+def needs_klippt(t: CompiledTimeline) -> bool:
+    """FFmpeg jumps to a zoom in one frame and draws no webcam for these cam modes. ve-render eases the zoom and draws both."""
+    return any(op.name == "zoom" or (op.name == "cam" and op.args[1] in ("fullscreen", "emphasis")) for op, _, _ in t.pins)
+
+
 def compile_scene(compiled: CompiledTimeline, proxy: bool = False) -> dict[str, object]:
     t = compiled
     if reasons := klippt_unsupported(t):
