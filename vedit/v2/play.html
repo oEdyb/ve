@@ -394,6 +394,8 @@ class Pane {
     if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", retry));
   }
 
+  get failed() { return this.message?.kind === "warn"; }
+
   drop() {
     if (this.video) release(this.video);
     this.video = null;
@@ -1373,6 +1375,8 @@ function connect() {
     for (const p of panes()) if (!p.target.rev) p.refresh(fp);
     if (comments_generation !== undefined) freshNotes(comments_generation);
   });
+  // The snapshot is often the same after a reconnect, so the rev event alone would not retry what failed meanwhile.
+  es.addEventListener("open", () => { for (const p of panes()) if (p.failed) p.load(); });
 }
 
 const params = new URLSearchParams(location.search);
