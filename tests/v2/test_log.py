@@ -280,15 +280,25 @@ def test_stage_log_checks_changed_headers_past_page(ve, tmp_path):
         store.history(tmp_path, limit=1, cache=cache)
 
 
-@pytest.mark.parametrize("warm", [None, {"before": 2}, {"limit": 1}], ids=["cold", "cached-tail", "cached-head"])
-def test_stage_log_does_not_mix_histories_after_restore(ve, tmp_path, monkeypatch, warm):
+@pytest.mark.parametrize(
+    "warm, replacement_revs",
+    [
+        (None, (1, 2)),
+        ({"before": 2}, (1, 2)),
+        ({"limit": 1}, (1, 2)),
+        ({}, (1, 2)),
+        ({"before": 2}, (1,)),
+    ],
+    ids=["cold", "cached-tail", "cached-head", "fully-cached", "missing-head"],
+)
+def test_stage_log_does_not_mix_histories_after_restore(ve, tmp_path, monkeypatch, warm, replacement_revs):
     ve("init", "a")
     ve("do", "text k1 hi")
     folder = tmp_path / ".ve/history"
     backup = tmp_path / "backup"
     replacement = tmp_path / "replacement"
     replacement.mkdir()
-    for rev in (1, 2):
+    for rev in replacement_revs:
         doc = store.load(tmp_path, rev)
         store.atomic(replacement / f"r{rev}.json", replace(doc, commit=replace(doc.commit, msg="temporary")))
 
@@ -302,12 +312,12 @@ def test_stage_log_does_not_mix_histories_after_restore(ve, tmp_path, monkeypatc
         return result
 
     cache = store.HistoryCache()
-    if warm:
+    if warm is not None:
         store.history(tmp_path, cache=cache, **warm)
     with monkeypatch.context() as patch:
         patch.setattr(store, "_history_files", swap_after_scan)
         page = store.history(tmp_path, cache=cache)
-    assert [entry.get("msg", "") for entry in page["entries"]] == ["temporary", "temporary"]
+    assert [(entry["rev"], entry.get("msg")) for entry in page["entries"]] == [(rev, "temporary") for rev in reversed(replacement_revs)]
     folder.rename(replacement)
     backup.rename(folder)
     restored = store.history(tmp_path, cache=cache)
