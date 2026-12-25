@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 
 import msgspec
 import pytest
@@ -253,3 +254,54 @@ def test_cursor_read_error_publishes_neither_chunk_nor_preview(project, monkeypa
     assert play_cache.render_key(doc, root=project) == key
     assert play.ensure_preview(project)[0] == target
     assert target.is_file() and attempts == 2
+
+
+def test_render_waiting_behind_another_skips_a_replaced_snapshot(server, project, monkeypatch):
+    class Turnstile:  # Signal when a different thread has to wait for the work lock
+        def __init__(self):
+            self.lock, self.waiting = threading.RLock(), threading.Event()
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                self.waiting.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    started, finish, rendered = threading.Event(), threading.Event(), []
+
+    def slow_render(t, out, *, proxy):
+        rendered.append(t.frames)
+        started.set()
+        assert finish.wait(30)
+        return fake_render(t, out, proxy=proxy)
+
+    def edit(n):
+        doc = json.loads((project / "ve.json").read_text())
+        doc["over"]["bump"] = n
+        (project / "ve.json").write_text(json.dumps(doc))
+        return json.loads(request(server, "GET", "/api/state")[2])["fp"]
+
+    def post(fp, into):
+        into.append(request(server, "POST", f"/api/render?fp={fp}", JSON))
+
+    work = Turnstile()
+    monkeypatch.setattr(play, "_WORK", work)
+    monkeypatch.setattr(play, "render", slow_render)
+    first, second = [], []
+    threads = [threading.Thread(target=post, args=(edit(1), first))]
+    threads[0].start()
+    try:
+        assert started.wait(30)
+        threads.append(threading.Thread(target=post, args=(edit(2), second)))
+        threads[1].start()
+        assert work.waiting.wait(10)
+        edit(3)  # the second snapshot is replaced before its turn comes
+    finally:
+        finish.set()
+        for thread in threads:
+            thread.join(30)
+    assert first[0][0] == 200
+    assert second[0][0] == 409 and json.loads(second[0][2])["code"] == "STALE_TARGET"
+    assert len(rendered) == 1
