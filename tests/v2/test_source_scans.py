@@ -171,3 +171,21 @@ def test_cursor_focus_retries_after_transient_read_failure(tmp_path, monkeypatch
     assert cursor.focus(screen, 0, 1) == (0.2, 0.7)
     assert cursor.focus(screen, 0, 1) == (0.2, 0.7)
     assert attempts == 2
+
+
+def test_unused_preserves_phrase_order_when_midpoints_go_backwards():
+    words = Scans([WordTiming(0, 3, "Straße!"), WordTiming(1, 1.2, "one two"), WordTiming(2, 2, "three")])
+    gaps = [UnusedGap("c0", i, i + 1, 0, 0, (), (), ()) for i in range(4)]
+    rows = search_unused(gaps, {"c0": words}, "strasse one two")
+    assert [row["match"] for row in rows] == ["c0@0.00s"]
+    assert words.passes == 1
+
+
+def test_windows_match_filter_for_nonfinite_bounds_and_broad_ranges():
+    inf, nan = float("inf"), float("nan")
+    for stamps in ([], [nan], [-inf, 0, 1, 1, 2, inf], [2, nan, 1, -inf, 1, inf, 0]):
+        rows = [WordTiming(t, t, "x") for t in stamps]
+        window = word_windows({"c": rows}, start)
+        for lo in (-inf, 0, 1, 2, inf, nan):
+            for hi in (-inf, 0, 1, 2, inf, nan):
+                assert list(window("c", lo, hi)) == [(i, w) for i, w in enumerate(rows) if lo <= w.start_s < hi]
