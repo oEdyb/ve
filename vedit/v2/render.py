@@ -1,6 +1,7 @@
 import hashlib
 import math
 import os
+import shutil
 import struct
 import threading
 import time
@@ -9,7 +10,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from errno import ELOOP
 from fractions import Fraction
-from functools import partial
+from functools import lru_cache, partial
 from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
@@ -805,6 +806,29 @@ def _even_ticks(path: Path, rate: Fraction) -> int:
     return scale if step.denominator == 1 and len(pts) > 1 and bool((np.diff(pts) == step.numerator).all()) else 0
 
 
+def _grid_rule() -> str:
+    """Name the code and FFprobe that judged a frame grid, so an answer is measured again when the rule may have changed."""
+    program = _executable("ffprobe")
+    return hashlib.sha256(msgspec.json.encode((CODE, program, _ffprobe(program)))).hexdigest()
+
+
+def _executable(name: str) -> tuple[object, ...]:
+    """The program a command name runs now. A replaced or relinked binary gives a new identity."""
+    found = shutil.which(name)
+    if not found:
+        return (name,)
+    path = Path(found).resolve()
+    s = path.stat()
+    return str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _ffprobe(identity: tuple[object, ...]) -> bytes:
+    """FFprobe's version text, asked again whenever its executable changes."""
+    # Not under nice: nice reports a missing or unrunnable program as a stop, which would cancel the render.
+    return media.run(["ffprobe", "-version"]).stdout
+
+
 def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> int:
     """Step in program frames, counted from a segment's start, at which a piece may start, or 0 to keep the shot whole.
 
@@ -826,7 +850,17 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
         rate = Fraction(src.fps_num, src.fps_den)
         path = _opened(src.media)
         measure = partial(_even_ticks, path, rate)
-        ticks = cache.frame_grid(path, str(rate), measure) if cache else measure()
+        if cache:
+            try:
+                rule = _grid_rule()
+            except media.ToolStopped:
+                raise
+            except (OSError, media.ToolFailed):
+                # Without FFprobe's identity an answer cannot be filed safely. The next render asks again.
+                return 0
+            ticks = cache.frame_grid(path, f"{rate} {rule}", measure)
+        else:
+            ticks = measure()
         if not ticks:
             return 0
         for step in (speed * rate / canvas, ticks / canvas):
