@@ -172,3 +172,34 @@ def test_zoom_segments_check_the_full_decoder_budget_before_leasing(tmp_path, mo
     monkeypatch.setattr(media, "run", simulate)
     renderer._span(compile_timeline(doc, {}), tmp_path / "out.mp4", 0, 90, True, "h264_nvenc", chunk=True)
     assert costs == [10100]  # 21 inputs at 450 MB each plus 650 MB for the encoder and process.
+
+
+@pytest.mark.parametrize("stage", ["capabilities", "probe", "decode", "span"])
+def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
+    path = tmp_path / "source.mp4"
+    path.touch()
+    attempts = []
+    stopped = media.ToolStopped("cancelled")
+
+    def stop(args, **kwargs):
+        attempts.append(args)
+        raise stopped
+
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    monkeypatch.setattr(gpu, "room", lambda vram: True)
+    monkeypatch.setattr(media, "run", stop)
+    prober._cuda.cache_clear()
+    if stage != "capabilities":
+        monkeypatch.setattr(prober, "_cuda", lambda: True)
+    if stage == "decode":
+        monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    with pytest.raises(media.ToolStopped) as caught:
+        render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg", start=1 if stage == "span" else None)
+    assert caught.value is stopped
+    assert len(attempts) == 1
+    if stage == "capabilities":
+        assert "-hwaccels" in attempts[0]
+    elif stage == "probe":
+        assert attempts[0][0] == "ffprobe"
+    elif stage == "decode":
+        assert "-hwaccel" in attempts[0]

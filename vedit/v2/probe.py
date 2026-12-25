@@ -78,6 +78,8 @@ class _Picture(msgspec.Struct):
 def _cuda() -> bool:
     try:
         return "cuda" in media.run(["ffmpeg", "-hide_banner", "-hwaccels"]).stdout.decode().split()
+    except media.ToolStopped:
+        raise
     except (media.ToolFailed, OSError):
         return False
 
@@ -96,6 +98,8 @@ def gpu_format(path: str) -> str:
     try:
         stat = Path(path).stat()
         return _gpu_format(path, (stat.st_size, stat.st_mtime_ns))
+    except media.ToolStopped:
+        raise
     except (media.ToolFailed, msgspec.DecodeError, OSError):
         return ""
 
@@ -179,6 +183,8 @@ def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") ->
             and _steady(path, 2 ** math.ceil(math.log2(end + 4)), sha, (stat.st_size, stat.st_mtime_ns))
         ):
             return k
+    except media.ToolStopped:
+        raise
     except (media.ToolFailed, msgspec.DecodeError, ValueError, IndexError, OSError):
         pass
     return 0

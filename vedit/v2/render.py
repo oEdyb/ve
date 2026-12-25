@@ -150,6 +150,8 @@ def render(
             try:
                 _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir, decoder_threads=decoder_threads)
                 break
+            except media.ToolStopped:
+                raise
             except media.ToolFailed:
                 if not encoder.endswith("_nvenc"):
                     raise
@@ -660,6 +662,8 @@ def _encode(
                     video = next(v for v in probe(tmp).streams if v.codec_type == "video")
                     if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
                         raise media.ToolFailed("Invalid chunk frame grid")
+            except media.ToolStopped:
+                raise
             except media.ToolFailed as e:
                 if "-hwaccel" in args:
                     raise _DecodeFailed(str(e)) from e
@@ -1029,6 +1033,8 @@ def _chunked(
                 try:
                     listing, rendered = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
                     break
+                except media.ToolStopped:
+                    raise
                 except media.ToolFailed:
                     if not encoder.endswith("_nvenc"):
                         raise
