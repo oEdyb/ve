@@ -21,8 +21,8 @@ from vedit import media
 START_S = 30
 
 
-class BindingCalled(Exception):
-    """The page called a function added with Runtime.addBinding."""
+class Interrupted(Exception):
+    """The page called a function added with Runtime.addBinding, or paused in the debugger."""
 
 
 class Page:
@@ -86,8 +86,8 @@ class Page:
                 data.extend(chunk)
                 if flags & 128:
                     message = json.loads(data)
-                    if message.get("method") == "Runtime.bindingCalled":
-                        raise BindingCalled(message["params"]["payload"])
+                    if message.get("method") in ("Runtime.bindingCalled", "Debugger.paused"):
+                        raise Interrupted(message["method"])
                     return message
 
     def call(self, method: str, timeout: float = 15.0, **params: object) -> dict[str, Any]:

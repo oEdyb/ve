@@ -57,7 +57,12 @@ READS = {
     "external-late": "<script>window.__veFrame=i=>{if(i==1){const s=document.createElement('script');s.src='lib.js';document.head.append(s)}}</script>",
     "module": f"<script type=module>const v=window[{NAME}].audio[0];{PAINT}</script>",
     "enumerated": f"<script>const v=Object.entries(window).find(([k])=>k.endsWith('veContext'))[1].audio[0];{PAINT}</script>",
-    "feature-test": f"<script>const v=typeof self[{NAME}]=='object'?1:0;{PAINT}</script>",
+    "descriptor": f"<script>const v=Object.getOwnPropertyDescriptor(window,{NAME}).value.audio[0];{PAINT}</script>",
+    "descriptor-signal": f"<script>const v=Object.getOwnPropertyDescriptor(window,'__ve'+'Signal').value(0).audio;{PAINT}</script>",
+    "all-descriptors": f"<script>const v=Object.getOwnPropertyDescriptors(window)[{NAME}].value.audio[0];{PAINT}</script>",
+    "copied-window": f"<script>const v=Object.assign({{}},window)[{NAME}].audio[0];{PAINT}</script>",
+    "cloned": f"<script>let v=0;try{{v=structuredClone(window[{NAME}]).audio[0]}}catch{{}};{PAINT}</script>",
+    "posted": f"<script>let v=0;const c=new MessageChannel();c.port2.onmessage=e=>{{v=e.data.audio[0];{PAINT}}};try{{c.port1.postMessage(window[{NAME}])}}catch{{}}</script>",
     "swallowed-error": f"<script>let v=0;try{{v=window[{NAME}].audio[0]}}catch{{}};{PAINT}</script>",
     "endless-loop": f"<script>const c=window[{NAME}];while(!c?.audio);const v=c.audio[0];{PAINT}</script>",
     "iframe": f"<script>const f=document.createElement('iframe');document.body.append(f);const v=f.contentWindow[{NAME}].audio[0];{PAINT}</script>",
@@ -79,6 +84,32 @@ def test_indirect_signal_reads_are_noticed(tmp_path, name):
     plate = tmp_path / "plate.mkv"
     data = _animation.animate(page, plate, W, H, 0.3, 10, context)
     assert (len(calls), data["total_frames"], pixels(plate)[-1]) == (1, 3, "ff0000ff")
+
+
+# What these pages see is the same with or without signals, so they need none.
+SAME = {
+    "feature-test": f"const v=typeof self[{NAME}]=='object'&&typeof self['__ve'+'Signal']=='function'?1:0;",
+    "listed": f"const v=Object.keys(window).includes({NAME})&&Object.getOwnPropertyDescriptor(window,{NAME}).writable?1:0;",
+    "source": "const v=window['__ve'+'Signal'].toString().includes('bucket_s')?1:0;",
+}
+
+
+@pytest.mark.parametrize("name", SAME)
+def test_pages_that_only_look_at_the_names_need_no_signals(tmp_path, name):
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}</style><body><script>{SAME[name]}{PAINT}</script>")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.2, 10, lambda: pytest.fail("computed signals"))
+    assert pixels(plate) == ["ff0000ff"] * 2
+
+
+def test_a_page_that_throws_gets_signals(tmp_path):
+    # A probe cannot tell an exception it caused from any other, so every exception falls back to the real values.
+    page = tmp_path / "a.html"
+    page.write_text("<style>*{margin:0}</style><body><script>try{null.x}catch{};document.body.style.background='#f00'</script>")
+    calls = []
+    _animation.animate(page, tmp_path / "plate.mkv", W, H, 0.2, 10, lambda: calls.append(1) or {})
+    assert calls == [1] and pixels(tmp_path / "plate.mkv") == ["ff0000ff"] * 2
 
 
 def test_pages_that_only_write_the_names_need_no_signals(tmp_path):

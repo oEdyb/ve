@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 from vedit import media
-from vedit.v2.tools._cdp import BindingCalled, chrome
+from vedit.v2.tools._cdp import Interrupted, chrome
 
 CSP = "default-src 'none'; script-src 'unsafe-inline' file:; style-src 'unsafe-inline' file:; img-src file: data: blob:; font-src file: data:; connect-src 'none'; form-action 'none'; frame-src 'none'"
 SEEK = """(async (i,fps,dur)=>{
@@ -28,15 +28,15 @@ SIGNALS = """window.__veSignal = t => {
   return {audio:c.audio?.[i] ?? 0, motion:c.motion?.[i] ?? 0,
           word:c.words?.find(w => w.start_s <= t && t < w.end_s) ?? null};
 };"""
-# Any read, however the page spells it, runs the getter. Writes act like writes to a plain property.
-PROBE = """(() => {
+# The probe gives both names the shape the real run gives them. Any use of the context, short of passing it on,
+# reaches a trap and reports, and the signal function reads the context. Passing it into a structured clone throws.
+PROBE = f"""(() => {{
   const report = window.__veRead;
   delete window.__veRead;
-  for (const name of ['__veContext', '__veSignal']) Object.defineProperty(window, name, {
-    configurable: true, enumerable: true, get() { report(name); },
-    set(value) { Object.defineProperty(window, name, {value, writable: true, configurable: true, enumerable: true}); },
-  });
-})();"""
+  const traps = new Proxy({{}}, {{get: (_, trap) => (...args) => (report(trap), Reflect[trap](...args))}});
+  window.__veContext = new Proxy({{}}, traps);
+  {SIGNALS}
+}})();"""
 
 
 def animate(path: Path, out: Path, w: int, h: int, dur: float, fps: float, context: Callable[[], dict[str, object]]) -> dict[str, object]:
@@ -47,14 +47,14 @@ def animate(path: Path, out: Path, w: int, h: int, dur: float, fps: float, conte
         return _capture(path, html, out, w, h, dur, fps, context())
     try:
         return _capture(path, html, out, w, h, dur, fps, None)
-    except BindingCalled:
+    except Interrupted:
         return _capture(path, html, out, w, h, dur, fps, context())
 
 
 def _capture(
     path: Path, html: bytes, out: Path, w: int, h: int, dur: float, fps: float, context: dict[str, object] | None
 ) -> dict[str, object]:
-    """Capture every frame. Without context, raise BindingCalled when the page reads it."""
+    """Capture every frame. Without context, raise Interrupted when the page reads it or throws."""
     folder = Path(mkdtemp(dir=out.parent))
     page = folder / "animated.html"
     page.write_bytes(
@@ -67,6 +67,9 @@ def _capture(
     with chrome(folder, w, h) as client:
         if context is None:
             client.call("Runtime.addBinding", name="__veRead")
+            # Any exception, even a caught one, ends the probe. That covers a context passed into a structured clone.
+            client.call("Debugger.enable")
+            client.call("Debugger.setPauseOnExceptions", state="all")
         bootstrap = PROBE if context is None else f"window.__veContext={json.dumps(context)};{SIGNALS}"
         client.call("Page.addScriptToEvaluateOnNewDocument", source=bootstrap)
         client.call("Page.navigate", url=page.as_uri())
