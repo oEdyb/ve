@@ -127,11 +127,15 @@ def _plate_path(t: CompiledTimeline, op: Op) -> Path:
     return Path(t.doc.assets[name].path if name in t.doc.assets else name)
 
 
+def _has_video(path: Path) -> bool:
+    """Whether a file has a picture. Reads only the header and raises when it cannot, so the whole render reports it."""
+    return any(s.codec_type == "video" for s in probe(path).streams)
+
+
 def _renders_alone(path: Path) -> bool:
     """Whether a plate shows the same picture from any start. Raises when it cannot be read, so the whole render reports it."""
     if path.suffix.lower() not in STILLS:
-        probe(path)
-        return True
+        return _has_video(path)
     with Image.open(path) as im:
         im.load()
         return not getattr(im, "is_animated", False)
@@ -151,6 +155,7 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
         # Below two frames per tile, the frame count at end of stream decides whether tile 12 exists.
         return None
     whole = 0.0
+    mattes: dict[Path, bool] = {}
     for op, lo, hi in t.pins:
         if hi <= a or lo >= b:
             continue
@@ -163,8 +168,11 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
             if not screen_plate(op):
                 whole += _plate_s(t, op, lo, min(b, hi))
         if options(op.args).get("depth") == "behind":
-            matte, _ = matte_for(t, options(op.args).get("matte", ""), lo, hi)
-            if not Path(matte).is_file():
+            matte = Path(matte_for(t, options(op.args).get("matte", ""), lo, hi)[0])
+            # Read the header even where no tile shows the cutout, so a broken matte fails as the whole render does.
+            if matte not in mattes:
+                mattes[matte] = matte.is_file() and _has_video(matte)
+            if not mattes[matte]:
                 return None
 
     frames = [a + n for n in sampled(b - a)]

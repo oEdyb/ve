@@ -14,7 +14,7 @@ from PIL import Image
 from vedit import media
 from vedit.v2 import inspect, tiles
 from vedit.v2.core.ops import apply_ops, parse_op
-from vedit.v2.core.schema import Canvas, CutItem, Refused
+from vedit.v2.core.schema import AssetItem, Canvas, CutItem, Refused
 from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.ingest import ingest_media
 from vedit.v2.render import render
@@ -166,7 +166,12 @@ def test_missing_file_reports_the_whole_render_error(tmp_path, footage, missing)
     assert errors[0] == errors[1] and paths[missing].name in errors[0]
 
 
-@pytest.mark.parametrize("name", ["plate.png", "plate.mp4"])
+def audio_only(path):
+    path.unlink()
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=2", path])
+
+
+@pytest.mark.parametrize("name", ["plate.png", "plate.mp4", "audio.mp4"])
 def test_broken_plate_between_tiles_reports_the_whole_render_error(tmp_path, footage, name):
     plate = tmp_path / name
     plate.write_bytes(
@@ -174,7 +179,12 @@ def test_broken_plate_between_tiles_reports_the_whole_render_error(tmp_path, foo
     )
     t = project(tmp_path, [footage / "a30.mp4"], f"place f60 {plate} to=f90")
     assert tiles._plan(t, 0, t.frames)
-    plate.write_bytes(b"bad")
+    if name == "audio.mp4":
+        audio_only(plate)
+    else:
+        plate.write_bytes(b"bad")
+    with pytest.raises(media.ToolFailed):
+        whole(t, 0, t.frames, tmp_path / "whole.png")
     with pytest.raises(media.ToolFailed):
         inspect.look_span(t, 0, 40, tmp_path)
 
@@ -317,3 +327,33 @@ def test_segment_past_the_last_frame_renders_whole(tmp_path, rendered, rate, cut
     out = inspect.look_span(t, a / t.fps, 40, tmp_path / "out")
     assert out.read_bytes() == whole(t, a, t.frames, tmp_path / "whole.png").read_bytes()
     assert rendered == [(a, t.frames)]
+
+
+@pytest.mark.parametrize("broken", ["bytes", "audio", "folder"])
+def test_broken_matte_between_tiles_reports_the_whole_render_error(tmp_path, footage, broken, monkeypatch):
+    matte = tmp_path / "matte.mkv"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=320x180:r=30:d=1,format=gray", "-c:v", "ffv1", matte])
+    assets = {"red": AssetItem(str(footage / "plate.png"), "png", ""), "alpha-1-400-420": AssetItem(str(matte), "alpha", "", "400-420")}
+    t = project(tmp_path, [footage / "a30.mp4"])
+    # Two cutouts share one matte, which is read once.
+    places = [parse_op("place f400 red depth=behind to=f410"), parse_op("place f410 red depth=behind to=f420")]
+    doc, _ = apply_ops(replace(t.doc, assets=assets), places, words={})
+    t = compile_timeline(doc, {})
+    probes = []
+    real = tiles.probe
+    monkeypatch.setattr(tiles, "probe", lambda path: probes.append(path) or real(path))
+    assert tiles._plan(t, 0, t.frames)
+    assert probes.count(matte) == 1
+    if broken == "audio":
+        audio_only(matte)
+    elif broken == "folder":
+        matte.unlink()
+        matte.mkdir()
+    else:
+        matte.write_bytes(b"bad")
+    # No tile falls in f400-f420, so the tiles alone would never read the matte.
+    assert not any(400 <= f < 420 for f in tiles.sampled(t.frames))
+    with pytest.raises(media.ToolFailed):
+        whole(t, 0, t.frames, tmp_path / "whole.png")
+    with pytest.raises(media.ToolFailed):
+        inspect.look_span(t, 0, 40, tmp_path / "out")
