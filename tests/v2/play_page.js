@@ -12,6 +12,8 @@ const requests = []; // { method, path, query, reply }
 const media = [];    // every video URL loaded
 let stream = null;
 let mediaFails = false;
+let stalled = null;  // video URL that never loads
+let timers = [];     // { fn, ms }
 
 class Emitter {
   constructor() { this.on = {}; }
@@ -46,6 +48,7 @@ class Element extends Emitter {
   set src(url) {
     this._src = url;
     media.push(url);
+    if (url === stalled) return;
     const type = mediaFails ? "error" : "loadeddata";
     setImmediate(() => this.emit(type));
   }
@@ -64,7 +67,9 @@ function fetch(url, init = {}) {
   const { pathname: path, searchParams } = new URL(url, "http://stage");
   return new Promise((resolve, reject) => {
     const reply = (data, ok = true) => resolve({ ok, json: async () => data });
-    requests.push({ method: init.method || "GET", path, query: Object.fromEntries(searchParams), reply, drop: () => reject(new Error("Failed to fetch")) });
+    init.signal?.addEventListener("abort", () => { request.aborted = true; reject(new Error("aborted")); });
+    const request = { method: init.method || "GET", path, query: Object.fromEntries(searchParams), reply, drop: () => reject(new Error("Failed to fetch")) };
+    requests.push(request);
   });
 }
 class EventSource extends Emitter {
@@ -74,7 +79,7 @@ class EventSource extends Emitter {
 
 const window = new Element("window");
 const context = vm.createContext({
-  document, window, fetch, EventSource, URL, URLSearchParams, console, setTimeout: () => 0, clearTimeout() {}, CSS: { escape: String },
+  document, window, fetch, EventSource, URL, URLSearchParams, console, AbortController, setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {}, CSS: { escape: String },
   addEventListener() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, ResizeObserver: class { observe() {} },
   location: { search: process.argv[4] || "", pathname: "/" }, history: { replaceState() {} }, navigator: {}, localStorage: { getItem: () => null, setItem() {} },
 });
@@ -95,6 +100,8 @@ const snap = (rev, { ready = true, key = `k${rev}`, alt = null, current = true }
 });
 const url = (rev, key = `k${rev}`, alt = null) => `/media/preview.mp4?key=${key}&rev=${rev}&alt=${alt || "main"}`;
 const rendered = (rev, alt) => ({ ok: true, rev, fp: `f${rev}`, key: `k${rev}`, video_url: url(rev, `k${rev}`, alt) });
+const wait = async () => { const due = timers.filter((t) => t.ms >= 10000); timers = []; for (const t of due) t.fn(); await settle(); };
+const drop = async (request) => { request.drop(); await settle(); };
 const announce = (rev) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}` }) });
 const sent = (path) => requests.filter((r) => r.path === path);
 const states = () => sent("/api/state");
@@ -287,9 +294,125 @@ const scenarios = {
     await open(1);
     assert.equal(page.B.message.text, "video load failed");
     mediaFails = false;
+    stream.emit("error"); // browsers always report the drop before the reopen
     stream.emit("open");
     await answer(states()[1], snap(1));
     assert.ok(page.B.video && !page.B.message);
+  },
+
+  async hung_render_is_overtaken_by_the_newest() {
+    await open(1, { ready: false });
+    for (let rev = 2; rev < 4; rev++) {
+      announce(rev);
+      await answer(states().at(-1), snap(rev, { ready: false }));
+    }
+    assert.equal(renders().length, 1);
+    await wait();
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f1", "f3"]);
+    await answer(renders()[1], rendered(3));
+    assert.equal(page.B.S.rev, 3);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async slow_render_with_nothing_newer_is_not_cancelled() {
+    await open(1, { ready: false });
+    await wait();
+    assert.ok(!renders()[0].aborted);
+    await answer(renders()[0], rendered(1));
+    assert.equal(renders().length, 1);
+    assert.deepEqual(media, [url(1)]);
+  },
+
+  async reconnect_sends_the_snapshot_behind_a_hung_render() {
+    await open(1, { ready: false });
+    announce(2);
+    await answer(states()[1], snap(2, { ready: false }));
+    stream.emit("error");
+    stream.emit("open");
+    announce(2);
+    await settle();
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f1", "f2"]);
+    await answer(renders()[1], rendered(2));
+    assert.equal(page.B.S.rev, 2);
+  },
+
+  async render_that_survives_a_reconnect_is_still_shown() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    announce(1);
+    await answer(renders()[0], rendered(1));
+    assert.equal(renders().length, 1);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async hung_state_does_not_swallow_revisions() {
+    await open(1);
+    announce(2);
+    announce(3);
+    await wait();
+    assert.ok(states()[1].aborted);
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(3));
+    assert.equal(page.B.S.rev, 3);
+  },
+
+  async reconnect_replaces_a_hung_state() {
+    await open(1);
+    announce(2);
+    stream.emit("error");
+    stream.emit("open");
+    announce(2);
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(2));
+    assert.equal(page.B.S.rev, 2);
+    assert.equal(states().length, 3);
+  },
+
+  async stalled_older_video_does_not_delay_the_newer_state() {
+    await open(1);
+    stalled = url(2);
+    announce(2);
+    announce(3);
+    await answer(states()[1], snap(2));
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(3));
+    assert.equal(page.B.S.rev, 3);
+    assert.deepEqual(media, [url(1), url(2), url(3)]);
+  },
+
+  async retry_after_a_target_switch_loads_the_new_target() {
+    await open(1);
+    page.retarget(page.B, { alt: "alt", rev: null });
+    page.B.video.emit("error"); // the old picture dies while the new target loads
+    page.B.cover.children.at(-1).onclick({ stopPropagation() {} }); // Retry
+    await settle();
+    assert.equal(renders().length, 0);
+    await answer(states().at(-1), snap(1, { alt: "alt" }));
+    assert.equal(page.B.S.alt, "alt");
+    assert.deepEqual(media, [url(1), url(1, "k1", "alt")]);
+  },
+
+  async render_lost_after_the_reconnect_is_retried() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    announce(1);
+    await drop(renders()[0]);
+    await answer(states()[1], snap(1, { ready: false }));
+    await answer(renders()[1], rendered(1));
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async failure_after_a_reconnect_is_retried_once() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    await drop(renders()[0]);
+    await answer(states()[1], snap(1, { ready: false }));
+    await answer(renders()[1], { ok: false, error: "ffmpeg failed" }, false);
+    assert.equal(page.B.message.text, "ffmpeg failed");
+    assert.equal(states().length, 2);
   },
 
   async reconnect_leaves_a_working_pane_alone() {

@@ -249,6 +249,7 @@ textarea:focus { border-color: var(--cyan); }
 const $ = (id) => document.getElementById(id);
 const RATES = [1, 1.5, 2];
 const PIN_WINDOW_S = 0.75;
+const PATIENCE_MS = 30000; // how long a newer snapshot waits for an older request that may never settle
 const SPEAKER = '<svg viewBox="0 0 16 16"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/>';
 const ICON = {
   play: '<path d="M5 3l8 5-8 5z" fill="currentColor"/>',
@@ -266,6 +267,7 @@ let muted = false;
 let solo = false;        // blink mode: only the active pane, full size
 let A = null;            // compare reference, null in single-pane mode
 let B = null;            // current target
+let reconnects = 0;      // times the event stream came back after a drop
 let active = null;       // owns sound, ribbon and comments
 let versions = ["main"];
 let log = { entries: [], head_rev: null };
@@ -310,8 +312,8 @@ function button(label, onclick) {
   return node;
 }
 
-async function api(path, method = "GET", body) {
-  const init = method === "GET" ? {} : { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) };
+async function api(path, method = "GET", body, signal) {
+  const init = method === "GET" ? { signal } : { method, signal, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) };
   try {
     const res = await fetch(path, init);
     const data = await res.json();
@@ -339,15 +341,17 @@ class Pane {
     this.target = target;
     this.S = null;         // state matching the frame on screen
     this.fp = null;        // newest snapshot requested
-    this.loading = 0;      // token of the state request in flight
+    this.loading = null;   // AbortController of the state request in flight
     this.announced = null; // newest snapshot the server announced during it
+    this.passing = 0;      // token of an older picture that may still appear while a newer state loads
+    this.epoch = 0;        // reconnects seen by the newest load
     this.video = null;
     this.notes = noNotes();
     this.token = 0;
     this.notesToken = 0;   // bumped whenever the snapshot on screen changes, so late comment lists are dropped
     this.retargeting = false; // new target chosen, old picture still on screen
     this.held = false;     // newer render waiting for the comment draft
-    this.rendering = false; // a render request is in flight
+    this.rendering = null; // AbortController of the render request in flight
     this.queued = null;    // newest snapshot waiting for it
     this.message = null;
     this.pinKey = "";
@@ -390,8 +394,9 @@ class Pane {
   veil(...nodes) { this.cover.replaceChildren(...nodes); }
   wait(text) { this.veil(el("div", "spin"), el("div", "", text)); }
   fail(res, retry) {
+    if (this.epoch !== reconnects) { this.load(); return; } // lost with the old connection
     this.say(res.error || "failed", "warn");
-    if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", retry));
+    if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", () => (this.loading ? this.load() : retry())));
   }
 
   get failed() { return this.message?.kind === "warn"; }
@@ -403,7 +408,7 @@ class Pane {
   }
 
   destroy() {
-    this.queued = null;
+    this.queued = this.announced = null;
     this.token++;
     this.notesToken++;
     this.drop();
@@ -411,24 +416,38 @@ class Pane {
   }
 
   refresh(fp) {
-    if (this.loading) this.announced = fp;
-    else if (this.fp !== fp) this.load();
+    const ahead = this.loading;
+    if (!ahead) { if (this.fp !== fp) this.load(); return; }
+    this.announced = fp;
+    setTimeout(() => { if (this.loading === ahead && this.announced) this.load(); }, PATIENCE_MS);
   }
 
-  async load() {
+  // Requests from before the drop may never settle, so nothing waits for them.
+  reconnected() {
+    const next = this.queued;
+    this.rendering = null;
+    if (this.failed || this.loading) this.load();
+    else if (next) this.render(next);
+  }
+
+  async load(passing = 0) {
     const token = ++this.token;
-    this.loading = token;
+    this.loading?.abort();
+    const call = this.loading = new AbortController();
+    this.epoch = reconnects;
+    this.passing = passing;
     this.announced = null;
     this.held = false;
     this.queued = null;
     const target = name(this.target);
     if (!this.video) this.wait("loading");
-    const data = await api("/api/state?" + this.query());
-    if (this.loading === token) this.loading = 0;
+    const data = await api("/api/state?" + this.query(), "GET", undefined, call.signal);
+    if (this.loading === call) this.loading = null;
     if (token !== this.token) return;
     // The project moved on meanwhile. A finished picture is still worth showing first, a render would be refused.
     const behind = this.announced && this.announced !== data.fp;
-    if (behind && !data.video_ready) { await this.load(); return; }
+    if (behind && !data.video_ready) { this.load(this.passing); return; }
+    this.passing = 0;
     this.retargeting = false;
     this.frame.classList.toggle("live", !!this.S?.is_current);
     const keep = this.video && this.shown === target; // same target: keep the old picture until the new one can play
@@ -441,8 +460,8 @@ class Pane {
     this.shown = name(this.target);
     this.fp = data.fp;
     if (data.video_ready) {
-      await this.mount(data.video_url, data, token, keep);
-      if (behind && token === this.token) await this.load();
+      this.mount(data.video_url, data, token, keep);
+      if (behind) this.load(token);
       return;
     }
     if (!keep) { this.drop(); this.adopt(data); }
@@ -456,17 +475,30 @@ class Pane {
     const token = ++this.token;
     if (!this.video) this.wait(`rendering r${data.rev}`);
     this.say(`r${data.rev}`, "busy");
-    if (this.rendering) { this.queued = data; return; }
-    this.rendering = true;
-    const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST");
-    this.rendering = false;
-    const next = this.queued;
+    const ahead = this.rendering;
+    if (ahead) {
+      this.queued = data;
+      setTimeout(() => { if (this.rendering === ahead && this.queued) this.overtake(); }, PATIENCE_MS);
+      return;
+    }
     this.queued = null;
-    if (next) { await this.render(next); return; }
+    const call = this.rendering = new AbortController();
+    const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST", undefined, call.signal);
+    if (this.rendering === call) {
+      this.rendering = null;
+      if (this.queued) { this.render(this.queued); return; }
+    }
     if (token !== this.token) return;
     if (res.ok) await this.mount(res.video_url, data, token, true);
     else if (res.code === "STALE_TARGET") await this.load();
     else this.fail(res, () => this.render(data));
+  }
+
+  // Stop listening to the running render. The server still finishes it.
+  overtake() {
+    this.rendering.abort();
+    this.rendering = null;
+    this.render(this.queued);
   }
 
   // Load off screen, then swap picture and state together so pins always match the frame shown.
@@ -500,7 +532,7 @@ class Pane {
       if (token === this.token) this.fail({ error: "video load failed", fix: "Render it again" }, () => this.render(data));
       return;
     }
-    if (token !== this.token || (keep && this.hold(data))) { release(v); return; }
+    if ((token !== this.token && token !== this.passing) || (keep && this.hold(data))) { release(v); return; }
     this.drop();
     this.video = v;
     v.classList.remove("loading");
@@ -1376,7 +1408,14 @@ function connect() {
     if (comments_generation !== undefined) freshNotes(comments_generation);
   });
   // The snapshot is often the same after a reconnect, so the rev event alone would not retry what failed meanwhile.
-  es.addEventListener("open", () => { for (const p of panes()) if (p.failed) p.load(); });
+  let lost = false;
+  es.addEventListener("error", () => { lost = true; });
+  es.addEventListener("open", () => {
+    if (!lost) return;
+    lost = false;
+    reconnects++;
+    for (const p of panes()) p.reconnected();
+  });
 }
 
 const params = new URLSearchParams(location.search);
