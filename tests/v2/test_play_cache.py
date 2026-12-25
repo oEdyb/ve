@@ -182,3 +182,37 @@ def test_external_stamps(project):
         before = play_cache.render_key(doc, root=project)
         path.write_bytes(b"second")
         assert play_cache.render_key(doc, root=project) != before
+
+
+def test_cursor_stamps_only_for_following_version(tmp_path):
+    from vedit.v2.core.schema import PRESETS, SourceTrack
+    from vedit.v2.snapshot import load_snapshot
+
+    screen = SourceTrack("c0", "screen", "screen.mp4", normalized_path="normalized.mp4")
+    fixed = Op("zoom", ("0s", "2", "dur=1s"))
+    follow = Op("zoom", ("1s", "2", "dur=1s", "follow=cursor"))
+    doc = replace(PRESETS["youtube"], state="edited", sources={"c0": screen}, versions={"follow": VersionPatch((follow,))})
+    doc = replace(doc, tracks=replace(doc.tracks, zooms=(fixed,)))
+    (tmp_path / "ve.json").write_bytes(msgspec.json.encode(doc))
+
+    def key(alt="follow"):
+        return load_snapshot(tmp_path, alt, None).key
+
+    path = tmp_path / "screen.mp4.cursor.json"
+    missing, main = key(), key(None)
+    path.write_text('[{"timeMs":1000,"cx":0.2,"cy":0.7}]')
+    os.utime(path, ns=(0, 0))
+    created = key()
+    assert created != missing
+    path.write_text('[{"timeMs":1000,"cx":0.4,"cy":0.7}]')
+    os.utime(path, ns=(0, 0))
+    edited = key()
+    assert edited != created
+    replacement = tmp_path / "replacement"
+    replacement.write_text('[{"timeMs":1000,"cx":0.6,"cy":0.7}]')
+    os.utime(replacement, ns=(0, 0))
+    replacement.replace(path)
+    assert key() != edited
+    assert key(None) == main
+    path.unlink()
+    assert key() == missing

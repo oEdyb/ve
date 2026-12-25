@@ -14,7 +14,7 @@ from pathlib import Path
 import msgspec
 from msgspec.structs import replace
 
-from .core.ops import versioned
+from .core.ops import versioned, zoom_follow
 from .core.schema import ProjectDoc
 
 CACHE_VERSION = 6
@@ -25,15 +25,21 @@ def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None
     effective = replace(
         versioned(doc, alt), rev=0, parent_rev=None, next_id=1, counters={}, state="edited", versions={}, accepted=(), commit=None
     )
-    stamps: dict[str, tuple[int, int] | None] = {}
+    stamps: dict[str, tuple[int, ...] | None] = {}
     if root is not None:
         paths = {asset.path for asset in effective.assets.values()}
         paths.update(s.words_path for s in effective.sources.values() if s.words_path)
         paths.update(asset_refs(effective) - effective.assets.keys())
+        cursors = set[str]()
+        if any(zoom_follow(op) == "cursor" for op in effective.tracks.zooms):
+            cursors = {s.path + ".cursor.json" for s in effective.sources.values()}
+            paths.update(cursors)
         for name in sorted(paths):
             try:
                 stat = (root / name).stat()
-                stamps[name] = stat.st_size, stat.st_mtime_ns
+                stamp = stat.st_size, stat.st_mtime_ns
+                # A cursor recording can be rewritten or replaced with its size and mtime preserved.
+                stamps[name] = (*stamp, stat.st_dev, stat.st_ino, stat.st_ctime_ns) if name in cursors else stamp
             except OSError:
                 stamps[name] = None
     return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps))).hexdigest()[:12]
