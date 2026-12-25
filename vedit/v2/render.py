@@ -377,6 +377,7 @@ def _streamed(windows: _Windows | None) -> Generator[int | None]:
     read, write = os.pipe()
     failed: list[BaseException] = []
     owner = media.Owner()
+    done = threading.Event()
 
     def feed() -> None:
         try:
@@ -386,6 +387,7 @@ def _streamed(windows: _Windows | None) -> Generator[int | None]:
             failed.append(error)
         finally:
             os.close(write)
+            done.set()
 
     thread = threading.Thread(target=feed, name="audio-windows", daemon=True)
     try:
@@ -400,11 +402,15 @@ def _streamed(windows: _Windows | None) -> Generator[int | None]:
         owner.cancel()
         raise
     finally:
-        # Closing our end stops a window that is still writing. One that hangs instead has no reader left to wait for.
-        os.close(read)
-        thread.join(MIX_GRACE)
-        if thread.is_alive():
-            owner.cancel()
+        # Closing our end stops a window that is still writing. One that hangs instead has no reader left to wait for,
+        # and an interrupt while we wait must not leave it running.
+        try:
+            os.close(read)
+            done.wait(MIX_GRACE)
+        finally:
+            # Not is_alive(): Python can report a running thread as stopped once its join is interrupted.
+            if not done.is_set():
+                owner.cancel()
             thread.join()
     if failed:
         # The reader saw the stream end early and padded it with silence. Never keep that output.

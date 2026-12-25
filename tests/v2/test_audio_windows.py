@@ -1,7 +1,9 @@
 """A long program is mixed in windows. Every sample must match the single graph that a short program still uses."""
 
 import os
+import signal
 import threading
+import time
 import wave
 from itertools import pairwise
 from pathlib import Path
@@ -229,6 +231,24 @@ def test_a_window_that_outlives_its_reader_fails_the_mix(monkeypatch):
     windows = Stalled()
     with pytest.raises(media.ToolFailed), renderer._streamed(windows):
         assert windows.started.wait(30)
+
+
+def test_an_interrupt_while_waiting_for_a_window_kills_it():
+    # A real signal: Python can report the thread as stopped after an interrupted join, which a stand-in would hide.
+    interrupt = threading.Timer(0.3, os.kill, [os.getpid(), signal.SIGINT])
+    before = set(media._LIVE_PGIDS)
+    # A test run started in the background ignores SIGINT.
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt), renderer._streamed(Stalled()):
+            while before == media._LIVE_PGIDS:
+                time.sleep(0.01)
+            interrupt.start()
+        assert before == media._LIVE_PGIDS
+    finally:
+        interrupt.cancel()
+        signal.signal(signal.SIGINT, handler)
+        media.kill_all()
 
 
 def test_no_pipe_leaks_when_the_thread_cannot_start(monkeypatch):
