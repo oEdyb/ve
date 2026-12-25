@@ -99,7 +99,13 @@ def _history_files(folder: Path, head_rev: int, collect_stamps: bool) -> tuple[l
 
 
 def history(
-    root: Path, limit: int = 20, before: int | None = None, by: str | None = None, alt: str | None = None, *, cache: HistoryCache | None = None
+    root: Path,
+    limit: int = 20,
+    before: int | None = None,
+    by: str | None = None,
+    alt: str | None = None,
+    *,
+    cache: HistoryCache | None = None,
 ) -> dict[str, object]:
     head = head_header(root)
     limit = max(1, min(200, limit))
