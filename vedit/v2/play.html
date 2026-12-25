@@ -285,6 +285,7 @@ const parseTarget = (value) => {
 // What a list of comments was placed on. Branches share one fp, so the branch is part of the identity.
 const snapId = (S) => (S ? [branch(S.alt), S.is_current ? "live" : S.rev, S.fp].join(" ") : "");
 const noNotes = () => ({ comments: [], open_count: 0, resolved_count: 0 });
+const mediaKey = (url) => new URLSearchParams(url?.split("?")[1]).get("key");
 const span = () => Math.max(0, ...panes().map((p) => p.S?.duration_s || 0));
 const pct = (t) => (span() ? (100 * t) / span() : 0) + "%";
 // Seek to the middle of a frame so rounding never lands on its neighbour.
@@ -451,7 +452,7 @@ class Pane {
 
   // Load off screen, then swap picture and state together so pins always match the frame shown.
   async mount(url, data, token, keep) {
-    if (keep && this.video?.getAttribute("src") === url) {
+    if (keep && data.video_ready && this.video && mediaKey(this.video.getAttribute("src")) === mediaKey(url)) {
       this.adopt(data);
       this.say("");
       this.veil();
