@@ -294,6 +294,41 @@ def test_svg_animations_follow_the_plate_clock(tmp_path, added):
     assert left == [0, 36, 72, 108]
 
 
+SVG = "<svg width=160 height=90><rect width=16 height=90 fill=red><animate attributeName=x from=0 to=144 dur=1s fill=freeze /></rect></svg>"
+# The page's own clock for an SVG, at load or from a hook. x is 144 px per second.
+SVG_CLOCKS = {
+    "unknown-element": ("<script>document.body.append(document.createElement('svg'))</script>" + SVG, [0, 36, 72, 108]),
+    "paused-at-load": (SVG + "<script>const s=document.querySelector('svg');s.pauseAnimations();s.setCurrentTime(0.5)</script>", [72] * 4),
+    "paused-by-hook": (
+        SVG
+        + "<script>window.__veFrame=i=>{if(!i){const s=document.querySelector('svg');s.pauseAnimations();s.setCurrentTime(0.75)}}</script>",
+        [108] * 4,
+    ),
+    "hook-sets-time": (
+        SVG + "<script>window.__veFrame=i=>{if(i==1)document.querySelector('svg').setCurrentTime(0.5)}</script>",
+        [0, 72, 72, 72],
+    ),
+    "added-paused": (
+        "<script>window.__veFrame=i=>{if(i==1){document.body.innerHTML='"
+        + SVG
+        + "';const s=document.querySelector('svg');s.pauseAnimations();s.setCurrentTime(0.25)}}</script>",
+        [None, 36, 36, 36],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SVG_CLOCKS)
+def test_svg_clocks_the_page_sets_are_kept(tmp_path, name):
+    body, expected = SVG_CLOCKS[name]
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}</style><body>{body}")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 1, 4, dict)
+    raw = media.run(["ffmpeg", "-v", "error", "-i", plate, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
+    left = [next((x for x in range(W) if raw[(f * W * H + 45 * W + x) * 4 + 3]), None) for f in range(4)]
+    assert left == expected
+
+
 def group_is_gone(pgid):
     for _ in range(100):
         try:
