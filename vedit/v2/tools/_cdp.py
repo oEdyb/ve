@@ -11,8 +11,10 @@ import struct
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
+from functools import cache
 from http.client import HTTPConnection
 from pathlib import Path
+from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -120,14 +122,25 @@ class Page:
                 self.events.append(msg)
 
 
+@cache
+def reaper() -> list[str]:
+    """setpriv with a parent-death signal, or nothing where it is missing or too old to have one."""
+    if not shutil.which("setpriv"):
+        return []
+    try:
+        media.run(["setpriv", "--pdeathsig", "KILL", "true"], timeout=10)
+    except (OSError, media.ToolFailed, TimeoutExpired):
+        return []
+    return ["setpriv", "--pdeathsig", "KILL"]
+
+
 @contextmanager
 def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
     profile = folder / "profile"
     # A SIGKILL of ve runs no cleanup. On Linux the kernel then kills Chrome, which takes its helpers with it.
-    reaper = ["setpriv", "--pdeathsig", "KILL"] if shutil.which("setpriv") else []
     proc = media.spawn(
         [
-            *reaper,
+            *reaper(),
             "google-chrome-stable",
             "--headless=new",
             "--hide-scrollbars",
