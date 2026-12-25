@@ -41,11 +41,16 @@ class Cache:
     def frame_grid(self, path: Path, rate: str, measure: Callable[[], int]) -> int:
         """Remember what measure() says about this file at this frame rate until the file changes."""
 
-        def identity() -> tuple[object, ...]:
-            s = path.stat()
+        def identity() -> tuple[object, ...] | None:
+            try:
+                s = path.stat()
+            except OSError:
+                return None
             return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
 
         key = identity()
+        if key is None:
+            return 0
         row = self.db.execute("SELECT ticks FROM grids WHERE (dev,ino,size,mtime_ns,ctime_ns,rate)=(?,?,?,?,?,?)", key).fetchone()
         if row:
             return int(row[0])

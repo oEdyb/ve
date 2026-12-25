@@ -273,3 +273,28 @@ def test_delayed_video_keeps_the_whole_shot(tmp_path, monkeypatch):
     assert len(whole) == 175
     assert [h for lo, hi in pieces for h in picture_frames(t, lo, hi, tmp_path, monkeypatch)] == whole
     assert pieces == [(0, 175)]
+
+
+def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
+    path = tmp_path / "source.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
+    src = SourceTrack("c0", "screen", f"file:{path}", width=128, height=72, duration_s=35, fps_num=5, fps_den=1)
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "35s"),))
+    t = compile_timeline(doc, {})
+    cache = Cache(tmp_path)
+    try:
+        assert renderer._pieces(t, t.shots[0], cache) == [(0, 150), (150, 175)]
+    finally:
+        cache.db.close()
+
+    attempts = []
+
+    def stop(path):
+        attempts.append(path)
+        raise media.ToolStopped("cancelled")
+
+    monkeypatch.setattr(renderer, "probe", stop)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    with pytest.raises(media.ToolStopped):
+        render(t, tmp_path / "out.mp4", project_dir=tmp_path / "fresh", backend="ffmpeg")
+    assert attempts == [path]

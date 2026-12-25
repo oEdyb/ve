@@ -234,3 +234,20 @@ def test_frame_grid_is_measured_once_per_file_state(tmp_path):
     assert cache.frame_grid(path, "60", measure) == 15360
     assert calls[-1] == b"ccc"
     cache.db.close()
+
+
+@pytest.mark.parametrize("vanish", ["before", "during"])
+def test_missing_grid_input_keeps_the_shot_whole(tmp_path, vanish):
+    path = tmp_path / "source.mp4"
+    cache = Cache(tmp_path)
+    if vanish == "during":
+        path.touch()
+
+    def measure():
+        path.unlink()
+        return 15360
+
+    try:
+        assert cache.frame_grid(path, "30", measure) == 0
+    finally:
+        cache.db.close()

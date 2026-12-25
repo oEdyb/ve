@@ -685,16 +685,18 @@ def _identity(src: SourceTrack) -> tuple[object, ...]:
 PIECE_S = 30
 
 
-def _even_ticks(path: str, rate: Fraction) -> int:
+def _even_ticks(path: Path, rate: Fraction) -> int:
     """Ticks per second when the MP4 index puts every frame exactly on the rate's grid, else 0."""
     try:
-        with Path(path).open("rb") as f:
+        with path.open("rb") as f:
             pts, scale = frame_times(f)
         # Input seeks use the container clock. A later video start shifts every independent seek.
-        info = probe(Path(path))
+        info = probe(path)
         video = next((s for s in info.streams if s.codec_type == "video"), None)
         if not video or not video.start_time or video.start_time != info.format.get("start_time"):
             return 0
+    except media.ToolStopped:
+        raise
     except (OSError, struct.error, LookupError, ValueError, ArithmeticError, media.ToolFailed):
         return 0
     step = scale / rate
@@ -720,8 +722,9 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
         if not src.offset_s <= shot.start_s or src.offset_s + src.duration_s < shot.end_s or not src.fps_num:
             return 0
         rate = Fraction(src.fps_num, src.fps_den)
-        measure = partial(_even_ticks, src.media, rate)
-        ticks = cache.frame_grid(Path(src.media), str(rate), measure) if cache else measure()
+        path = _opened(src.media)
+        measure = partial(_even_ticks, path, rate)
+        ticks = cache.frame_grid(path, str(rate), measure) if cache else measure()
         if not ticks:
             return 0
         for step in (speed * rate / canvas, ticks / canvas):
@@ -1062,6 +1065,8 @@ def _chunked(
                 try:
                     listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
                     break
+                except media.ToolStopped:
+                    raise
                 except media.ToolFailed:
                     if not encoder.endswith("_nvenc"):
                         raise
