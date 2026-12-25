@@ -255,6 +255,10 @@ def test_page_fills_in_curves_without_touching_the_player(server, project, decod
             )
 
         page.call("Network.setBlockedURLs", urls=[])
+        page.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            source="window.EventSource = class extends EventSource { constructor(url) { super(url); window.stream = this; } };",
+        )
         page.call("Page.navigate", timeout=60, url=server.url)
         until(lambda: js("typeof B === 'object' && !!B?.video && !B.message"))
         assert js(
@@ -277,6 +281,8 @@ def test_page_fills_in_curves_without_touching_the_player(server, project, decod
            window.fetch = async (url, init) => { const d = await (await real(url, init)).json(); d.fp = "other"; return Response.json(d); };
            B.loadCurves()""")
         assert js("B.S.signals === kept && B.S.signals_pending === 1")
+        # Without the stream: a late announcement or a reconnect would rightly cut a wait short.
+        js("stream.close()")
         # A failed fetch retries by itself, slower each time, and never as two loops.
         js("""window.tries = []; window.open = 0; window.peak = 0;
            window.fetch = async (url, init) => {
