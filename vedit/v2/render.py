@@ -1,9 +1,14 @@
 import hashlib
+import os
+import shutil
 from collections.abc import Callable
+from contextlib import suppress
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
@@ -85,6 +90,7 @@ def render(
     *,
     project_dir: Path | None = None,
     on_chunks: Callable[[dict[str, int]], None] | None = None,
+    decoder_threads: int = 0,
     inputs: Stamps | None = None,
 ) -> Path:
     """Pass the input_stamps that t was compiled from when files may have changed since. Default: they have not."""
@@ -137,7 +143,7 @@ def render(
     else:
         for encoder in _encoders(codec) if not (still or audio_only) else [""]:
             try:
-                _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir)
+                _span(t, out, start, stop, proxy, encoder, video_filter, project_dir=project_dir, decoder_threads=decoder_threads)
                 break
             except media.ToolFailed:
                 if not encoder.endswith("_nvenc"):
@@ -200,8 +206,8 @@ def _video_span(t: CompiledTimeline, start: float, stop: float, w: int, h: int, 
                 for k, (op, lo, hi) in enumerate(t.pins):
                     if not screen_plate(op) or not lo <= a < hi:
                         continue
-                    path, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
-                    idx = add(path, 0, length)
+                    path, seek, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
+                    idx = add(path, seek, length)
                     filters.append(f"{branch}[base{i}_{k}]")
                     filters.append(f"[{idx}:v]{chain}[screen{i}_{k}]")
                     branch = f"[base{i}_{k}][screen{i}_{k}]overlay=0:(H-h)/2"
@@ -235,7 +241,7 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
-def _bus(
+def _mix(
     spans: list[PlannedAudio],
     first: int,
     last: int,
@@ -244,7 +250,9 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
+    program: tuple[int, int] | None = None,
 ) -> None:
+    """Mix the samples from first to last. A window of a longer mix passes the whole range as program."""
     filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end_sample={last - first}[silence]")
     labels = ["[silence]"]
     for plan in spans:
@@ -254,6 +262,9 @@ def _bus(
         if window is None:
             continue
         lo, hi, left, right = window
+        # A span with mutes is read from a spliced file, whose packets place timed gains differently. Every window must choose alike.
+        a, b = program or (first, last)
+        muted_from, muted_to = max(a, lo), min(b, hi)
         length = (hi - lo) * shot.speed / RATE
         chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
         tempo = shot.speed
@@ -266,7 +277,7 @@ def _bus(
         if tempo != 1:
             chain.append(f"atempo={tempo}")
         chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
-        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < right and e.end + e.soft > left]
+        mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
@@ -287,6 +298,78 @@ def _bus(
         filters.append(f"[{idx}:a]" + ",".join(chain) + f"[m{idx}]")
         labels.append(f"[m{idx}]")
     filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[{label}]")
+
+
+MIX_SPANS = 16
+
+
+def _doubles(spans: list[PlannedAudio]) -> bool:
+    """Whether FFmpeg may mix in 64-bit floats: a ramp's aeval or a 64-bit source can switch the whole graph, depending on its other spans."""
+    if any("ramp" in options(e.op.args) for p in spans for e in p.effects):
+        return True
+    streams = (s for path in {p.span.src.media for p in spans} for s in probe(Path(path)).streams)
+    return any(s.sample_fmt.startswith(("dbl", "s64")) for s in streams)
+
+
+def _edges(spans: list[PlannedAudio], first: int, last: int) -> list[int]:
+    """Cut a long program into windows of about MIX_SPANS spans. A span that crosses an edge is rendered in both windows.
+
+    One graph grows as spans x duration, because amix visits every input for every sample. Each input also costs a file and threads.
+    """
+    visible = [p for p in spans if p.span.window(first, last)]
+    if len(visible) <= MIX_SPANS or _doubles(visible):
+        return [first, last]
+    edges = [first]
+    for plan in visible[MIX_SPANS::MIX_SPANS]:
+        if edges[-1] < plan.span.start < last:
+            edges.append(plan.span.start)
+    return [*edges, last]
+
+
+def _bus_pcm(spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> Path:
+    """Mix each window in span order, so every sample is the same 32-bit float sum as in one graph."""
+    out = folder / f"{label}.pcm"
+    script = folder / f"{label}.filters"
+    part = folder / f"{label}.part.pcm"
+    for first, last in pairwise(edges):
+        inputs: list[str | Path] = []
+        graph: list[str] = []
+
+        def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
+            idx = inputs.count("-i")
+            _input(inputs, src, at, length)
+            return idx
+
+        _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
+        script.write_text(";\n".join(graph))
+        args = [*FF, "-y", "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, part]
+        media.run(args, timeout=7200, nice=True)
+        if first == edges[0]:
+            part.replace(out)
+        else:
+            with part.open("rb") as stream, out.open("ab") as joined:
+                shutil.copyfileobj(stream, joined, 1 << 20)
+    part.unlink(missing_ok=True)
+    return out
+
+
+def _bus(
+    spans: list[PlannedAudio],
+    first: int,
+    last: int,
+    filters: list[str],
+    add: AddInput,
+    folder: Path,
+    cache: Cache | None,
+    label: str,
+) -> None:
+    edges = _edges(spans, first, last)
+    if len(edges) == 2:
+        _mix(spans, first, last, filters, add, folder, cache, label)
+    else:
+        idx = add(_bus_pcm(spans, edges, folder, cache, label), 0, (last - first) / RATE)
+        # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
+        filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
 
 
 def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: float) -> None:
@@ -318,19 +401,7 @@ def _audio_master(
 
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
-    voice = folder / "voice.pcm"
-    inputs: list[str | Path] = []
-    graph: list[str] = []
-
-    def add_voice(src: SourceTrack | Path, at: float, length: float) -> int:
-        idx = inputs.count("-i")
-        _input(inputs, src, at, length)
-        return idx
-
-    _bus(voices, begin, finish, graph, add_voice, folder, cache, "voice")
-    script = folder / "voice.filters"
-    script.write_text(";\n".join(graph))
-    media.run([*FF, *inputs, "-/filter_complex", script, "-map", "[voice]", *PCM, voice], timeout=7200, nice=True)
+    voice = _bus_pcm(voices, _edges(voices, begin, finish), folder, cache, "voice")
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
     _bus(system, first, last, filters, add, folder, cache, "system")
     vi = add(voice, 0, (finish - begin) / RATE)
@@ -384,6 +455,7 @@ def _span(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    decoder_threads: int = 0,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -454,6 +526,8 @@ def _span(
                         args += ["-x265-params", "open-gop=0"]
                 else:
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
+            if decoder_threads:
+                args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
             media.run([*args, tmp], timeout=7200, nice=True)
             if chunk:
                 video = next(v for v in probe(tmp).streams if v.codec_type == "video")
@@ -557,7 +631,97 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
 
 
-def _mux(t: CompiledTimeline, out: Path, listing: Path, master: Path) -> None:
+AUDIO_VERSION = 1
+AAC_RATE = ["-b:a", "192k"]
+
+
+MPEG_AUDIO = (
+    b"\xff\xfb",
+    b"\xff\xfa",
+    b"\xff\xf3",
+    b"\xff\xf2",
+    b"\xff\xe3",
+    b"\xff\xe2",
+    b"\xff\xf1",
+    b"\xff\xf0",
+    b"\xff\xf9",
+    b"\xff\xf8",
+)
+
+
+def _self_contained(stream: BinaryIO) -> bool:
+    """Recognise media that holds its own samples. A playlist can have any extension and point at files we never see."""
+    head = stream.read(12)
+    if head[:3] == b"ID3":
+        # FFmpeg skips the tag and probes what follows, which could itself be a playlist.
+        size = sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0), strict=False))
+        stream.seek(10 + size + (10 if head[5:6] and head[5] & 0x10 else 0))
+        return stream.read(2) in MPEG_AUDIO
+    return (
+        head[:2] in MPEG_AUDIO
+        or head[:4] in (b"OggS", b"fLaC", b"\x1aE\xdf\xa3")
+        or (head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:] in (b"WAVE", b"AVI "))
+        or (head[:4] == b"FORM" and head[8:] in (b"AIFF", b"AIFC"))
+        # MOV can name external files, but FFmpeg ignores them unless enable_drefs is set.
+        or head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+    )
+
+
+def _file_state(path: str) -> tuple[int, ...] | None:
+    if not Path(path).is_file():
+        return None
+    with Path(path).open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        # ctime also catches a same-size replacement that kept the old mtime.
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
+
+
+def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
+    """Hash the plan the mixer reads. Whole structs, so a field added later is covered without touching this."""
+    c = t.doc.canvas
+    plans = planned_audio(t)
+    pins = [pin for pin in t.pins if pin[0].name in ("duck", "music", "sfx")]
+    names = [op.args[1] for op, _, _ in pins if op.name != "duck"]
+    paths = {n: t.doc.assets[n].path if n in t.doc.assets else n for n in names}
+    try:
+        files = {path: _file_state(path) for path in {*paths.values(), *(p.span.src.media for p in plans)}}
+    except OSError:
+        return None
+    if None in files.values():
+        return None  # Missing, or may read other files: mix every time and let FFmpeg report problems.
+    payload = (AUDIO_VERSION, RATE, AAC_RATE, c.fps_num, c.fps_den, start, stop, t.frames, plans, pins, paths, files)
+    return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
+
+
+def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
+    """Return an AAC track inside folder, where gc cannot remove it."""
+    key = _audio_key(t, start, stop)
+    path = cache.soundtrack(key or "")
+    if key and cache.reusable(key, path):
+        cached = folder / "cached.m4a"
+        # A concurrent gc may remove the entry between these steps.
+        with suppress(FileNotFoundError):
+            cached.hardlink_to(path)
+            # Stream copy would carry damaged audio into the export. The kind column holds the hash, so older ve reads the same index.
+            kind = f"audio:{media.sha256(cached)}"
+            if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
+                cache.register(key, kind, path)
+                return cached
+    master, encoded = folder / "master.wav", folder / "master.m4a"
+    _span(t, master, start, stop, proxy, "", project_dir=root)
+    media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
+    # An input replaced during the mix would file new sound under the old key.
+    if key and key == _audio_key(t, start, stop):
+        path.parent.mkdir(exist_ok=True)
+        entry = folder / "entry.m4a"
+        entry.hardlink_to(encoded)
+        entry.replace(path)
+        with suppress(FileNotFoundError):
+            cache.register(key, f"audio:{media.sha256(encoded)}", path)
+    return encoded
+
+
+def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
         media.run(
@@ -572,7 +736,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, master: Path) -> None:
                 "-i",
                 listing,
                 "-i",
-                master,
+                audio,
                 "-map",
                 "0:v",
                 "-map",
@@ -582,9 +746,9 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, master: Path) -> None:
                 "-video_track_timescale",
                 str(t.doc.canvas.fps_num),
                 "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                "copy",
+                # With copy this only sets the nominal rate in the header, as encoding here did.
+                *AAC_RATE,
                 "-movflags",
                 "+faststart",
                 tmp,
@@ -609,6 +773,7 @@ def _chunks(
 ) -> tuple[Path, int]:
     inputs = inputs or input_stamps(t)
     rendered = 0
+    reused: list[str] = []
     listing = folder / "list.txt"
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
@@ -617,21 +782,37 @@ def _chunks(
         for i, shot in enumerate(shots):
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
-            if not cache.reusable(key, path):
-                fresh = folder / "chunk.mp4"
-                _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
-                # Never file a picture under the key of an input it was not made from.
-                if input_stamps(t) != inputs:
-                    raise Refused("An input changed while rendering", "Render again")
-                path.parent.mkdir(exist_ok=True)
-                fresh.replace(path)
-                rendered += 1
-            cache.register(key, "chunk", path)
-            # Keep this render's files alive even if gc runs during the audio pass.
             link = folder / f"{encoder}-{i}.mp4"
-            link.hardlink_to(path)
+            for attempt in range(3):
+                try:
+                    hit = cache.reusable(key, path)
+                    if not hit:
+                        cache.touch(reused)
+                        reused.clear()
+                        fresh = folder / "chunk.mp4"
+                        _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                        # Never file a picture under the key of an input it was not made from.
+                        if input_stamps(t) != inputs:
+                            raise Refused("An input changed while rendering", "Render again")
+                        path.parent.mkdir(exist_ok=True)
+                        fresh.replace(path)
+                    # From here gc can drop the cache entry but not this render's file.
+                    link.hardlink_to(path)
+                    if hit:
+                        reused.append(key)
+                    else:
+                        # Commit each new chunk now, so a killed render keeps it.
+                        cache.register(key, "chunk", path)
+                        rendered += 1
+                    break
+                except FileNotFoundError:
+                    # gc removed the chunk before it was linked or registered. Treat it as a miss.
+                    link.unlink(missing_ok=True)
+                    if attempt == 2:
+                        raise
             us = round(shot.end_frame * tick) - round(shot.start_frame * tick)
             stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
+    cache.touch(reused)
     return listing, rendered
 
 
@@ -661,9 +842,9 @@ def _chunked(
                         raise
             else:
                 raise media.ToolFailed("No video encoder available")
-            master = folder / "master.wav"
-            _span(t, master, shots[0].start_frame, shots[-1].end_frame, proxy, "", project_dir=root)
-            _mux(t, out, listing, master)
+            start, stop = shots[0].start_frame, shots[-1].end_frame
+            audio = _soundtrack(t, start, stop, proxy, root, cache, folder)
+            _mux(t, out, listing, audio)
             return dict(total=len(shots), rendered=rendered, reused=len(shots) - rendered)
     finally:
         cache.db.close()

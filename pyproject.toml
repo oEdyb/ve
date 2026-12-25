@@ -64,6 +64,7 @@ layers = [
     "vedit.v2.arguments | vedit.v2.views | vedit.v2.play",
     "vedit.v2.tools.builtin.analyze | vedit.v2.tools.builtin.cutout | vedit.v2.tools.builtin.match_voice | vedit.v2.tools.builtin.html_plate | vedit.v2.tools.builtin.sfx | vedit.v2.tools.builtin.music_bed | vedit.v2.tools.builtin.tighten",
     "vedit.v2.inspect",
+    "vedit.v2.tiles",
     "vedit.v2.render",
     "vedit.v2.tools.builtin.cursor_zoom | vedit.v2.tools._animation",
     "vedit.v2.tools.registry | vedit.v2.tools._cdp",
@@ -73,7 +74,7 @@ layers = [
     "vedit.v2.audio_craft | vedit.v2.ingest | vedit.v2.signals | vedit.v2.layers | vedit.v2.klippt",
     "vedit.v2.probe",
     "vedit.v2.play_cache",
-    "vedit.v2.cache | vedit.v2.store",
+    "vedit.v2.cache | vedit.v2.store | vedit.v2.mp4_index",
     "vedit.v2.core | vedit.media",
     "vedit.gpu",
 ]

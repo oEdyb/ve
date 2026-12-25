@@ -9,10 +9,13 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
-from contextlib import nullcontext, suppress
+from collections.abc import Callable, Generator, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -24,6 +27,10 @@ SR = 48000
 CUDA_LIBS = os.environ.get("VE_CUDA_LIBS", "/usr/local/lib/ollama/cuda_v12")
 MATTE_TOOL = Path(__file__).resolve().parents[1] / "matte"
 MATTE_TIMEOUT_S = 3600
+MAX_WORKERS = 6
+
+T = TypeVar("T")
+R = TypeVar("R")
 
 
 _LIVE_PGIDS: set[int] = set()
@@ -33,7 +40,10 @@ _LIVE_LOCK = threading.Lock()
 def kill_all() -> None:
     with _LIVE_LOCK:
         groups = _LIVE_PGIDS.copy()
+    _kill(groups)
 
+
+def _kill(groups: set[int]) -> None:
     def send(pgid: int, sig: int) -> bool:
         try:
             os.killpg(pgid, sig)
@@ -55,6 +65,32 @@ atexit.register(kill_all)
 
 class ToolFailed(Exception):
     pass
+
+
+class Owner:
+    """Tools started inside `owns()`, so they can be cancelled without touching anyone else's."""
+
+    def __init__(self) -> None:
+        self.pgids: set[int] = set()
+        self.cancelled = False
+
+    @contextmanager
+    def owns(self) -> Generator[None]:
+        token = _OWNER.set(self)
+        try:
+            yield
+        finally:
+            _OWNER.reset(token)
+
+    def cancel(self) -> None:
+        """Kill the running tools. One that is just starting sees the flag when it registers and dies there."""
+        with _LIVE_LOCK:
+            self.cancelled = True
+            groups = self.pgids.copy()
+        _kill(groups)
+
+
+_OWNER: ContextVar[Owner | None] = ContextVar("media_owner", default=None)
 
 
 def tool_env() -> dict[str, str]:
@@ -83,6 +119,7 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
+    owner = _OWNER.get()
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
@@ -100,6 +137,10 @@ def run(
         try:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.add(proc.pid)
+                if owner:
+                    owner.pgids.add(proc.pid)
+                    if owner.cancelled:
+                        raise ToolFailed(f"{argv[0]} cancelled")
             stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -113,11 +154,37 @@ def run(
         finally:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.discard(proc.pid)
+                if owner:
+                    owner.pgids.discard(proc.pid)
         done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
         raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
     return done
+
+
+def _cpus() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
+def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    """Run CPU tool jobs a few at a time. Results and the first error come in item order, as in a loop.
+
+    GPU jobs still queue in vedit.gpu, because each one goes through run().
+    """
+    tools = Owner()
+
+    def job(item: T) -> R:
+        with tools.owns():
+            return work(item)
+
+    with ThreadPoolExecutor(min(MAX_WORKERS, _cpus())) as pool:
+        try:
+            return [future.result() for future in [pool.submit(job, item) for item in items]]
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            tools.cancel()
+            raise
 
 
 def spawn(args: Sequence[str | Path], log: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:

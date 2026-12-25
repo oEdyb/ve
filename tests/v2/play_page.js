@@ -1,0 +1,428 @@
+// Runs the script of play.html against a fake browser. usage: node play_page.js <play.html> <scenario>
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const tick = () => new Promise((r) => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+
+/* ---------- browser ---------- */
+const requests = []; // { method, path, query, reply }
+const media = [];    // every video URL loaded
+let stream = null;
+let mediaFails = false;
+let stalled = null;  // video URL that never loads
+let timers = [];     // { fn, ms }
+
+class Emitter {
+  constructor() { this.on = {}; }
+  addEventListener(type, fn, opts) { (this.on[type] ??= []).push({ fn, once: !!opts?.once }); }
+  emit(type, ev = {}) {
+    const all = this.on[type] || [];
+    this.on[type] = all.filter((l) => !l.once);
+    for (const l of all) l.fn(ev);
+  }
+}
+
+class Element extends Emitter {
+  constructor(tag) {
+    super();
+    const classes = new Set();
+    Object.assign(this, { tag, style: {}, dataset: {}, children: [], parts: {}, value: "", clientWidth: 100, clientHeight: 100 });
+    this.classList = {
+      add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
+      toggle: (c, on = !classes.has(c)) => { if (on) classes.add(c); else classes.delete(c); return on; },
+    };
+  }
+  querySelector(s) { return (this.parts[s] ??= new Element(s)); }
+  querySelectorAll() { return []; }
+  append(...n) { this.children.push(...n); }
+  prepend(...n) { this.children.unshift(...n); }
+  replaceChildren(...n) { this.children = n; }
+  getAttribute(k) { return this[`_${k}`] ?? null; }
+  removeAttribute(k) { delete this[`_${k}`]; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; }
+  remove() {} load() {} pause() {} blur() {} focus() {}
+  play() { return Promise.resolve(); }
+  set src(url) {
+    this._src = url;
+    media.push(url);
+    if (url === stalled) return;
+    const type = mediaFails ? "error" : "loadeddata";
+    setImmediate(() => this.emit(type));
+  }
+  get currentTime() { return this._t || 0; }
+  set currentTime(t) { this._t = t; setImmediate(() => this.emit("seeked")); }
+}
+
+const ids = {};
+const document = Object.assign(new Element("document"), {
+  getElementById: (id) => (ids[id] ??= new Element(id)),
+  createElement: (tag) => new Element(tag),
+  body: new Element("body"),
+  documentElement: new Element("html"),
+});
+function fetch(url, init = {}) {
+  const { pathname: path, searchParams } = new URL(url, "http://stage");
+  return new Promise((resolve, reject) => {
+    const reply = (data, ok = true) => resolve({ ok, json: async () => data });
+    init.signal?.addEventListener("abort", () => { request.aborted = true; reject(new Error("aborted")); });
+    const request = { method: init.method || "GET", path, query: Object.fromEntries(searchParams), reply, drop: () => reject(new Error("Failed to fetch")) };
+    requests.push(request);
+  });
+}
+class EventSource extends Emitter {
+  constructor() { super(); stream = this; }
+  emit(type, ev) { if (type === "open") this.onopen(); if (type === "error") this.onerror(); super.emit(type, ev); }
+}
+
+const window = new Element("window");
+const context = vm.createContext({
+  document, window, fetch, EventSource, URL, URLSearchParams, console, AbortController, setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {}, CSS: { escape: String },
+  addEventListener() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, ResizeObserver: class { observe() {} },
+  location: { search: process.argv[4] || "", pathname: "/" }, history: { replaceState() {} }, navigator: {}, localStorage: { getItem: () => null, setItem() {} },
+});
+
+const html = fs.readFileSync(process.argv[2], "utf8");
+const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+// Drawing is not under test. Everything that requests, orders or swaps snapshots is the real code.
+const page = vm.runInContext(
+  script.replace("const params =", "drawAll = drawPicker = drawStatus = drawNotes = tick = drive = () => {};\nconst params =") +
+    "\n({ get A() { return A; }, get B() { return B; }, retarget, openCompare })",
+  context,
+);
+
+/* ---------- server ---------- */
+const snap = (rev, { ready = true, key = `k${rev}`, alt = null, current = true } = {}) => ({
+  rev, key, alt, fp: `f${rev}`, is_current: current, video_ready: ready, video_url: ready ? url(rev, key, alt) : null,
+  fps: 30, frames: 300, duration_s: 10, versions: ["main", "alt"], canvas: { width: 16, height: 9 },
+});
+const url = (rev, key = `k${rev}`, alt = null) => `/media/preview.mp4?key=${key}&rev=${rev}&alt=${alt || "main"}`;
+const rendered = (rev, alt) => ({ ok: true, rev, fp: `f${rev}`, key: `k${rev}`, video_url: url(rev, `k${rev}`, alt) });
+const wait = async () => { const due = timers.filter((t) => t.ms >= 10000); timers = []; for (const t of due) t.fn(); await settle(); };
+const drop = async (request) => { request.drop(); await settle(); };
+const announce = (rev) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}` }) });
+const sent = (path) => requests.filter((r) => r.path === path);
+const states = () => sent("/api/state");
+const renders = () => sent("/api/render");
+const answer = async (request, data, ok) => { request.reply(data, ok); await settle(); };
+const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
+
+const scenarios = {
+  async open_fetches_state_once() {
+    announce(1); // the event stream opens faster than the state is computed
+    await open(1);
+    assert.equal(states().length, 1);
+    assert.deepEqual(media, [url(1)]);
+  },
+
+  async revision_during_first_state_is_not_lost() {
+    announce(2);
+    await open(1);
+    assert.equal(page.B.S.rev, 1); // shown first
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(2));
+    assert.equal(page.B.S.rev, 2);
+    assert.equal(states().length, 2);
+  },
+
+  async failed_state_retries_for_an_announced_revision() {
+    announce(2);
+    await answer(states()[0], { ok: false, error: "broken" }, false);
+    await answer(states()[1], snap(2));
+    assert.equal(page.B.S.rev, 2);
+  },
+
+  async slow_state_still_shows_pictures() {
+    await open(1);
+    announce(2);
+    for (let rev = 2; rev < 7; rev++) { // a newer edit always lands before the reply
+      announce(rev + 1);
+      await answer(states()[rev - 1], snap(rev));
+      assert.equal(page.B.S.rev, rev);
+    }
+  },
+
+  async slow_state_does_not_render_a_stale_snapshot() {
+    await open(1);
+    announce(2);
+    announce(3);
+    await answer(states()[1], snap(2, { ready: false }));
+    assert.equal(renders().length, 0);
+    await answer(states()[2], snap(3, { ready: false }));
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f3"]);
+  },
+
+  async burst_renders_first_and_newest_only() {
+    await open(1);
+    for (let rev = 2; rev < 10; rev++) {
+      announce(rev);
+      await answer(states().at(-1), snap(rev, { ready: false }));
+    }
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f2"]);
+    await answer(renders()[0], rendered(2));
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f2", "f9"]);
+    await answer(renders()[1], rendered(9));
+    assert.equal(page.B.S.rev, 9);
+    assert.deepEqual(media, [url(1), url(9)]);
+    assert.equal(page.B.message, null);
+  },
+
+  async lost_render_does_not_block_the_next() {
+    await open(1, { ready: false });
+    announce(2);
+    await answer(states()[1], snap(2, { ready: false }));
+    renders()[0].drop();
+    await settle();
+    assert.equal(renders().length, 2);
+    await answer(renders()[1], rendered(2));
+    assert.equal(page.B.S.rev, 2);
+  },
+
+  async undo_during_render_keeps_the_restored_picture() {
+    await open(1);
+    announce(2);
+    await answer(states()[1], snap(2, { ready: false }));
+    announce(3);
+    await answer(states()[2], snap(3, { key: "k1" }));
+    await answer(renders()[0], rendered(2));
+    assert.equal(page.B.S.rev, 3);
+    assert.deepEqual(media, [url(1)]);
+  },
+
+  async branch_switch_during_render() {
+    await open(1, { ready: false });
+    page.retarget(page.B, { alt: "alt", rev: null });
+    await answer(states()[1], snap(1, { ready: false, alt: "alt" }));
+    assert.equal(renders().length, 1);
+    await answer(renders()[0], rendered(1)); // main, no longer wanted
+    assert.deepEqual(media, []);
+    assert.equal(renders()[1].query.alt, "alt");
+    await answer(renders()[1], rendered(1, "alt"));
+    assert.deepEqual(media, [url(1, "k1", "alt")]);
+  },
+
+  async revision_switch_drops_the_waiting_render() {
+    await open(3, { ready: false });
+    announce(4);
+    await answer(states()[1], snap(4, { ready: false }));
+    page.retarget(page.B, { alt: null, rev: 2 });
+    await answer(renders()[0], rendered(3));
+    await answer(states()[2], snap(2, { current: false }));
+    assert.equal(renders().length, 1);
+    assert.equal(page.B.S.rev, 2);
+    announce(5);
+    await settle();
+    assert.equal(states().length, 3); // a pinned revision does not follow edits
+  },
+
+  async late_state_for_an_old_target_is_dropped() {
+    page.retarget(page.B, { alt: "alt", rev: null });
+    announce(1);
+    await answer(states()[1], snap(1, { alt: "alt" }));
+    await answer(states()[0], snap(1));
+    assert.equal(page.B.S.alt, "alt");
+    assert.equal(states().length, 2);
+    announce(2);
+    assert.equal(states().length, 3); // still listening
+  },
+
+  async compare_panes_render_independently() {
+    await open(1);
+    page.openCompare({ alt: "alt", rev: null });
+    await answer(states()[1], snap(1, { alt: "alt" }));
+    announce(2);
+    await answer(states()[2], snap(2, { ready: false, alt: "alt" }));
+    await answer(states()[3], snap(2, { ready: false }));
+    assert.deepEqual(renders().map((r) => r.query.alt), ["alt", "main"]);
+    await answer(renders()[1], rendered(2));
+    assert.deepEqual([page.A.S.rev, page.B.S.rev], [1, 2]);
+    await answer(renders()[0], rendered(2, "alt"));
+    assert.deepEqual([page.A.S.rev, page.B.S.rev], [2, 2]);
+  },
+
+  async stale_render_reloads_the_state() {
+    await open(1, { ready: false });
+    await answer(renders()[0], { ok: false, code: "STALE_TARGET", error: "changed" }, false);
+    await answer(states()[1], snap(2));
+    assert.equal(page.B.S.rev, 2);
+    announce(2);
+    assert.equal(states().length, 2);
+  },
+
+  async same_render_key_keeps_the_video() {
+    await open(1);
+    const { video } = page.B;
+    announce(2);
+    await answer(states()[1], snap(2, { key: "k1" }));
+    assert.equal(page.B.video, video);
+    assert.equal(page.B.S.rev, 2);
+    assert.deepEqual(media, [url(1)]);
+  },
+
+  async pruned_preview_is_rendered_and_loaded_again() {
+    await open(1);
+    announce(2);
+    await answer(states()[1], snap(2, { key: "k1", ready: false }));
+    await answer(renders()[0], { ...rendered(2), key: "k1", video_url: url(2, "k1") });
+    assert.deepEqual(media, [url(1), url(2, "k1")]);
+    page.B.video.emit("error"); // pruned again while it was open
+    assert.equal(page.B.video, null);
+    page.B.cover.children.at(-1).onclick({ stopPropagation() {} }); // Retry
+    await answer(renders()[1], { ...rendered(2), key: "k1", video_url: url(2, "k1") });
+    assert.equal(media.length, 3);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async reconnect_retries_a_lost_render() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    renders()[0].drop();
+    await settle();
+    assert.equal(page.B.message.text, "Failed to fetch");
+    stream.emit("open");
+    announce(1); // same snapshot as before
+    await answer(states()[1], snap(1, { ready: false }));
+    await answer(renders()[1], rendered(1));
+    assert.equal(states().length, 2);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async reconnect_retries_a_lost_video() {
+    mediaFails = true;
+    await open(1);
+    assert.equal(page.B.message.text, "video load failed");
+    mediaFails = false;
+    stream.emit("error"); // browsers always report the drop before the reopen
+    stream.emit("open");
+    await answer(states()[1], snap(1));
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async hung_render_is_overtaken_by_the_newest() {
+    await open(1, { ready: false });
+    for (let rev = 2; rev < 4; rev++) {
+      announce(rev);
+      await answer(states().at(-1), snap(rev, { ready: false }));
+    }
+    assert.equal(renders().length, 1);
+    await wait();
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f1", "f3"]);
+    await answer(renders()[1], rendered(3));
+    assert.equal(page.B.S.rev, 3);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async slow_render_with_nothing_newer_is_not_cancelled() {
+    await open(1, { ready: false });
+    await wait();
+    assert.ok(!renders()[0].aborted);
+    await answer(renders()[0], rendered(1));
+    assert.equal(renders().length, 1);
+    assert.deepEqual(media, [url(1)]);
+  },
+
+  async reconnect_sends_the_snapshot_behind_a_hung_render() {
+    await open(1, { ready: false });
+    announce(2);
+    await answer(states()[1], snap(2, { ready: false }));
+    stream.emit("error");
+    stream.emit("open");
+    announce(2);
+    await settle();
+    assert.deepEqual(renders().map((r) => r.query.fp), ["f1", "f2"]);
+    await answer(renders()[1], rendered(2));
+    assert.equal(page.B.S.rev, 2);
+  },
+
+  async render_that_survives_a_reconnect_is_still_shown() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    announce(1);
+    await answer(renders()[0], rendered(1));
+    assert.equal(renders().length, 1);
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async hung_state_does_not_swallow_revisions() {
+    await open(1);
+    announce(2);
+    announce(3);
+    await wait();
+    assert.ok(states()[1].aborted);
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(3));
+    assert.equal(page.B.S.rev, 3);
+  },
+
+  async reconnect_replaces_a_hung_state() {
+    await open(1);
+    announce(2);
+    stream.emit("error");
+    stream.emit("open");
+    announce(2);
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(2));
+    assert.equal(page.B.S.rev, 2);
+    assert.equal(states().length, 3);
+  },
+
+  async stalled_older_video_does_not_delay_the_newer_state() {
+    await open(1);
+    stalled = url(2);
+    announce(2);
+    announce(3);
+    await answer(states()[1], snap(2));
+    assert.equal(states().length, 3);
+    await answer(states()[2], snap(3));
+    assert.equal(page.B.S.rev, 3);
+    assert.deepEqual(media, [url(1), url(2), url(3)]);
+  },
+
+  async retry_after_a_target_switch_loads_the_new_target() {
+    await open(1);
+    page.retarget(page.B, { alt: "alt", rev: null });
+    page.B.video.emit("error"); // the old picture dies while the new target loads
+    page.B.cover.children.at(-1).onclick({ stopPropagation() {} }); // Retry
+    await settle();
+    assert.equal(renders().length, 0);
+    await answer(states().at(-1), snap(1, { alt: "alt" }));
+    assert.equal(page.B.S.alt, "alt");
+    assert.deepEqual(media, [url(1), url(1, "k1", "alt")]);
+  },
+
+  async render_lost_after_the_reconnect_is_retried() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    announce(1);
+    await drop(renders()[0]);
+    await answer(states()[1], snap(1, { ready: false }));
+    await answer(renders()[1], rendered(1));
+    assert.ok(page.B.video && !page.B.message);
+  },
+
+  async failure_after_a_reconnect_is_retried_once() {
+    await open(1, { ready: false });
+    stream.emit("error");
+    stream.emit("open");
+    await drop(renders()[0]);
+    await answer(states()[1], snap(1, { ready: false }));
+    await answer(renders()[1], { ok: false, error: "ffmpeg failed" }, false);
+    assert.equal(page.B.message.text, "ffmpeg failed");
+    assert.equal(states().length, 2);
+  },
+
+  async reconnect_leaves_a_working_pane_alone() {
+    await open(1);
+    stream.emit("error");
+    stream.emit("open");
+    announce(1);
+    await settle();
+    assert.equal(states().length, 1);
+  },
+};
+
+scenarios[process.argv[3]]().then(() => console.log("ok"), (err) => { console.error(err); process.exit(1); });

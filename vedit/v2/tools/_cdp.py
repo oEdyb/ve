@@ -17,6 +17,13 @@ from urllib.parse import urlsplit
 
 from vedit import media
 
+# Starting takes over 10 s on a busy machine. A Chrome that exits is still noticed at once.
+START_S = 30
+
+
+class BindingCalled(Exception):
+    """The page called a function added with Runtime.addBinding."""
+
 
 class Page:
     def __init__(self, conn: socket.socket, port: int, path: str):
@@ -78,7 +85,10 @@ class Page:
             elif opcode in (0, 1):
                 data.extend(chunk)
                 if flags & 128:
-                    return json.loads(data)
+                    message = json.loads(data)
+                    if message.get("method") == "Runtime.bindingCalled":
+                        raise BindingCalled(message["params"]["payload"])
+                    return message
 
     def call(self, method: str, timeout: float = 15.0, **params: object) -> dict[str, Any]:
         self.sequence += 1
@@ -131,7 +141,7 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
         folder / "chrome.log",
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + START_S
         while True:
             if proc.poll() is not None or time.monotonic() > deadline:
                 log_path = folder / "chrome.log"
@@ -160,11 +170,7 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
                 page.call("Emulation.setDefaultBackgroundColorOverride", color=dict(r=0, g=0, b=0, a=0))
                 yield page
     finally:
+        # Chrome ignores SIGTERM here, and its profile is disposable.
         with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()

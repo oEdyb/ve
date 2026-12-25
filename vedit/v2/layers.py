@@ -6,9 +6,23 @@ from .core.ops import duration, fades, options, text_content
 from .core.schema import BackendUnavailable, Op, Refused
 from .core.timeline import CompiledTimeline, screen_plate, span_fingerprint
 from .core.timeline import segments as segments
+from .probe import seek_before
 
 
-def plate_input(t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, stop: float, width: int, rate: str) -> tuple[Path, float, str]:
+def _frames(t: CompiledTimeline, path: Path, first: int, last: int, rate: str, pad: str = "") -> tuple[int, str]:
+    """Seek and filters that select canvas frames [first, last) of a video."""
+    # ve run html and ve run cutout write these kinds and record their hash.
+    sha = next((a.sha256 for a in t.doc.assets.values() if a.kind in ("plate_video", "alpha") and Path(a.path) == path), "")
+    seek = seek_before(path, first / t.fps, last / t.fps, t.fps, sha)
+    if not seek:
+        return 0, f"fps={rate},{pad}trim=start_frame={first}:end_frame={last}"
+    # Restore absolute timestamps, so fps rounds exactly as it does without a seek, on fractional rates too.
+    return seek, f"setpts=PTS+round({seek}/TB),fps={rate},{pad}trim=start_pts={first}:end_pts={last}"
+
+
+def plate_input(
+    t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, stop: float, width: int, rate: str
+) -> tuple[Path, int, float, str]:
     name = op.args[1]
     path = Path(t.doc.assets[name].path if name in t.doc.assets else name)
     if path.suffix.lower() in (".html", ".htm"):
@@ -16,9 +30,10 @@ def plate_input(t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, sto
     cue = round(duration(options(op.args).get("cue", "0s"), zero=True) * t.fps)
     first = cue + round(max(0, start - lo))
     last = cue + round(min(stop, hi) - lo)
-    timing = ""
+    seek, timing = 0, ""
     if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
-        timing = f"fps={rate},tpad=stop_mode=clone:stop=-1,trim=start_frame={first}:end_frame={last},"
+        seek, timing = _frames(t, path, first, last, rate, "tpad=stop_mode=clone:stop=-1,")
+        timing += ","
     attack, release = fades(options(op.args))
     if (attack or release) and not timing:
         timing = f"loop=loop=-1:size=1:start=0,trim=end_frame={last - first},"
@@ -30,7 +45,7 @@ def plate_input(t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, sto
             timing += f"fade=t=in:st={1 / t.fps:.9f}:d={attack:.9f}:alpha=1,"
         if release:
             timing += f"fade=t=out:st={(hi - lo + 1) / t.fps - release:.9f}:d={release:.9f}:alpha=1,"
-    return path, last / t.fps + 1, f"{timing}setpts=N+{round(max(0, lo - start))},scale={width}:-2"
+    return path, seek, last / t.fps + 1 - seek, f"{timing}setpts=N+{round(max(0, lo - start))},scale={width}:-2"
 
 
 def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int) -> str:
@@ -133,16 +148,17 @@ def picture(
                 f"{label}drawtext=textfile={path}:expansion=none:fontsize={width // 18}:fontcolor=white:borderw=2:x=(w-tw)/2:y=h*0.7:{enable}{output}"
             )
         else:
-            path, length, chain = plate_input(t, op, lo, hi, start, stop, width, rate)
-            args.extend(["-t", str(length), "-i", path])
+            path, seek, length, chain = plate_input(t, op, lo, hi, start, stop, width, rate)
+            args.extend([*(["-ss", str(seek)] if seek else []), "-t", str(length), "-i", path])
             filters.append(f"[{index}:v]{chain}[plate{i}]")
             filters.append(f"{label}[plate{i}]overlay=0:(H-h)/2:{enable}{output}")
             index += 1
         if behind:
             matte, a = matte_for(t, opts.get("matte", ""), lo, hi)
-            args.extend(["-i", matte])
+            seek, chain = _frames(t, Path(matte), round(max(0, start - a)), round(min(stop, hi) - a), rate)
+            args.extend([*(["-ss", str(seek)] if seek else []), "-i", matte])
             filters.append(
-                f"[{index}:v]fps={rate},trim=start_frame={round(max(0, start - a))}:end_frame={round(min(stop, hi) - a)},settb=expr=1/({rate}),setpts=N+{round(max(0, a - start))},scale={width}:{height},format=gray[alpha{i}]"
+                f"[{index}:v]{chain},settb=expr=1/({rate}),setpts=N+{round(max(0, a - start))},scale={width}:{height},format=gray[alpha{i}]"
             )
             index += 1
             filters.append(f"[fg{i}][alpha{i}]alphamerge[subj{i}]")

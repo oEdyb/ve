@@ -28,7 +28,7 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 .tag { font-family: var(--mono); font-size: 11px; color: var(--dim); text-transform: lowercase; }
 #live { display: flex; align-items: center; gap: 6px; }
 #dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-#dot.on { background: var(--emerald); animation: pulse 2s ease-in-out infinite; }
+#dot.on { background: var(--emerald); animation: pulse 2s ease-in-out 3; /* endless would repaint an idle page */ }
 @keyframes pulse { 50% { box-shadow: 0 0 0 4px rgba(79,209,161,0.12); } }
 #versions { display: flex; gap: 4px; }
 #versions button { height: 22px; padding: 0 9px; font-family: var(--mono); font-size: 11px; border-radius: 11px; }
@@ -125,6 +125,8 @@ textarea:focus { border-color: var(--cyan); }
 
 /* ribbon */
 #l-wave { display:block; height:16px; pointer-events:none; stroke-width:1; }
+#l-wait { display: none; position: absolute; left: 4px; bottom: 0; line-height: 16px; font-family: var(--mono); font-size: 9px; color: var(--faint); pointer-events: none; }
+.pending #l-wait { display: block; }
 .pin.emphasis { transform:translateX(-50%); background:linear-gradient(90deg, transparent 38%, #34d39999 38% 62%, transparent 62%); }
 #ribbon { position: relative; border-top: 1px solid var(--line); background: var(--bg); padding: 0 14px 10px; user-select: none; }
 #lanes.blank { opacity: .25; }
@@ -234,6 +236,7 @@ textarea:focus { border-color: var(--cyan); }
       <div class="lane short" id="l-mot"><span class="name">motion</span></div>
       <div class="lane short" id="l-aud"><span class="name">audio</span></div>
       <svg id="l-wave" viewBox="0 0 1000 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div id="l-wait">analysing footage</div>
       <div id="l-dry"></div>
       <div id="head"></div>
     </div>
@@ -249,6 +252,7 @@ textarea:focus { border-color: var(--cyan); }
 const $ = (id) => document.getElementById(id);
 const RATES = [1, 1.5, 2];
 const PIN_WINDOW_S = 0.75;
+const PATIENCE_MS = 30000; // how long a newer snapshot waits for an older request that may never settle
 const SPEAKER = '<svg viewBox="0 0 16 16"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/>';
 const ICON = {
   play: '<path d="M5 3l8 5-8 5z" fill="currentColor"/>',
@@ -266,10 +270,12 @@ let muted = false;
 let solo = false;        // blink mode: only the active pane, full size
 let A = null;            // compare reference, null in single-pane mode
 let B = null;            // current target
+let reconnects = 0;      // times the event stream came back after a drop
 let active = null;       // owns sound, ribbon and comments
 let versions = ["main"];
 let log = { entries: [], head_rev: null };
 let diff = null;
+let decoded = null;      // newest curves the server has announced
 let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
 let selected = null;     // comment id
 let filter = "open";
@@ -285,6 +291,7 @@ const parseTarget = (value) => {
 // What a list of comments was placed on. Branches share one fp, so the branch is part of the identity.
 const snapId = (S) => (S ? [branch(S.alt), S.is_current ? "live" : S.rev, S.fp].join(" ") : "");
 const noNotes = () => ({ comments: [], open_count: 0, resolved_count: 0 });
+const mediaKey = (url) => new URLSearchParams(url?.split("?")[1]).get("key");
 const span = () => Math.max(0, ...panes().map((p) => p.S?.duration_s || 0));
 const pct = (t) => (span() ? (100 * t) / span() : 0) + "%";
 // Seek to the middle of a frame so rounding never lands on its neighbour.
@@ -309,8 +316,8 @@ function button(label, onclick) {
   return node;
 }
 
-async function api(path, method = "GET", body) {
-  const init = method === "GET" ? {} : { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) };
+async function api(path, method = "GET", body, signal) {
+  const init = method === "GET" ? { signal } : { method, signal, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) };
   try {
     const res = await fetch(path, init);
     const data = await res.json();
@@ -338,12 +345,18 @@ class Pane {
     this.target = target;
     this.S = null;         // state matching the frame on screen
     this.fp = null;        // newest snapshot requested
+    this.loading = null;   // AbortController of the state request in flight
+    this.announced = null; // newest snapshot the server announced during it
+    this.passing = 0;      // token of an older picture that may still appear while a newer state loads
+    this.epoch = 0;        // reconnects seen by the newest load
     this.video = null;
     this.notes = noNotes();
     this.token = 0;
     this.notesToken = 0;   // bumped whenever the snapshot on screen changes, so late comment lists are dropped
     this.retargeting = false; // new target chosen, old picture still on screen
     this.held = false;     // newer render waiting for the comment draft
+    this.rendering = null; // AbortController of the render request in flight
+    this.queued = null;    // newest snapshot waiting for it
     this.message = null;
     this.pinKey = "";
     this.el = el("section", "pane");
@@ -385,9 +398,12 @@ class Pane {
   veil(...nodes) { this.cover.replaceChildren(...nodes); }
   wait(text) { this.veil(el("div", "spin"), el("div", "", text)); }
   fail(res, retry) {
+    if (this.epoch !== reconnects) { this.load(); return; } // lost with the old connection
     this.say(res.error || "failed", "warn");
-    if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", retry));
+    if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", () => (this.loading ? this.load() : retry())));
   }
+
+  get failed() { return this.message?.kind === "warn"; }
 
   drop() {
     if (this.video) release(this.video);
@@ -396,19 +412,46 @@ class Pane {
   }
 
   destroy() {
+    this.queued = this.announced = null;
     this.token++;
     this.notesToken++;
     this.drop();
     this.el.remove();
   }
 
-  async load() {
+  refresh(fp) {
+    const ahead = this.loading;
+    if (!ahead) { if (this.fp !== fp) this.load(); return; }
+    this.announced = fp;
+    setTimeout(() => { if (this.loading === ahead && this.announced) this.load(); }, PATIENCE_MS);
+  }
+
+  // Requests from before the drop may never settle, so nothing waits for them.
+  reconnected() {
+    const next = this.queued;
+    this.rendering = null;
+    if (this.failed || this.loading) this.load();
+    else if (next) this.render(next);
+  }
+
+  async load(passing = 0) {
     const token = ++this.token;
+    this.loading?.abort();
+    const call = this.loading = new AbortController();
+    this.epoch = reconnects;
+    this.passing = passing;
+    this.announced = null;
     this.held = false;
+    this.queued = null;
     const target = name(this.target);
     if (!this.video) this.wait("loading");
-    const data = await api("/api/state?" + this.query());
+    const data = await api("/api/state?" + this.query(), "GET", undefined, call.signal);
+    if (this.loading === call) this.loading = null;
     if (token !== this.token) return;
+    // The project moved on meanwhile. A finished picture is still worth showing first, a render would be refused.
+    const behind = this.announced && this.announced !== data.fp;
+    if (behind && !data.video_ready) { this.load(this.passing); return; }
+    this.passing = 0;
     this.retargeting = false;
     this.frame.classList.toggle("live", !!this.S?.is_current);
     const keep = this.video && this.shown === target; // same target: keep the old picture until the new one can play
@@ -420,27 +463,51 @@ class Pane {
     this.target.alt = data.alt;
     this.shown = name(this.target);
     this.fp = data.fp;
-    if (data.video_ready) { await this.mount(data.video_url, data, token, keep); return; }
+    if (data.video_ready) {
+      this.mount(data.video_url, data, token, keep);
+      if (behind) this.load(token);
+      return;
+    }
     if (!keep) { this.drop(); this.adopt(data); }
     if (data.is_current) { await this.render(data); return; }
     this.say("");
     this.veil(button(`Render r${data.rev}`, () => this.render(data)));
   }
 
+  // The server renders one snapshot at a time, so snapshots in between are skipped instead of queued there.
   async render(data) {
     const token = ++this.token;
     if (!this.video) this.wait(`rendering r${data.rev}`);
     this.say(`r${data.rev}`, "busy");
-    const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST");
+    const ahead = this.rendering;
+    if (ahead) {
+      this.queued = data;
+      setTimeout(() => { if (this.rendering === ahead && this.queued) this.overtake(); }, PATIENCE_MS);
+      return;
+    }
+    this.queued = null;
+    const call = this.rendering = new AbortController();
+    const res = await api("/api/render?" + this.query({ fp: data.fp }), "POST", undefined, call.signal);
+    if (this.rendering === call) {
+      this.rendering = null;
+      if (this.queued) { this.render(this.queued); return; }
+    }
     if (token !== this.token) return;
     if (res.ok) await this.mount(res.video_url, data, token, true);
     else if (res.code === "STALE_TARGET") await this.load();
     else this.fail(res, () => this.render(data));
   }
 
+  // Stop listening to the running render. The server still finishes it.
+  overtake() {
+    this.rendering.abort();
+    this.rendering = null;
+    this.render(this.queued);
+  }
+
   // Load off screen, then swap picture and state together so pins always match the frame shown.
   async mount(url, data, token, keep) {
-    if (keep && this.video?.getAttribute("src") === url) {
+    if (keep && data.video_ready && this.video && mediaKey(this.video.getAttribute("src")) === mediaKey(url)) {
       this.adopt(data);
       this.say("");
       this.veil();
@@ -469,7 +536,7 @@ class Pane {
       if (token === this.token) this.fail({ error: "video load failed", fix: "Render it again" }, () => this.render(data));
       return;
     }
-    if (token !== this.token || (keep && this.hold(data))) { release(v); return; }
+    if ((token !== this.token && token !== this.passing) || (keep && this.hold(data))) { release(v); return; }
     this.drop();
     this.video = v;
     v.classList.remove("loading");
@@ -512,7 +579,26 @@ class Pane {
     drawAll();
     loadNotes(this);
     loadDiff();
+    this.loadCurves();
     if (this === active && $("board").classList.contains("open")) toggleBoard(true);
+  }
+
+  // The server decodes missing curves after answering. Patch them into S in place: the video and playhead stay untouched.
+  // Every call replaces the retry timer, so a pane has one request or one timer, never both.
+  async loadCurves(delay = 1000) {
+    clearTimeout(this.curvesTimer);
+    const S = this.S, seen = decoded;
+    if (this.curving || !this.el.isConnected || seen === null || !S?.signals_pending || S.signals_pending === seen) return;
+    this.curving = true;
+    const data = await api("/api/state?" + new URLSearchParams({ alt: branch(S.alt), rev: S.is_current ? "current" : S.rev }));
+    this.curving = false;
+    const fits = data.ok && S === this.S && snapId(S) === snapId(data);
+    if (fits) {
+      Object.assign(S, { signals: data.signals, beats: data.beats, signals_pending: data.signals_pending });
+      if (this === active) drawRibbon();
+    }
+    if (S !== this.S || seen !== decoded) this.loadCurves();
+    else if (!fits) this.curvesTimer = setTimeout(() => this.loadCurves(Math.min(delay * 2, 30000)), delay);
   }
 
   // Scrubbing outruns the decoder: finish the running seek, then jump to the newest request.
@@ -769,6 +855,7 @@ const laneOf = (it) => (it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].
 function drawRibbon() {
   const S = active.S;
   lanes.classList.toggle("blank", !S);
+  lanes.classList.toggle("pending", !!S?.signals_pending);
   if (!S) return;
   const D = S.duration_s || 1, total = span();
   const { audio, motion, bucket_s } = S.signals;
@@ -1335,14 +1422,26 @@ function connect() {
   const freshNotes = (generation) => {
     for (const p of panes()) if (p.S && p.notes.generation !== generation) loadNotes(p);
   };
+  const freshCurves = (generation) => { decoded = generation; for (const p of panes()) p.loadCurves(); };
   es.onopen = () => $("dot").classList.add("on");
   es.onerror = () => $("dot").classList.remove("on");
   es.addEventListener("comments", (ev) => freshNotes(JSON.parse(ev.data).generation));
+  es.addEventListener("signals", (ev) => freshCurves(JSON.parse(ev.data).generation));
   es.addEventListener("rev", (ev) => {
-    const { fp, comments_generation } = JSON.parse(ev.data);
+    const { fp, comments_generation, signals_generation } = JSON.parse(ev.data);
     loadLog();
-    for (const p of panes()) if (!p.target.rev && p.fp !== fp) p.load();
+    for (const p of panes()) if (!p.target.rev) p.refresh(fp);
     if (comments_generation !== undefined) freshNotes(comments_generation);
+    if (signals_generation !== undefined) freshCurves(signals_generation);
+  });
+  // The snapshot is often the same after a reconnect, so the rev event alone would not retry what failed meanwhile.
+  let lost = false;
+  es.addEventListener("error", () => { lost = true; });
+  es.addEventListener("open", () => {
+    if (!lost) return;
+    lost = false;
+    reconnects++;
+    for (const p of panes()) p.reconnected();
   });
 }
 
