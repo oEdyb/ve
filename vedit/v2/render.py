@@ -16,6 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 from stat import S_ISLNK
 from statistics import median
+from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from uuid import uuid4
@@ -298,13 +299,21 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+@lru_cache(maxsize=256)
+def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) -> bool:
+    """FFmpeg may discover compressed frames even under an ordinary PCM header."""
+    streams = probe(path).streams
+    return len(streams) == 1 and streams[0].codec_type == "audio" and streams[0].codec_name == "pcm_s16le"
+
+
 def _seekable_pcm(path: Path, end: int) -> bool:
     """Accept only a single native PCM format and a complete, final data chunk."""
     if path.suffix.lower() != ".wav" or not path.is_file():
         return False
     try:
         with path.open("rb") as wav:
-            size = os.fstat(wav.fileno()).st_size
+            stat = os.fstat(wav.fileno())
+            size = stat.st_size
             # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
             # Recognize the simple writer layout directly and defer everything else to FFmpeg.
             riff, length, kind, fmt_size, codec, channels, rate, byte_rate, align, bits = struct.unpack("<4sI8sIHHIIHH", wav.read(36))
@@ -317,8 +326,13 @@ def _seekable_pcm(path: Path, end: int) -> bool:
                 # FFmpeg normally writes encoder metadata between fmt and data.
                 wav.seek(count - 4 + count % 2, os.SEEK_CUR)
                 tag, count = struct.unpack("<4sI", wav.read(8))
-            return tag == b"data" and count % align == 0 and count >= end * align and wav.tell() + count == size
-    except (OSError, struct.error):
+            if tag != b"data" or count % align or count < end * align or wav.tell() + count != size:
+                return False
+            stamp = (stat.st_dev, stat.st_ino, size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _pcm_codec(path.absolute(), stamp, _executable("ffprobe"))
+    except media.ToolStopped:
+        raise
+    except (OSError, struct.error, media.ToolFailed, msgspec.DecodeError, TimeoutExpired):
         return False
 
 

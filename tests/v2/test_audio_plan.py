@@ -1,5 +1,7 @@
 import struct
 import wave
+from subprocess import TimeoutExpired
+from types import SimpleNamespace
 
 import pytest
 from msgspec.structs import replace
@@ -192,3 +194,103 @@ def test_pcm_preview_with_two_samples_after_block_boundary(doc, tmp_path, monkey
     monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: False)
     reference = audio_slice(t, 5.12, 5.2, tmp_path / "reference")
     assert preview.read_bytes() == reference.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "codec, mux",
+    [("ac3", "spdif"), ("ac3", "ac3"), ("eac3", "eac3"), ("aac", "adts"), ("libmp3lame", "mp3"), ("dca", "spdif"), ("dca", "dts")],
+)
+def test_encoded_audio_in_pcm_wave_keeps_decoder_history(doc, tmp_path, monkeypatch, codec, mux):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    # PCM header with either S/PDIF bursts after a short lead-in or raw compressed frames.
+    encoding = ["-strict", "-2", "-b:a", "1536k"] if codec == "dca" else ["-b:a", "192k"]
+    raw = media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=r=48000:d=6:seed=17",
+            "-ac",
+            "2",
+            "-c:a",
+            codec,
+            *encoding,
+            "-f",
+            mux,
+            "-",
+        ]
+    ).stdout
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(8192) + raw if mux == "spdif" else raw.ljust(6 * 48000 * 4, b"\0"))
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    preview = audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+        reference = audio_slice(t, 3.123456, 5, tmp_path / "reference")
+    assert preview.read_bytes() == reference.read_bytes()
+    assert not renderer._seekable_pcm(path, 240000)
+
+
+@pytest.mark.parametrize("sync", ["7ffe8001", "fe7f0180", "1fffe800", "ff1f00e8"])
+def test_isolated_dts_sync_in_pcm_is_not_a_dts_stream(tmp_path, sync):
+    from vedit.v2.render import _seekable_pcm
+
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(262144) + bytes.fromhex(sync) + bytes(4096))
+    assert _seekable_pcm(path, 48000)
+
+
+def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+    from vedit.v2.probe import Info, Stream
+
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(400))
+    # Vary just one field at a time without depending on the filesystem's timestamp resolution.
+    stat = SimpleNamespace(st_dev=1, st_ino=2, st_size=path.stat().st_size, st_mtime_ns=3, st_ctime_ns=4)
+    monkeypatch.setattr(renderer, "os", SimpleNamespace(fstat=lambda _: stat))
+    pcm = Stream("audio", codec_name="pcm_s16le")
+    answers = iter(
+        [
+            media.ToolStopped(),
+            media.ToolFailed(),
+            TimeoutExpired("ffprobe", 1),
+            [pcm],
+            [pcm, pcm],
+            [Stream("audio", codec_name="aac")],
+            [pcm],
+        ]
+    )
+
+    def probe(_path):
+        result = next(answers)
+        if isinstance(result, Exception):
+            raise result
+        return Info(result, {})
+
+    monkeypatch.setattr(renderer, "probe", probe)
+    with pytest.raises(media.ToolStopped):
+        renderer._seekable_pcm(path, 100)
+    assert not renderer._seekable_pcm(path, 100)
+    assert not renderer._seekable_pcm(path, 100)  # Timeout also falls back without caching the failure.
+    assert renderer._seekable_pcm(path, 100)
+    assert renderer._seekable_pcm(path, 200)
+    stat.st_ctime_ns += 1
+    assert not renderer._seekable_pcm(path, 100)
+    stat.st_ino += 1
+    assert not renderer._seekable_pcm(path, 100)
+    stat.st_dev += 1
+    assert renderer._seekable_pcm(path, 100)
+    assert next(answers, None) is None
