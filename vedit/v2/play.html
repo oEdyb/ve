@@ -590,9 +590,13 @@ class Pane {
     const S = this.S, seen = decoded;
     if (this.curving || !this.el.isConnected || seen === null || !S?.signals_pending || S.signals_pending === seen) return;
     this.curving = true;
-    const data = await api("/api/state?" + new URLSearchParams({ alt: branch(S.alt), rev: S.is_current ? "current" : S.rev }));
+    // The curves belong to the picture on screen. If the live revision moved on (its render may have failed), ask for this one.
+    const ask = (rev) => api("/api/state?" + new URLSearchParams({ alt: branch(S.alt), rev }));
+    const same = (d) => d.ok && branch(d.alt) === branch(S.alt) && d.fp === S.fp;
+    let data = await ask(S.is_current ? "current" : S.rev);
+    if (S.is_current && data.ok && !same(data)) data = await ask(S.rev);
     this.curving = false;
-    const fits = data.ok && S === this.S && snapId(S) === snapId(data);
+    const fits = S === this.S && same(data);
     if (fits) {
       Object.assign(S, { signals: data.signals, beats: data.beats, signals_pending: data.signals_pending });
       if (this === active) drawRibbon();
