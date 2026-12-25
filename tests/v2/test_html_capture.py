@@ -153,7 +153,8 @@ def test_pages_that_only_write_the_names_need_no_signals(tmp_path):
 )
 def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, stored):
     real, calls = media.run, []
-    monkeypatch.setattr(media, "run", lambda args, **kw: calls.append(args) or real(args, **kw))
+    # Only the muxing ffmpeg counts. A cold setpriv check also goes through media.run.
+    monkeypatch.setattr(media, "run", lambda args, **kw: (str(args[0]) == "ffmpeg" and calls.append(args)) or real(args, **kw))
     plate = tmp_path / "plate.mkv"
     _animation.animate(solid(tmp_path / "a.html", colors), plate, W, H, len(colors) / 10, 10, dict)
     assert [("copy" in args) for args in calls] == [copied]
@@ -305,8 +306,9 @@ def children(pid):
     return [int(child) for child, parent in map(str.split, listing.splitlines()) if int(parent) == pid]
 
 
-@pytest.mark.skipif(not _cdp.reaper(), reason="needs setpriv with --pdeathsig")
 def test_chrome_goes_when_ve_is_killed(project):
+    if not _cdp.reaper():
+        pytest.skip("needs setpriv with --pdeathsig")
     # SIGKILL runs no cleanup in ve, so Chrome has to notice on its own.
     solid(project / "a.html", ["#f00"])
     ve = [sys.executable, "-c", "import sys; from vedit.v2.cli import main; sys.exit(main())"]
@@ -324,9 +326,10 @@ def test_chrome_goes_when_ve_is_killed(project):
     finally:
         # Only this test's ve and the Chrome it started.
         if proc.poll() is None:
-            chromes = chromes or children(proc.pid)
+            with contextlib.suppress(Exception):
+                chromes = chromes or children(proc.pid)
             proc.kill()
-            proc.wait()
+        proc.wait()
         for pgid in chromes:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(pgid, signal.SIGKILL)
@@ -343,7 +346,7 @@ def test_capture_works_without_a_usable_setpriv(tmp_path, monkeypatch, request, 
         tools.mkdir()
         (tools / "setpriv").write_text(setpriv)
         (tools / "setpriv").chmod(0o755)
-        monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("PATH", os.pathsep.join(filter(None, [str(tools), os.environ.get("PATH")])))
     else:
         which = shutil.which
         monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if name == "setpriv" else which(name, *a, **kw))
@@ -352,4 +355,21 @@ def test_capture_works_without_a_usable_setpriv(tmp_path, monkeypatch, request, 
     plate = tmp_path / "plate.mkv"
     _animation.animate(solid(tmp_path / "a.html", ["#f00"]), plate, W, H, 0.1, 10, dict)
     assert pixels(plate) == ["ff0000ff"]
-    assert _cdp.reaper() == []
+    assert _cdp.reaper() == ()
+
+
+def test_a_cancelled_setpriv_check_is_not_remembered(monkeypatch, request):
+    # Cancelling says nothing about setpriv, so the next plate asks again.
+    real = media.run
+
+    def stopped(args, **kw):
+        raise media.ToolStopped("cancelled")
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/usr/bin/setpriv")
+    monkeypatch.setattr(media, "run", stopped)
+    _cdp.reaper.cache_clear()
+    request.addfinalizer(_cdp.reaper.cache_clear)
+    with pytest.raises(media.ToolStopped):
+        _cdp.reaper()
+    monkeypatch.setattr(media, "run", lambda args, **kw: None if args[0] == "setpriv" else real(args, **kw))
+    assert _cdp.reaper() == ("setpriv", "--pdeathsig", "KILL")

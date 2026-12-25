@@ -8,6 +8,7 @@ import shutil
 import signal
 import socket
 import struct
+import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -123,15 +124,19 @@ class Page:
 
 
 @cache
-def reaper() -> list[str]:
+def reaper() -> tuple[str, ...]:
     """setpriv with a parent-death signal, or nothing where it is missing or too old to have one."""
     if not shutil.which("setpriv"):
-        return []
+        return ()
+    command = ("setpriv", "--pdeathsig", "KILL")
     try:
-        media.run(["setpriv", "--pdeathsig", "KILL", "true"], timeout=10)
+        media.run([*command, sys.executable, "-c", ""], timeout=10)
+    except media.ToolStopped:
+        # Cancelled, which says nothing about setpriv. Ask again next time.
+        raise
     except (OSError, media.ToolFailed, TimeoutExpired):
-        return []
-    return ["setpriv", "--pdeathsig", "KILL"]
+        return ()
+    return command
 
 
 @contextmanager
