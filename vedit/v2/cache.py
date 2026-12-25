@@ -1,6 +1,7 @@
 import sqlite3
 import time
 from pathlib import Path
+from stat import S_ISREG
 
 from vedit import media
 
@@ -57,9 +58,17 @@ class Cache:
     def chunk(self, key: str) -> Path:
         return self.root / "chunks" / f"{key}.mp4"
 
+    def soundtrack(self, key: str) -> Path:
+        return self.root / "audio" / f"{key}.m4a"
+
     def reusable(self, key: str, path: Path) -> bool:
         row = self.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
-        return row is not None and path.is_file() and path.stat().st_size == row[0]
+        try:
+            # One stat: a concurrent gc may remove the file at any moment.
+            stat = path.stat()
+        except FileNotFoundError:
+            return False
+        return row is not None and S_ISREG(stat.st_mode) and stat.st_size == row[0]
 
     def status(self) -> dict[str, int]:
         count, size = self.db.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM artifacts").fetchone()
