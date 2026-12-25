@@ -82,6 +82,14 @@ def _stamp(rev: int, s: os.stat_result) -> tuple[int, ...]:
     return rev, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
+def _directory_stamp(folder: Path) -> tuple[int, ...] | None:
+    try:
+        s = folder.stat()
+    except OSError:
+        return None
+    return s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns
+
+
 def _history_files(folder: Path, head_rev: int, collect_stamps: bool) -> tuple[list[int], dict[int, tuple[int, ...]]]:
     stamps: dict[int, tuple[int, ...]] = {}
     revs: list[int] = []
@@ -115,11 +123,14 @@ def history(
     *,
     cache: HistoryCache | None = None,
 ) -> dict[str, object]:
-    head = head_header(root)
-    limit = max(1, min(200, limit))
     folder = root / ".ve/history"
     if by is not None or alt is not None:
         cache = None  # Filtered totals depend on each commit's metadata.
+    directory = _directory_stamp(folder) if cache else None
+    if directory is None:
+        cache = None
+    head = head_header(root)
+    limit = max(1, min(200, limit))
     saved = cache.entries if cache else {}
     fresh: dict[tuple[int, ...], dict[str, object] | None] = {}
     revs, stamps = _history_files(folder, head.rev, cache is not None)
@@ -193,6 +204,10 @@ def history(
         if total <= limit:
             entries.append(entry)
     if cache:
+        # Cache hits and vanished files never reach fstat. A restore during
+        # the scan can even give us valid stamps from two different directories.
+        if _directory_stamp(folder) != directory:
+            return history(root, limit, before, by, alt)
         # Replace as a unit so concurrent requests keep their own snapshot.
         cache.entries = fresh
     truncated = total > limit
