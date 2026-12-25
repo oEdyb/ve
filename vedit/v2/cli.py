@@ -11,6 +11,7 @@ from fractions import Fraction
 from functools import cache
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import msgspec
 from msgspec.structs import replace
@@ -32,7 +33,7 @@ from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import grid, probe
-from .render import render
+from .render import keep_sources, render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
@@ -325,16 +326,19 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
     return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
 
 
-def _input_stamps(doc: ProjectDoc, root: Path, out: Path) -> dict[Path, tuple[int, int] | None]:
+def _stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _input_stamps(doc: ProjectDoc, root: Path) -> dict[Path, tuple[int, int] | None]:
     names = {a.path for a in doc.assets.values()} | (play_cache.asset_refs(doc) - doc.assets.keys())
     for s in doc.sources.values():
         names.update((s.media, s.path + ".cursor.json"))
     stamps: dict[Path, tuple[int, int] | None] = {}
-    # A layer may be the previous output. Replacing it is this render's own doing.
-    for path in {(root / name).resolve() for name in names} - {out.resolve()}:
+    for path in {root / name for name in names}:
         try:
-            stat = path.stat()
-            stamps[path] = stat.st_size, stat.st_mtime_ns
+            stamps[path] = _stamp(path)
         except OSError:
             stamps[path] = None
     return stamps
@@ -458,7 +462,12 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             path = Path(str(record["path"]))
             if record.get("proxy"):
                 raise HardCheck("Proxy render cannot pass final check", "ve render --final")
-            if record["rev"] != doc.rev or record.get("alt") != args.alt or not path.is_file():
+            if (
+                record["rev"] != doc.rev
+                or record.get("alt") != args.alt
+                or not path.is_file()
+                or (record.get("size"), record.get("mtime_ns")) != _stamp(path)
+            ):
                 raise HardCheck("Stale or missing render", "ve render --final")
             try:
                 streams = probe(path).streams
@@ -506,15 +515,17 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
     if otio:
         atomic(out, to_otio(t, t.findings))
     else:
-        # Encode the loaded snapshot without blocking edits. If a file it reads was replaced
-        # meanwhile, render once more with edits held off so no output mixes two versions.
-        inputs = _input_stamps(t.doc, root, out)
+        # Encode the loaded snapshot without blocking edits. Publish it only if every file it read is unchanged.
+        keep_sources(t, out)
+        inputs = _input_stamps(t.doc, root)
         unlock()
-        for guard in (contextlib.nullcontext(), locked(root)):
-            with guard:
+        tmp = out.with_name(f"{uuid4()}{out.suffix}")
+        failure: Exception | None = None
+        try:
+            try:
                 render(
                     t,
-                    out,
+                    tmp,
                     getattr(args, "proxy", False),
                     getattr(args, "codec", "h264"),
                     getattr(args, "backend", "auto"),
@@ -523,12 +534,24 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                     project_dir=root,
                     on_chunks=lambda counts: result.update(chunks=counts),
                 )
-            if _input_stamps(t.doc, root, out) == inputs:
-                break
+            except Exception as e:
+                # A half-written input can surface as an encoder failure.
+                failure = e
+            if _input_stamps(t.doc, root) != inputs:
+                raise Refused("An input changed while rendering", shlex.join(["ve", *sys.argv[1:]])) from failure
+            if failure:
+                raise failure
+            size, mtime_ns = _stamp(tmp)
+            tmp.replace(out)
+        finally:
+            tmp.unlink(missing_ok=True)
         if start is not None and end is not None:
             result.update(span=[start, end], duration_s=(end - start) / t.fps)
         elif verb == "render":
-            atomic(root / ".ve/last_render.json", dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy))
+            atomic(
+                root / ".ve/last_render.json",
+                dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy, size=size, mtime_ns=mtime_ns),
+            )
     return success(doc, result, args.alt, compiled=t)
 
 

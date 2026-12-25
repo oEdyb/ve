@@ -66,6 +66,11 @@ def _cursor_focus(screen: SourceTrack, start: float, duration: float) -> tuple[f
     return median(p[1] for p in points), median(p[2] for p in points)
 
 
+def keep_sources(t: CompiledTimeline, out: Path) -> None:
+    if any(Path(p).resolve() == out.resolve() for s in t.doc.sources.values() for p in (s.path, s.media)):
+        raise Refused("Would overwrite source", "ve render --out new.mp4")
+
+
 def render(
     t: CompiledTimeline,
     out: Path,
@@ -83,8 +88,7 @@ def render(
         raise BackendUnavailable(", ".join(reasons), FALLBACK)
     if any(f.sev == "hard" for f in t.findings):
         raise HardCheck("Timeline has hard findings", "ve show findings")
-    if any(Path(p).resolve() == out.resolve() for s in t.doc.sources.values() for p in (s.path, s.media)):
-        raise Refused("Would overwrite source", "ve render --out new.mp4")
+    keep_sources(t, out)
     full = start is None and end is None and not video_filter
     start = 0 if start is None else start
     stop = min(t.frames, end if end is not None else t.frames)
@@ -578,7 +582,13 @@ def _chunks(
             key = _chunk_key(t, shot, proxy, codec, encoder)
             path = cache.chunk(key)
             if not cache.reusable(key, path):
-                _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                fresh = folder / "chunk.mp4"
+                _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                # Never file a picture under the key of an input it was not made from.
+                if _chunk_key(t, shot, proxy, codec, encoder) != key:
+                    raise Refused("An input changed while rendering", "Render again")
+                path.parent.mkdir(exist_ok=True)
+                fresh.replace(path)
                 rendered += 1
             cache.register(key, "chunk", path)
             # Keep this render's files alive even if gc runs during the audio pass.

@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -52,7 +53,7 @@ def md5(path):
 
 @pytest.fixture
 def during(monkeypatch):
-    """Call hook(pass number) after the output exists but before the render returns."""
+    """Call hook(pass number) after encoding, before the output is published."""
     calls = []
 
     def install(hook):
@@ -176,28 +177,122 @@ TOOL = ToolSpec("repaint", "Replace a layer in place", {}, run)
 """
 
 
-def test_replaced_layer_renders_again_with_edits_held(ve, project, during):
+@pytest.fixture
+def badge(ve, project):
     folder = project / ".ve/tools"
     folder.mkdir()
     (folder / "repaint.py").write_text(TOOL)
     Image.new("RGB", (80, 80), "red").save(project / "badge.png")
     ve("do", "place k1 badge.png")
-    locks = []
 
-    def hook(n):
-        locks.append(held(project, "lock"))
-        if n == 1:
-            assert other(project, "run", "repaint", "--trust-project-tools")["ok"]
+    def repaint():
+        assert other(project, "run", "repaint", "--trust-project-tools")["ok"]
 
-    during(hook)
-    result = ve(*RENDER)
-    assert locks == [False, True]
-    assert result["data"]["chunks"] == dict(total=2, rendered=1, reused=1)
-    mixed = md5(project / "render.mp4")
-    ve("cache", "gc", "--max-gb", "0")
-    during(lambda _: None)
+    return repaint
+
+
+def refused(ve, project, *args):
+    before = {p.name for p in project.iterdir()}
+    result = ve(*args, code=2)
+    assert result["error"] == "An input changed while rendering"
+    assert result["fix"] == "ve " + " ".join(args)
+    assert {p.name for p in project.iterdir()} == before
+    assert not held(project, "render.lock") and not held(project, "lock")
+
+
+def test_replaced_layer_is_refused(ve, project, during, badge):
     ve(*RENDER)
-    assert md5(project / "render.mp4") == mixed
+    published = (project / "render.mp4").read_bytes(), (project / ".ve/last_render.json").read_bytes()
+
+    def hook(_):
+        badge()
+        assert not held(project, "lock")
+
+    calls = during(hook)
+    refused(ve, project, *RENDER)
+    # One pass only: a second would mix the old timeline with the new layer.
+    assert len(calls) == 1
+    assert published == ((project / "render.mp4").read_bytes(), (project / ".ve/last_render.json").read_bytes())
+    during(lambda _: None)
+    assert ve(*RENDER)["ok"] and ve("check", "--final")["data"]["render_verified"]
+
+
+@pytest.mark.parametrize("old_row", [False, True])
+def test_swapped_layer_never_enters_cache(ve, project, monkeypatch, badge, old_row):
+    """The layer changes after the chunk key is computed and before FFmpeg reads it."""
+    red = project / "badge.png"
+    original, stat = red.read_bytes(), red.stat()
+    quiet = md5(ve(*RENDER, "--out", "quiet.mp4")["data"]["path"])
+    chunks = project / ".ve/cache/chunks"
+    if old_row:
+        # Rows outlive their files when chunks are deleted by hand.
+        for path in chunks.iterdir():
+            path.unlink()
+    else:
+        ve("cache", "gc", "--max-gb", "0")
+    span = renderer._span
+    swapped = []
+
+    def swap_first(*args, **kwargs):
+        if not swapped:
+            swapped.append(badge())
+        return span(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_span", swap_first)
+    refused(ve, project, *RENDER)
+    assert swapped and not list(chunks.glob("*.mp4"))
+    # The original layer returns with its original stamp, so the old key applies again.
+    red.write_bytes(original)
+    os.utime(red, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert ve(*RENDER)["data"]["chunks"]["rendered"] == 2
+    assert md5(project / "render.mp4") == quiet
+
+
+def test_broken_input_is_named(ve, project, monkeypatch, badge):
+    span = renderer._span
+
+    def truncate_first(*args, **kwargs):
+        (project / "badge.png").write_bytes(b"half")
+        return span(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_span", truncate_first)
+    refused(ve, project, *RENDER)
+
+
+def test_source_is_never_overwritten(ve, project):
+    before = (project / "a.mp4").read_bytes()
+    assert ve(*RENDER, "--out", "a.mp4", code=2)["error"] == "Would overwrite source"
+    assert (project / "a.mp4").read_bytes() == before
+
+
+KILL_BEFORE_RECEIPT = """
+import os, signal, sys
+from vedit.v2 import cli
+cli.atomic = lambda *_: os.kill(os.getpid(), signal.SIGKILL)
+cli.main()
+"""
+
+
+def test_receipt_is_bound_to_its_file(ve, project):
+    ve(*RENDER)
+    assert ve("check", "--final")["data"]["render_verified"]
+    receipt = project / ".ve/last_render.json"
+    record = receipt.read_bytes()
+    # Same revision, different footage at the source, killed after publishing the output.
+    media.run(["ffmpeg", "-v", "error", "-y", "-i", "a.mp4", "-vf", "negate", "-c:a", "copy", "b.mp4"])
+    (project / "b.mp4").replace(project / "a.mp4")
+    old = (project / "render.mp4").read_bytes()
+    killed = subprocess.run([sys.executable, "-c", KILL_BEFORE_RECEIPT, *RENDER], cwd=project, capture_output=True)
+    assert killed.returncode == -signal.SIGKILL
+    assert (project / "render.mp4").read_bytes() != old and receipt.read_bytes() == record
+    assert ve("check", "--final", code=4)["fix"] == "ve render --final"
+    ve(*RENDER)
+    assert ve("check", "--final")["data"]["render_verified"]
+    # Receipts from before the binding cannot vouch for a file.
+    legacy = json.loads(receipt.read_bytes())
+    del legacy["size"], legacy["mtime_ns"]
+    receipt.write_text(json.dumps(legacy))
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
 
 
 def test_words_replaced_during_render(ve, project, during):
