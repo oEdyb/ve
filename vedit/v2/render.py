@@ -294,6 +294,30 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+def _seekable_pcm(path: Path, end: int) -> bool:
+    """Accept only a single native PCM format and a complete, final data chunk."""
+    if path.suffix.lower() != ".wav" or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as wav:
+            size = os.fstat(wav.fileno()).st_size
+            # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
+            # Recognize the simple writer layout directly and defer everything else to FFmpeg.
+            riff, length, kind, fmt_size, codec, channels, rate, byte_rate, align, bits = struct.unpack("<4sI8sIHHIIHH", wav.read(36))
+            if (riff, length, kind, fmt_size) != (b"RIFF", size - 8, b"WAVEfmt ", 16):
+                return False
+            if channels not in (1, 2) or (codec, rate, byte_rate, align, bits) != (1, RATE, RATE * channels * 2, channels * 2, 16):
+                return False
+            tag, count = struct.unpack("<4sI", wav.read(8))
+            if tag == b"LIST" and count >= 4 and wav.read(4) == b"INFO":
+                # FFmpeg normally writes encoder metadata between fmt and data.
+                wav.seek(count - 4 + count % 2, os.SEEK_CUR)
+                tag, count = struct.unpack("<4sI", wav.read(8))
+            return tag == b"data" and count % align == 0 and count >= end * align and wav.tell() + count == size
+    except (OSError, struct.error):
+        return False
+
+
 def _mix(
     spans: list[PlannedAudio],
     first: int,
@@ -318,8 +342,22 @@ def _mix(
         # A span with mutes is read from a spliced file, whose packets place timed gains differently. Every window must choose alike.
         a, b = program or (first, last)
         muted_from, muted_to = max(a, lo), min(b, hi)
-        length = (hi - lo) * shot.speed / RATE
-        chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
+        # A late preview of a long take otherwise decodes every sample before the requested range.
+        # Keep the original clock for fades. Timed effects and tempo changes depend on packet boundaries or history.
+        skip = 0
+        if (
+            program is None
+            and left - lo >= RATE
+            and shot.speed == 1
+            and not plan.effects
+            and _seekable_pcm(Path(src.media), right - span.origin)
+        ):
+            # Leave a partial packet for atrim so fades see the same packet timestamps as a full decode.
+            skip = (left - lo) // 4096 * 4096
+        length = (hi - lo - skip) * shot.speed / RATE
+        # A seek can leave only a few samples. FFmpeg rejects durations written in scientific notation.
+        trim = f"atrim=end_sample={hi - lo - skip}" if skip else f"atrim=duration={length}"
+        chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", trim]
         tempo = shot.speed
         while tempo < 0.5:
             chain.append("atempo=0.5")
@@ -329,14 +367,15 @@ def _mix(
             tempo /= 2
         if tempo != 1:
             chain.append(f"atempo={tempo}")
-        chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
+        clock = f"asetpts=(N+{skip})/SR/TB" if skip else "asetpts=N/SR/TB"
+        chain.extend([f"apad=whole_len={hi - lo - skip}", f"atrim=end_sample={hi - lo - skip}", clock])
         mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
-            idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
+            idx = add(src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:
             op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
@@ -347,7 +386,9 @@ def _mix(
         ):
             if size:
                 chain.append(f"afade=t={kind}:ss={offset}:ns={size}" + (":curve=qsin" if blend else ""))
-        chain.extend([f"atrim=start_sample={left - lo}:end_sample={right - lo}", "asetpts=N/SR/TB", f"adelay={left - first}S:all=1"])
+        chain.extend(
+            [f"atrim=start_sample={left - lo - skip}:end_sample={right - lo - skip}", "asetpts=N/SR/TB", f"adelay={left - first}S:all=1"]
+        )
         filters.append(f"[{idx}:a]" + ",".join(chain) + f"[m{idx}]")
         labels.append(f"[m{idx}]")
     filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[{label}]")
