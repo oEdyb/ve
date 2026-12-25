@@ -11,10 +11,10 @@ from PIL import Image
 
 from vedit import media
 
-from .core.ops import duration, options, zoom_follow
+from .core.ops import duration, options, text_content, zoom_follow
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, screen_plate, segments
-from .layers import matte_for
+from .layers import caption, matte_for
 from .probe import probe
 from .render import render
 
@@ -161,6 +161,12 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
             continue
         if op.name == "zoom" and zoom_follow(op) == "cursor":
             return None
+        if op.name in ("text", "hook"):
+            # Lay out every caption, also one no tile shows, so one the whole render cannot draw fails as it does.
+            try:
+                caption(text_content(op))
+            except (Refused, OSError, RuntimeError):
+                return None
         if op.name == "place":
             path = _plate_path(t, op)
             if path.suffix.lower() in (".html", ".htm") or not _renders_alone(path):
