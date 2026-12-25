@@ -260,7 +260,8 @@ def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, mon
         wav.writeframes(bytes(400))
     # Vary just one field at a time without depending on the filesystem's timestamp resolution.
     stat = SimpleNamespace(st_dev=1, st_ino=2, st_size=path.stat().st_size, st_mtime_ns=3, st_ctime_ns=4)
-    monkeypatch.setattr(renderer, "os", SimpleNamespace(fstat=lambda _: stat))
+    stamp = renderer._pcm_stamp
+    monkeypatch.setattr(renderer, "_pcm_stamp", lambda _: stamp(stat))
     pcm = Stream("audio", codec_name="pcm_s16le")
     answers = iter(
         [
@@ -294,3 +295,92 @@ def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, mon
     stat.st_dev += 1
     assert renderer._seekable_pcm(path, 100)
     assert next(answers, None) is None
+
+
+def test_pcm_seek_checks_the_input_ffmpeg_opens(doc, tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    monkeypatch.chdir(tmp_path)
+    # FFmpeg strips the file: prefix from a URL, but an absolute path keeps the colon.
+    target = tmp_path / "take.wav"
+    decoy = tmp_path / "file:take.wav"
+    for path, rate in [(target, 44100), (decoy, 48000)]:
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"anoisesrc=r={rate}:d=6:seed=17", path])
+    source = replace(doc.sources["sys"], path=decoy.name)
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    preview = audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+        reference = audio_slice(t, 3.123456, 5, tmp_path / "reference")
+    assert preview.read_bytes() == reference.read_bytes()
+    assert renderer._seekable_pcm(decoy, 240000)
+
+
+def _write_pcm_and_encoded(pcm, encoded):
+    raw = media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=3:seed=17", "-ac", "2", "-c:a", "ac3", "-f", "ac3", "-"]
+    ).stdout
+    for target, payload in [(pcm, b""), (encoded, raw)]:
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams((2, 2, 48000, 0, "NONE", ""))
+            wav.writeframes(payload.ljust(3 * 48000 * 4, b"\0"))
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_retargeted_symlink_cannot_cache_another_files_codec(tmp_path, monkeypatch, restore):
+    from vedit.v2 import render as renderer
+
+    path = tmp_path / "source.wav"
+    pcm = tmp_path / "pcm.wav"
+    encoded = tmp_path / "encoded.wav"
+    _write_pcm_and_encoded(pcm, encoded)
+    path.symlink_to(encoded)
+    probe = renderer.probe
+    assert probe(encoded).streams[0].codec_name == "ac3"
+
+    def switch_before_probe(name):
+        path.unlink()
+        path.symlink_to(pcm)
+        result = probe(name)
+        if restore:
+            path.unlink()
+            path.symlink_to(encoded)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "probe", switch_before_probe)
+        first = renderer._seekable_pcm(path, 48000)
+    path.unlink()
+    path.symlink_to(encoded)
+    assert not renderer._seekable_pcm(path, 48000)
+    assert not first
+
+
+def test_directory_swap_during_probe_cannot_cache_another_files_codec(tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+
+    folder = tmp_path / "source"
+    other = tmp_path / "other"
+    saved = tmp_path / "saved"
+    path = folder / "take.wav"
+    folder.mkdir()
+    other.mkdir()
+    _write_pcm_and_encoded(other / path.name, path)
+    probe = renderer.probe
+    assert probe(path).streams[0].codec_name == "ac3"
+
+    def swap_during_probe(source):
+        folder.rename(saved)
+        other.rename(folder)
+        try:
+            return probe(source)
+        finally:
+            folder.rename(other)
+            saved.rename(folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "probe", swap_during_probe)
+        first = renderer._seekable_pcm(path, 48000)
+    assert not renderer._seekable_pcm(path, 48000)
+    assert not first
