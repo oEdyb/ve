@@ -287,12 +287,12 @@ def digest(key: tuple[object, ...]) -> str:
     return hashlib.sha256(msgspec.json.encode(key)).hexdigest()[:16]
 
 
+def speech_findings(t: CompiledTimeline, *keys: str) -> list[Finding]:
+    return [t.findings[i] for i in sorted({i for key in keys for i in t.speech_index.get(key, ())})]
+
+
 def issues(t: CompiledTimeline, j: JoinFlow) -> list[Finding]:
-    return [
-        f
-        for f in t.findings
-        if (f.code == "BROKEN_THOUGHT" and f.at == j.join) or (f.code == "MUTED_SPEECH" and f.at.startswith((j.left + ":", j.right + ":")))
-    ]
+    return speech_findings(t, j.join, j.left + ":", j.right + ":")
 
 
 def join_data(t: CompiledTimeline, j: JoinFlow, acoustic_issue: Finding | None = None) -> dict[str, object]:
@@ -398,7 +398,7 @@ def flow_receipt(before: CompiledTimeline, after: CompiledTimeline, words: Words
         covered.update(pair)
 
     def mutes(t: CompiledTimeline, key: str) -> list[Finding]:
-        return [f for f in t.findings if f.code == "MUTED_SPEECH" and f.at.startswith(key + ":")]
+        return speech_findings(t, key + ":")
 
     for key in dict.fromkeys((*new, *old)):
         if key in covered:

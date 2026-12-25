@@ -8,7 +8,7 @@ from .comments import Comment, position
 from .flow import Words, midpoint
 from .index import Hit, Interval, SourceIndex, allowed_event, hits, kept, omitted, raw_pin, visible_words
 from .ops import CUT_ID, CUT_RANGE, split_range
-from .schema import Refused, ReviewSpan, Section
+from .schema import Beat, Refused, ReviewSpan, Section
 from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
 
 
@@ -102,6 +102,23 @@ def ranked(rows: list[Hit]) -> list[Hit]:
     )
 
 
+class BeatPlace(msgspec.Struct, frozen=True):
+    beat: Beat
+    interval: tuple[str, float, float] | None
+    frame: int | None
+
+
+def beat_places(t: CompiledTimeline, words: Words) -> list[BeatPlace]:
+    places: list[BeatPlace] = []
+    for beat in t.doc.beats:
+        try:
+            frame = resolve(t, beat.target, words)
+        except (ValueError, KeyError, IndexError):
+            frame = None
+        places.append(BeatPlace(beat, beat_interval(t, beat.target, words), frame))
+    return places
+
+
 def _review(
     t: CompiledTimeline,
     x: Section,
@@ -111,6 +128,7 @@ def _review(
     full: bool,
     limit: int,
     status: dict[str, bool],
+    places: list[BeatPlace],
     summary: bool = False,
 ) -> dict[str, object]:
     frames = section_frames(t, x.name, words)
@@ -123,20 +141,19 @@ def _review(
         if c.status == "open" and not stale and any(a <= frame < b for a, b in frames):
             notes.append(dict(id=c.id, text=c.text, frame=frame))
     selected: list[str] = []
-    for beat in t.doc.beats:
-        if interval := beat_interval(t, beat.target, words):
-            src, start, end = interval
+    for place in places:
+        if place.interval:
+            src, start, end = place.interval
             if any(r.source == src and start < r.end_s and (end > r.start_s or start == r.start_s) for r in x.sources):
-                selected.append(beat.id)
+                selected.append(place.beat.id)
                 continue
-        try:
-            frame = resolve(t, beat.target, words)
-        except (ValueError, KeyError, IndexError):
-            continue
-        if any(a <= frame < b for a, b in frames):
-            selected.append(beat.id)
+        frame = place.frame
+        if frame is not None and any(a <= frame < b for a, b in frames):
+            selected.append(place.beat.id)
     lost = [bid for bid in selected if not status[bid]]
-    findings = [f for f in t.findings if f.at in joins or f.at in selected or any(f.at == key or f.at.startswith(key + ":") for key in ids)]
+    # Findings name a join, a beat, a cut, or something inside a cut as "cut:item". Branch cut ids contain a colon too.
+    named = joins | ids | set(selected)
+    findings = [f for f in t.findings if f.at in named or any(c == ":" and f.at[:i] in ids for i, c in enumerate(f.at))]
     result: dict[str, object] = dict(
         name=x.name,
         title=x.title,
@@ -205,19 +222,29 @@ def review_section(
 ) -> dict[str, object]:
     for x in t.doc.sections:
         if x.name == name:
-            return _review(t, x, words, ranked(visible_hits(t, words, indexes)), open_comments, full, limit, beat_status(t, words))
+            return _review(
+                t,
+                x,
+                words,
+                ranked(visible_hits(t, words, indexes)),
+                open_comments,
+                full,
+                limit,
+                beat_status(t, words),
+                beat_places(t, words),
+            )
     raise Refused("Unknown section", "ve show sections")
 
 
 def digest(
     t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex], open_comments: Sequence[Comment], *, limit: int = 20
 ) -> dict[str, object]:
-    status = beat_status(t, words)
+    status, places = beat_status(t, words), beat_places(t, words)
     return dict(
         rev=t.doc.rev,
         duration_s=t.frames / t.fps,
         cuts=len(t.shots),
-        sections=[_review(t, x, words, [], open_comments, False, limit, status, True) for x in t.doc.sections],
+        sections=[_review(t, x, words, [], open_comments, False, limit, status, places, True) for x in t.doc.sections],
         findings=[
             f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "CAM_DROPPED", "BROKEN_THOUGHT", "MUTED_SPEECH")
         ][:limit],
