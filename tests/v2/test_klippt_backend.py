@@ -40,7 +40,7 @@ def test_scene(preset, camera, layout, fps):
     tracks = Tracks(
         zooms=(Op("zoom", ("0.5s", "2", "dur=0.5s"), "z"),),
         texts=() if preset == "split" else (Op("text", ("k1", "Hi", "there"), "t"),),
-        cam_modes=(Op("cam", ("k1", "full")),),
+        cam_modes=(Op("cam", ("k1", "fullscreen")),),
         music=(Op("music", ("0.5s", "/music.wav"), "m"),),
     )
     t = timeline(preset, camera, tracks)
@@ -98,6 +98,8 @@ def test_unsupported():
         (timeline(canvas=Canvas(fps_num=30000, fps_den=1001)), "fractional"),
         (timeline(cuts=(CutItem("k1", "c0", "0s", "1s", speed=1.35),)), "rounding"),
         (timeline(over={"layout": "pip"}), "layout"),
+        # Both mean the webcam, as in FFmpeg renders and CAM_DROPPED. ve-render would enlarge the screen recording.
+        *((timeline(camera=True, tracks=Tracks(cam_modes=(Op("cam", ("k1", mode)),))), "cam mode") for mode in ("camera", "full")),
         (timeline("split", True, Tracks(texts=(Op("text", ("k1", "Hi")),))), "text/hook"),
         (timeline("short", False, Tracks(texts=(Op("text", ("k1", "Hi")),)), width=1920, height=1080), "aspect"),
         (timeline(sources={"c0": SourceTrack("c0", "audio", "/a.wav", duration_s=10, audio=True)}), "audio-only"),

@@ -306,3 +306,14 @@ def test_source_sheet_reports_first_failed_tile(tmp_path, footage, monkeypatch):
         inspect.look_source(t, "c0@0s-12s", tmp_path)
     assert exc.value.fix == "ve check" and isinstance(exc.value.__cause__, media.ToolFailed)
     assert all(args[args.index("-threads") + 1] == "1" and args.index("-threads") < args.index("-i") for args in commands)
+
+
+@pytest.mark.parametrize(("rate", "cut"), [("24", 39), ("5", 39.81)])
+def test_segment_past_the_last_frame_renders_whole(tmp_path, rendered, rate, cut):
+    # The first segment starts after the source's last frame but before its end, so it gives no frames and the rest move up.
+    src = make_video(tmp_path / f"a{rate}.mp4", rate)
+    t = project(tmp_path, [src], cuts=[("c0", cut, 40, 1), ("c0", 0, 36, 1)])
+    a = 29 if rate == "24" else 1
+    out = inspect.look_span(t, a / t.fps, 40, tmp_path / "out")
+    assert out.read_bytes() == whole(t, a, t.frames, tmp_path / "whole.png").read_bytes()
+    assert rendered == [(a, t.frames)]

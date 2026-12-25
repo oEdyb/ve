@@ -47,7 +47,8 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
         reasons.append("system audio blend requires FFmpeg")
     if layout not in KLIPPT_LAYOUTS or any(op.name == "layout" and (lo or hi != t.frames) for op, lo, hi in t.pins):
         reasons.append("unsupported or changing layout")
-    if any(op.name == "cam" and op.args[1] not in ("camera", "full", "fullscreen", "emphasis") for op, _, _ in t.pins):
+    # ve-render's fullscreen mode enlarges the screen recording. camera and full mean the webcam.
+    if any(op.name == "cam" and op.args[1] not in ("fullscreen", "emphasis") for op, _, _ in t.pins):
         reasons.append("unsupported cam mode")
     has_text = any(op.name in ("text", "hook") for op, _, _ in t.pins)
     if has_text and layout != "screen":
