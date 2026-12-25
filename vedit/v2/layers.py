@@ -1,5 +1,5 @@
 import re
-from functools import cache, lru_cache
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import ImageFont
@@ -12,6 +12,7 @@ from .core.scene import text_height
 from .core.schema import BackendUnavailable, Op, Refused
 from .core.timeline import CompiledTimeline, screen_plate, span_fingerprint
 from .core.timeline import segments as segments
+from .font_rules import font_path
 from .probe import seek_before
 
 
@@ -91,32 +92,13 @@ def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | 
     return "[mix]"
 
 
-def _match(pattern: str, fmt: str) -> str:
-    try:
-        return media.run(["fc-match", "-f", fmt, pattern]).stdout.decode()
-    except FileNotFoundError as e:
-        raise Refused("Text needs fc-match to find a font", "Install fontconfig") from e
-
-
-@cache
-def _ascii_font() -> ImageFont.FreeTypeFont | None:
-    # Only reuse the unconstrained winner if it covers all printable ASCII.
-    path, _, coverage = _match("sans:bold", "%{file}\n%{charset}").partition("\n")
-    if "20-7e" in coverage.split():
-        return ImageFont.truetype(path, 1000)
-    return None
-
-
 @lru_cache(maxsize=128)
-def _font(charset: str) -> ImageFont.FreeTypeFont:
-    """Load the bold sans font that has the most of these characters, at 1000 px per em. drawtext uses one font per text."""
-    return ImageFont.truetype(_match(f"sans:bold:charset={charset}", "%{file}"), 1000)
+def _load_font(path: str) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(path, 1000)
 
 
 def _text_font(text: str) -> ImageFont.FreeTypeFont:
-    if text.isascii() and all(c.isprintable() or c.isspace() for c in text) and (font := _ascii_font()):
-        return font
-    return _font(" ".join(sorted({f"{ord(c):x}" for c in text if not c.isspace()})))
+    return _load_font(font_path(text))
 
 
 def scene_text(text: str, *, layouts: dict[str, tuple[list[str], str]] | None = None) -> tuple[list[str], str]:

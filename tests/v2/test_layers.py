@@ -10,7 +10,7 @@ from vedit import media
 from vedit.v2.core.ops import parse_op
 from vedit.v2.core.schema import AssetItem, Canvas, CutItem, ProjectDoc, Refused, SourceTrack, Tracks
 from vedit.v2.core.timeline import compile_timeline
-from vedit.v2.layers import _font
+from vedit.v2.layers import _text_font
 from vedit.v2.render import render
 from vedit.v2.tools import _animation
 
@@ -355,20 +355,27 @@ def test_text_wraps_and_stays_in_the_picture(doc, tmp_path, canvas, text, count,
 
 
 def test_text_is_bold():
-    assert "Bold" in _font("41").getname()[1]
+    assert "Bold" in _text_font("A").getname()[1]
 
 
 @pytest.mark.parametrize("coverage", [b"20-7e", b"20-40 42-7e"])
-def test_caption_font_reuses_only_covered_characters(monkeypatch, coverage):
+def test_caption_font_reuses_only_covered_characters(monkeypatch, tmp_path, coverage):
     from types import SimpleNamespace
 
-    from vedit.v2 import layers
+    from vedit.v2 import font_rules, layers
 
-    layers._ascii_font.cache_clear()
-    layers._font.cache_clear()
+    layers._load_font.cache_clear()
+    font_rules.caption_rules.cache_clear()
+    font_rules._ascii_font.cache_clear()
+    font_rules._font.cache_clear()
     calls = []
 
+    config = tmp_path / "fonts.conf"
+    config.write_text("<fontconfig/>")
+
     def match(args):
+        if args == ["fc-conflist"]:
+            return SimpleNamespace(stdout=f"+ {config}: No description\n".encode())
         calls.append(args[-1])
         return SimpleNamespace(stdout=b"default\n" + coverage if args[-1] == "sans:bold" else b"matched")
 
@@ -379,8 +386,41 @@ def test_caption_font_reuses_only_covered_characters(monkeypatch, coverage):
     assert layers._text_font("Next ✅") == "matched"
     assert len(calls) == (2 if expected == "default" else 4)
     assert "2705" in calls[-1]
-    layers._ascii_font.cache_clear()
-    layers._font.cache_clear()
+    layers._load_font.cache_clear()
+    font_rules.caption_rules.cache_clear()
+    font_rules._ascii_font.cache_clear()
+    font_rules._font.cache_clear()
+
+
+@pytest.mark.parametrize("rules", ['<test name="charset"/>', None])
+def test_ascii_coverage_does_not_override_custom_font_rules(monkeypatch, tmp_path, rules):
+    from types import SimpleNamespace
+
+    from vedit.v2 import font_rules, layers
+
+    config = tmp_path / "custom.conf"
+    if rules:
+        config.write_text(rules)
+
+    def match(args):
+        if args == ["fc-conflist"]:
+            return SimpleNamespace(stdout=f"+ {config}: No description\n".encode())
+        return SimpleNamespace(stdout=b"default\n20-7e" if args[-1] == "sans:bold" else args[-1].encode())
+
+    monkeypatch.setattr(media, "run", match)
+    monkeypatch.setattr(layers.ImageFont, "truetype", lambda path, size: path)
+    layers._load_font.cache_clear()
+    font_rules.caption_rules.cache_clear()
+    font_rules._ascii_font.cache_clear()
+    font_rules._font.cache_clear()
+    try:
+        assert layers._text_font("A") == "sans:bold:charset=41"
+        assert layers._text_font("B") == "sans:bold:charset=42"
+    finally:
+        layers._load_font.cache_clear()
+        font_rules.caption_rules.cache_clear()
+        font_rules._ascii_font.cache_clear()
+        font_rules._font.cache_clear()
 
 
 def test_bitmap_caption_refuses_ffmpeg_and_keeps_native_fallback(monkeypatch, tmp_path):
@@ -393,3 +433,123 @@ def test_bitmap_caption_refuses_ffmpeg_and_keeps_native_fallback(monkeypatch, tm
     assert layers.scene_text("🔥") == (["🔥"], "sans-serif")
     with pytest.raises(Refused, match="font"):
         layers._drawtext("🔥", tmp_path, "caption", 960, 540, "")
+
+
+def test_font_rules_invalidate_only_captioned_pictures(doc, monkeypatch):
+    from vedit.v2 import font_rules, play_cache, render
+
+    captioned = replace(doc, tracks=Tracks(texts=(parse_op("text 0s A dur=1s"),)))
+
+    def keys(source):
+        timeline = compile_timeline(source, {})
+        return play_cache.render_key(source), render._chunk_key(timeline, timeline.shots[0], False, "h264", "libx264")
+
+    plain = keys(doc)
+    before = keys(captioned)
+    monkeypatch.setattr(font_rules, "caption_rules", lambda: ("different", False))
+    assert keys(doc) == plain
+    assert all(a != b for a, b in zip(before, keys(captioned), strict=True))
+
+
+def test_picture_keys_follow_the_selected_font_and_file(doc, tmp_path, monkeypatch):
+    from vedit.v2 import font_rules, play_cache, render
+
+    captioned = replace(doc, tracks=Tracks(texts=(parse_op("hook 0s hello dur=1s"),)))
+
+    def keys():
+        timeline = compile_timeline(captioned, {})
+        return play_cache.render_key(captioned), render._chunk_key(timeline, timeline.shots[0], False, "h264", "libx264")
+
+    face = tmp_path / "first.ttf"
+    face.write_bytes(b"first")
+    monkeypatch.setattr(font_rules, "_inventory", lambda: None)
+    monkeypatch.setattr(font_rules, "font_path", lambda text: str(face))
+    font_rules._faces.cache_clear()
+    first = keys()
+    font_rules._faces.cache_clear()  # A new process can select another installed face.
+    face = tmp_path / "second.ttf"
+    face.write_bytes(b"other")
+    second = keys()
+    assert all(a != b for a, b in zip(first, second, strict=True))
+    face.write_bytes(b"replacement")
+    assert all(a != b for a, b in zip(second, keys(), strict=True))
+    font_rules._faces.cache_clear()
+
+
+def test_preview_does_not_repeat_font_searches_for_dense_captions(doc, monkeypatch):
+    from vedit.v2 import font_rules, play_cache
+
+    calls = []
+
+    def match(pattern, fmt):
+        calls.append(pattern)
+        return __file__
+
+    texts = tuple(parse_op(f"text 0s {chr(0x4E00 + i)} dur=1s") for i in range(129))
+    captioned = replace(doc, tracks=Tracks(texts=texts))
+    monkeypatch.setattr(font_rules, "_match", match)
+    font_rules._faces.cache_clear()
+    font_rules._font.cache_clear()
+    try:
+        monkeypatch.setattr(font_rules, "_inventory", lambda: None)
+        first = play_cache.render_key(captioned)
+        assert len(calls) == 129
+        assert play_cache.render_key(captioned) == first
+        assert len(calls) == 129
+    finally:
+        font_rules._font.cache_clear()
+        font_rules._faces.cache_clear()
+
+
+@pytest.mark.parametrize("inventory", ["available", None])
+def test_chunk_keys_do_not_repeat_font_searches_across_a_dense_timeline(doc, monkeypatch, inventory):
+    from vedit.v2 import font_rules, render
+
+    calls = []
+
+    def match(pattern, fmt):
+        calls.append(pattern)
+        return __file__
+
+    font_rules._faces.cache_clear()
+    monkeypatch.setattr(font_rules, "_inventory", lambda: inventory)
+    cuts = tuple(CutItem(f"k{i}", "c0", "0s", "1s") for i in range(129))
+    texts = tuple(parse_op(f"text {i}s {chr(0x4E00 + i)} dur=1s") for i in range(129))
+    timeline = compile_timeline(replace(doc, cuts=cuts, tracks=Tracks(texts=texts)), {})
+    monkeypatch.setattr(font_rules, "_match", match)
+    font_rules._font.cache_clear()
+    try:
+        for _ in range(2):
+            for shot in timeline.shots:
+                render._chunk_key(timeline, shot, False, "h264", "libx264")
+        assert len(calls) == (0 if inventory else 129)
+    finally:
+        font_rules._faces.cache_clear()
+        font_rules._font.cache_clear()
+
+
+def test_font_inventory_tracks_locale_and_replaced_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vedit.v2 import font_rules
+
+    face = tmp_path / "font.ttf"
+    face.write_bytes(b"first")
+    monkeypatch.setattr(font_rules, "caption_rules", lambda: ("rules", True))
+    monkeypatch.setattr(media, "run", lambda args: SimpleNamespace(stdout=str(face).encode()))
+
+    def restart():
+        font_rules._inventory.cache_clear()
+        return font_rules._inventory()
+
+    try:
+        monkeypatch.setenv("FC_LANG", "en")
+        first = restart()
+        assert first and first == restart()
+        monkeypatch.setenv("FC_LANG", "ja")
+        second = restart()
+        assert first != second
+        face.write_bytes(b"replacement")
+        assert restart() != second
+    finally:
+        font_rules._inventory.cache_clear()

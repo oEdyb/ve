@@ -16,6 +16,7 @@ from msgspec.structs import replace
 
 from .core.ops import versioned, zoom_follow
 from .core.schema import ProjectDoc
+from .font_rules import caption_stamp
 
 CACHE_VERSION = 8
 KEY = re.compile("[0-9a-f]{12}")
@@ -42,7 +43,8 @@ def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None
                 stamps[name] = (*stamp, stat.st_dev, stat.st_ino, stat.st_ctime_ns) if name in cursors else stamp
             except OSError:
                 stamps[name] = None
-    return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps))).hexdigest()[:12]
+    fonts = (caption_stamp(effective.tracks.texts),) if effective.tracks.texts else ()
+    return hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps, *fonts))).hexdigest()[:12]
 
 
 def asset_refs(doc: ProjectDoc) -> set[str]:
