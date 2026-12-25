@@ -227,3 +227,21 @@ def test_packet_preserves_default_audio_stream(tmp_path):
     outputs = [tmp_path / f"{i}.wav" for i in range(2)]
     inspect._write_packets([(source, 0, 0.5, dest) for dest in outputs])
     assert all(samples(str(dest)).any() for dest in outputs)
+
+
+def test_packet_batch_respects_open_file_limit(tmp_path):
+    source = tmp_path / "tone.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", source])
+    # Change the soft limit only in the child that launches FFmpeg.
+    script = """
+import resource
+from pathlib import Path
+from vedit.v2.inspect import _write_packets
+
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+_write_packets([(Path("tone.wav"), 0, 0.5, Path(f"clip{i}.wav")) for i in range(16)])
+"""
+    media.run([sys.executable, "-c", script], cwd=tmp_path)
+    for i in range(16):
+        assert len(samples(str(tmp_path / f"clip{i}.wav"))) == 12000
