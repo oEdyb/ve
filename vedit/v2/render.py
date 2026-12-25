@@ -553,8 +553,8 @@ def _opened(name: str | Path) -> Path:
     return Path(str(name).removeprefix("file:"))
 
 
-def _stamp(path: str) -> tuple[int, int]:
-    stat = _opened(path).stat()
+def _stamp(path: str | Path) -> tuple[int, int]:
+    stat = Path(path).stat()
     return stat.st_size, stat.st_mtime_ns
 
 
@@ -583,25 +583,25 @@ def _links(path: Path) -> list[os.stat_result]:
 def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
     doc = t.doc
-    names = {doc.assets[name].path if name in doc.assets else name for name in play_cache.asset_refs(doc)}
-    names.update(s.media for s in doc.sources.values())
+    paths = {_opened(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
+    paths.update(_opened(s.media) for s in doc.sources.values())
     if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
-        names.update(a.path for a in doc.assets.values() if a.kind == "alpha")
+        paths.update(_opened(a.path) for a in doc.assets.values() if a.kind == "alpha")
     if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
-        names.update(s.path + ".cursor.json" for s in doc.sources.values())
+        # ve reads these itself, under the name as written.
+        paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
     stamps: Stamps = {}
-    for name in names:
-        path = _opened(name)
+    for path in paths:
         try:
             stats = [path.stat(), *_links(path)]
-            stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+            stamps[str(path)] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
         except OSError:
-            stamps[name] = None
+            stamps[str(path)] = None
     return stamps
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _stamp(_opened(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder: str) -> str:
@@ -626,10 +626,10 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(_stamp(t.doc.assets[name].path if name in t.doc.assets else name))
+            stamps.append(_stamp(_opened(t.doc.assets[name].path if name in t.doc.assets else name)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_stamp(matte), origin - start))
+            stamps.append((_stamp(_opened(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None

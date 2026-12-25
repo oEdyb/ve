@@ -580,11 +580,29 @@ def test_render_stamps_the_file_that_ffmpeg_opens(doc):
     """FFmpeg opens ding.wav for file:ding.wav, also when a file is literally named file:ding.wav."""
     Path("file:ding.wav").write_bytes(WAV + b"decoy")
     t = compile_timeline(edit(doc, "sfx 1s file:ding.wav"), {})
-    stamps, stamp = renderer.input_stamps(t), renderer._stamp("file:ding.wav")
+    stamps = renderer.input_stamps(t)
     Path("file:ding.wav").write_bytes(WAV + b"another decoy")
-    assert (renderer.input_stamps(t), renderer._stamp("file:ding.wav")) == (stamps, stamp)
+    assert renderer.input_stamps(t) == stamps
     Path("ding.wav").write_bytes(WAV + b"replaced")
-    assert renderer.input_stamps(t) != stamps and renderer._stamp("file:ding.wav") != stamp
+    assert renderer.input_stamps(t) != stamps
+
+
+def test_cursor_file_of_a_url_name_is_read_by_its_own_name(doc):
+    """FFmpeg opens c0.mp4 for file:c0.mp4, but ve itself reads the cursor file, under the name as written."""
+    screen = replace(doc.sources["c0"], path="file:c0.mp4", normalized_path=None)
+    Path("c0.mp4").write_bytes(b"picture")
+    cursor = Path("file:c0.mp4.cursor.json")
+    cursor.write_text('[{"timeMs": 0, "cx": 0.5, "cy": 0.5}]')
+    doc = replace(doc, sources=doc.sources | {"c0": screen})
+    t = compile_timeline(edit(doc, "zoom k1 2 follow=cursor"), {})
+
+    def stamped():
+        return renderer.input_stamps(t), renderer._chunk_key(t, t.shots[0], True, "h264", "libx264")
+
+    stamps, key = stamped()
+    assert None not in (stamps["c0.mp4"], stamps[str(cursor)])
+    cursor.write_text('[{"timeMs": 0, "cx": 0.25, "cy": 0.5}]')
+    assert stamped()[0] != stamps and stamped()[1] != key
 
 
 @pytest.mark.parametrize("link", ["parent", "file", "chain"])
