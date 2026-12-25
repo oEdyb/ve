@@ -1,10 +1,12 @@
 import hashlib
+import os
 from collections.abc import Callable
 from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from typing import BinaryIO
 from uuid import uuid4
 
 import msgspec
@@ -530,10 +532,45 @@ AUDIO_VERSION = 1
 AAC_RATE = ["-b:a", "192k"]
 
 
-def _file_state(path: str) -> tuple[int, ...]:
-    stat = Path(path).stat()
-    # ctime also catches a same-size replacement that kept the old mtime.
-    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+MPEG_AUDIO = (
+    b"\xff\xfb",
+    b"\xff\xfa",
+    b"\xff\xf3",
+    b"\xff\xf2",
+    b"\xff\xe3",
+    b"\xff\xe2",
+    b"\xff\xf1",
+    b"\xff\xf0",
+    b"\xff\xf9",
+    b"\xff\xf8",
+)
+
+
+def _self_contained(stream: BinaryIO) -> bool:
+    """Recognise media that holds its own samples. A playlist can have any extension and point at files we never see."""
+    head = stream.read(12)
+    if head[:3] == b"ID3":
+        # FFmpeg skips the tag and probes what follows, which could itself be a playlist.
+        size = sum(byte << shift for byte, shift in zip(head[6:10], (21, 14, 7, 0), strict=False))
+        stream.seek(10 + size + (10 if head[5:6] and head[5] & 0x10 else 0))
+        return stream.read(2) in MPEG_AUDIO
+    return (
+        head[:2] in MPEG_AUDIO
+        or head[:4] in (b"OggS", b"fLaC", b"\x1aE\xdf\xa3")
+        or (head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:] in (b"WAVE", b"AVI "))
+        or (head[:4] == b"FORM" and head[8:] in (b"AIFF", b"AIFC"))
+        # MOV can name external files, but FFmpeg ignores them unless enable_drefs is set.
+        or head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+    )
+
+
+def _file_state(path: str) -> tuple[int, ...] | None:
+    if not Path(path).is_file():
+        return None
+    with Path(path).open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        # ctime also catches a same-size replacement that kept the old mtime.
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino) if _self_contained(stream) else None
 
 
 def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
@@ -546,36 +583,39 @@ def _audio_key(t: CompiledTimeline, start: int, stop: int) -> str | None:
     try:
         files = {path: _file_state(path) for path in {*paths.values(), *(p.span.src.media for p in plans)}}
     except OSError:
-        return None  # Not a plain file: mix it every time and let FFmpeg report anything missing.
+        return None
+    if None in files.values():
+        return None  # Missing, or may read other files: mix every time and let FFmpeg report problems.
     payload = (AUDIO_VERSION, RATE, AAC_RATE, c.fps_num, c.fps_den, start, stop, t.frames, plans, pins, paths, files)
     return hashlib.sha256(msgspec.json.encode(payload, order="sorted")).hexdigest()
 
 
-def _soundtrack(
-    t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path, *, reuse: bool = True
-) -> tuple[Path, bool]:
-    """Return an AAC track inside folder, where gc cannot remove it, and whether it came from the cache."""
+def _soundtrack(t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path) -> Path:
+    """Return an AAC track inside folder, where gc cannot remove it."""
     key = _audio_key(t, start, stop)
-    if reuse and key and cache.reusable(key, cache.soundtrack(key)):
+    path = cache.soundtrack(key or "")
+    if key and cache.reusable(key, path):
         cached = folder / "cached.m4a"
         # A concurrent gc may remove the entry between these steps.
         with suppress(FileNotFoundError):
-            cached.hardlink_to(cache.soundtrack(key))
-            cache.register(key, "audio", cache.soundtrack(key))
-            return cached, True
+            cached.hardlink_to(path)
+            # Stream copy would carry damaged audio into the export. The kind column holds the hash, so older ve reads the same index.
+            kind = f"audio:{media.sha256(cached)}"
+            if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
+                cache.register(key, kind, path)
+                return cached
     master, encoded = folder / "master.wav", folder / "master.m4a"
     _span(t, master, start, stop, proxy, "", project_dir=root)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop):
-        path = cache.soundtrack(key)
         path.parent.mkdir(exist_ok=True)
         entry = folder / "entry.m4a"
         entry.hardlink_to(encoded)
         entry.replace(path)
         with suppress(FileNotFoundError):
-            cache.register(key, "audio", path)
-    return encoded, False
+            cache.register(key, f"audio:{media.sha256(encoded)}", path)
+    return encoded
 
 
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
@@ -662,15 +702,8 @@ def _chunked(
             else:
                 raise media.ToolFailed("No video encoder available")
             start, stop = shots[0].start_frame, shots[-1].end_frame
-            audio, reused = _soundtrack(t, start, stop, proxy, root, cache, folder)
-            try:
-                _mux(t, out, listing, audio)
-            except media.ToolFailed:
-                if not reused:
-                    raise
-                # The cached track may be damaged. Rebuild it once.
-                audio, _ = _soundtrack(t, start, stop, proxy, root, cache, folder, reuse=False)
-                _mux(t, out, listing, audio)
+            audio = _soundtrack(t, start, stop, proxy, root, cache, folder)
+            _mux(t, out, listing, audio)
             return dict(total=len(shots), rendered=rendered, reused=len(shots) - rendered)
     finally:
         cache.db.close()

@@ -19,6 +19,8 @@ from vedit.v2.core.schema import Canvas, ProjectDoc, SourceTrack
 from vedit.v2.core.timeline import Shot, compile_timeline
 from vedit.v2.render import render
 
+WAV = b"RIFF\0\0\0\0WAVE"
+
 
 def edit(doc, *lines):
     return apply_ops(doc, [parse_op(line) for line in lines])[0]
@@ -59,12 +61,12 @@ def doc(tmp_path, monkeypatch):
     sources = {}
     for name, role in [("c0", "screen"), ("cam", "camera"), ("mic", "microphone"), ("game", "system"), ("dialogue", "dialogue")]:
         path = tmp_path / f"{name}.mp4"
-        path.write_bytes(name.encode())
+        path.write_bytes(WAV + name.encode())
         picture = dict(width=160, height=90, fps_num=30, frames=300) if role in ("screen", "camera") else {}
         group = "" if role == "dialogue" else "a"
         sources[name] = SourceTrack(name, role, str(path), duration_s=10, sha256=name, group=group, audio=role != "camera", **picture)
     for name in ("bed.wav", "ding.wav", "plate.png"):
-        (tmp_path / name).write_bytes(b"one")
+        (tmp_path / name).write_bytes(WAV + b"one")
     doc = ProjectDoc(
         state="ingested",
         canvas=Canvas(160, 90),
@@ -134,7 +136,7 @@ def test_sources_and_project_settings_change_the_key(doc):
         return replace(doc, sources={**doc.sources, name: replace(doc.sources[name], **change)})
 
     other = str(Path("other.mp4").absolute())
-    Path(other).write_bytes(b"mic")
+    Path(other).write_bytes(WAV + b"mic")
     variants = [
         source("mic", path=other),
         source("mic", normalized_path=other),
@@ -177,7 +179,7 @@ def test_file_replaced_under_the_same_name(doc, name):
     doc = edit(doc, *AUDIO.values())
     path = Path(name)
     before, stat = key(doc), path.stat()
-    path.write_bytes(path.read_bytes()[::-1])
+    path.write_bytes(WAV + path.read_bytes()[len(WAV) :][::-1])
     # Same size and same mtime, as after `cp -p`.
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     assert key(doc) != before
@@ -194,6 +196,49 @@ def test_picture_files_do_not_change_the_key(doc):
 def test_missing_file_has_no_key(doc):
     t = compile_timeline(edit(doc, AUDIO["sfx"]), {})
     Path("ding.wav").unlink()
+    assert renderer._audio_key(t, 0, t.frames) is None
+
+
+ID3 = b"ID3\x04\0\0\0\0\x01\x02" + bytes(130)
+CONTAINERS = {
+    "wav": WAV,
+    "rf64": b"RF64\xff\xff\xff\xffWAVE",
+    "avi": b"RIFF\0\0\0\0AVI ",
+    "mp4": b"\0\0\0\x20ftypisom",
+    "old mov": b"\0\0\0\x08wide\0\0\0\0",
+    "matroska": b"\x1aE\xdf\xa3" + bytes(8),
+    "ogg": b"OggS" + bytes(8),
+    "flac": b"fLaC" + bytes(8),
+    "aiff": b"FORM\0\0\0\0AIFF",
+    "mp3": b"\xff\xfb\x90\x44" + bytes(8),
+    "tagged mp3": ID3 + b"\xff\xfb\x90\x44",
+    "adts": b"\xff\xf1\x50\x80" + bytes(8),
+}
+INDIRECT = {
+    "ffconcat": b"ffconcat version 1.0\nfile actual.wav\n",
+    "m3u8": b"#EXTM3U\n#EXTINF:1,\nactual.ts\n",
+    "tagged m3u8": ID3 + b"#EXTM3U\n#EXTINF:1,\nactual.ts\n",
+    "mpd": b'<?xml version="1.0"?><MPD></MPD>',
+    "sdp": b"v=0\no=- 0 0 IN IP4 127.0.0.1\n",
+    "webp": b"RIFF\0\0\0\0WEBP",
+    "utf-16 text": "file x".encode("utf-16"),
+    "short tag": b"ID3",
+    "empty": b"",
+}
+
+
+@pytest.mark.parametrize("name", ["mic.mp4", "ding.wav", "bed.wav"])
+def test_only_self_contained_inputs_have_a_key(doc, name):
+    t = compile_timeline(edit(doc, *AUDIO.values()), {})
+    for kind, data in (CONTAINERS | INDIRECT).items():
+        Path(name).write_bytes(data)
+        assert (renderer._audio_key(t, 0, t.frames) is not None) == (kind in CONTAINERS), kind
+
+
+def test_special_file_has_no_key(doc):
+    t = compile_timeline(edit(doc, AUDIO["sfx"]), {})
+    Path("ding.wav").unlink()
+    os.mkfifo("ding.wav")
     assert renderer._audio_key(t, 0, t.frames) is None
 
 
@@ -284,32 +329,55 @@ def test_replaced_music_is_mixed_again(take, mixes):
     assert after == fresh(take) != before
 
 
-@pytest.mark.parametrize("damage", ["truncated", "empty", "garbage", "gone"])
+@pytest.mark.parametrize("damage", ["truncated", "empty", "zeros", "one bit", "gone"])
 def test_damaged_entry_is_rebuilt(take, mixes, damage):
     good = export(take)
     [path] = entries()
-    size = path.stat().st_size
+    data = path.read_bytes()
+    middle = data.index(b"mdat") + 2000
+    flipped = data[:middle] + bytes([data[middle] ^ 1]) + data[middle + 1 :]
     if damage == "gone":
         path.unlink()
     else:
-        path.write_bytes(dict(truncated=path.read_bytes()[: size // 2], empty=b"", garbage=bytes(size))[damage])
+        path.write_bytes({"truncated": data[: len(data) // 2], "empty": b"", "zeros": bytes(len(data)), "one bit": flipped}[damage])
     assert export(take) == good
     assert len(mixes) == 2
     assert export(take) == good
     assert len(mixes) == 2
 
 
-def test_failed_mux_of_a_new_soundtrack_is_reported(take, monkeypatch):
-    attempts = []
+def test_playlist_target_is_never_stale(take, mixes):
+    Path("bed.wav").rename("actual.wav")
+    Path("bed.wav").write_text("ffconcat version 1.0\nfile actual.wav\n")
+    before = export(take)
+    media.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=700:r=48000:d=4", "actual.wav"])
+    after = export(take)
+    assert entries() == []
+    assert len(mixes) == 2
+    assert after == fresh(take) != before
 
-    def fail(*args):
-        attempts.append(args)
-        raise media.ToolFailed("disk full")
 
-    monkeypatch.setattr(renderer, "_mux", fail)
-    with pytest.raises(media.ToolFailed, match="disk full"):
-        export(take)
-    assert len(attempts) == 1
+def test_gc_inside_the_lookup(tmp_path, monkeypatch):
+    """Whichever file check runs first, the file is gone by the next one."""
+    cache = Cache(tmp_path)
+    path = cache.root / "entry"
+    stat = Path.stat
+    for calls in range(3):
+        path.write_bytes(b"x")
+        cache.register("k", "chunk", path)
+        seen = []
+
+        def vanish(self, seen=seen, calls=calls, **kwargs):
+            if self == path:
+                if len(seen) == calls:
+                    path.unlink(missing_ok=True)
+                seen.append(1)
+            return stat(self, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "stat", vanish)
+            assert cache.reusable("k", path) == (calls > 0)
+    cache.db.close()
 
 
 def test_gc_and_verify_cover_the_soundtrack(take, mixes):
