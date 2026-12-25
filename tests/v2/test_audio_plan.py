@@ -1,3 +1,4 @@
+import struct
 import wave
 
 import pytest
@@ -130,3 +131,47 @@ def test_preview_keeps_history_for_tempo_and_gain(doc, tmp_path, monkeypatch, sp
         doc = apply_ops(replace(doc, state="ingested"), [parse_op("audio-fx 2s gain=-3 dur=1s")])[0]
     monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: pytest.fail("Stateful audio must keep the original input"))
     audio_slice(compile_timeline(doc, {}), 2.5, 3.5, tmp_path)
+
+
+def test_conflicting_wave_formats_preserve_full_decode(doc, tmp_path, monkeypatch):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "conflict.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=8:seed=17", path])
+    data = path.read_bytes()
+    # FFmpeg uses the first format, Python wave uses the last.
+    first = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 44100, 88200, 2, 16)
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(data) - 8 + len(first)) + data[8:12] + first + data[12:])
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "1s", "7s"),)), {})
+    preview = audio_slice(t, 3.123456, 5, tmp_path / "preview")
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+        reference = audio_slice(t, 3.123456, 5, tmp_path / "reference")
+    assert preview.read_bytes() == reference.read_bytes()
+    assert not renderer._seekable_pcm(path, 240000)
+
+
+@pytest.mark.parametrize("damage", ["extra_format", "extra_data", "alignment", "bits", "size"])
+def test_seek_rejects_ambiguous_wave_layout(tmp_path, damage):
+    from vedit.v2.render import _seekable_pcm
+
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(400))
+    data = bytearray(path.read_bytes())
+    if damage == "extra_format":
+        data[36:36] = data[12:36]
+    elif damage == "extra_data":
+        data.extend(data[36:])
+    elif damage == "alignment":
+        data[32] = 4
+    elif damage == "bits":
+        data[34] = 12
+    elif damage == "size":
+        data.pop()
+    struct.pack_into("<I", data, 4, len(data) - 8)
+    path.write_bytes(data)
+    assert not _seekable_pcm(path, 100)

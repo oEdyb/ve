@@ -5,7 +5,6 @@ import shutil
 import struct
 import threading
 import time
-import wave
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
@@ -294,17 +293,26 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
 
 
 def _seekable_pcm(path: Path, end: int) -> bool:
-    """Only uncompressed samples on the mix clock can skip the prefix without changing resampling or decoder state."""
+    """Accept only a single native PCM format and a complete, final data chunk."""
     if path.suffix.lower() != ".wav" or not path.is_file():
         return False
     try:
-        with wave.open(str(path), "rb") as wav:
-            if wav.getframerate() != RATE or wav.getsampwidth() != 2 or wav.getnchannels() > 2 or wav.getnframes() < end:
+        with path.open("rb") as wav:
+            size = os.fstat(wav.fileno()).st_size
+            # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
+            # Recognize the simple writer layout directly and defer everything else to FFmpeg.
+            riff, length, kind, fmt_size, codec, channels, rate, byte_rate, align, bits = struct.unpack("<4sI8sIHHIIHH", wav.read(36))
+            if (riff, length, kind, fmt_size) != (b"RIFF", size - 8, b"WAVEfmt ", 16):
                 return False
-            # A truncated recording can still advertise the original size in its header.
-            wav.setpos(end - 1)
-            return len(wav.readframes(1)) == 2 * wav.getnchannels()
-    except (OSError, EOFError, RuntimeError, wave.Error):
+            if channels not in (1, 2) or (codec, rate, byte_rate, align, bits) != (1, RATE, RATE * channels * 2, channels * 2, 16):
+                return False
+            tag, count = struct.unpack("<4sI", wav.read(8))
+            if tag == b"LIST" and count >= 4 and wav.read(4) == b"INFO":
+                # FFmpeg normally writes encoder metadata between fmt and data.
+                wav.seek(count - 4 + count % 2, os.SEEK_CUR)
+                tag, count = struct.unpack("<4sI", wav.read(8))
+            return tag == b"data" and count % align == 0 and count >= end * align and wav.tell() + count == size
+    except (OSError, struct.error):
         return False
 
 
