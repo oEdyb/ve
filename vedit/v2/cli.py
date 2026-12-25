@@ -6,10 +6,12 @@ import sys
 import threading
 from argparse import Namespace
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import msgspec
 from msgspec.structs import replace
@@ -31,7 +33,7 @@ from .core.swarm import check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import grid, probe
-from .render import render
+from .render import input_stamps, keep_sources, render
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
 from .tools.registry import Result, ToolCtx, ToolServices, discover
@@ -261,12 +263,16 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
 def dispatch(args: Namespace) -> dict[str, object]:
     root = args.project.resolve()
     with contextlib.ExitStack() as stack:
+        # Renders and their final check exclude each other. Always take this before the edit lock.
+        if args.verb == "render" or (args.verb == "check" and args.final):
+            stack.enter_context(locked(root, "render.lock"))
+        editing = stack.enter_context(contextlib.ExitStack())
         if args.verb in ("init", "do", "undo", "run", "render", "export", "check"):
-            stack.enter_context(locked(root))
+            editing.enter_context(locked(root))
         # Init inputs are caller-relative. Stored layer paths are project-relative.
         if args.verb != "init" and root.is_dir():
             stack.enter_context(contextlib.chdir(root))
-        return execute(args, root)
+        return execute(args, root, editing.close)
 
 
 def _select_comment(root: Path, args: Namespace, cid: str) -> Comment:
@@ -320,7 +326,12 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
     return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
 
 
-def execute(args: Namespace, root: Path) -> dict[str, object]:
+def _stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[str, object]:
     verb = args.verb
     if verb == "init":
         return initialize(args)
@@ -438,7 +449,12 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
             path = Path(str(record["path"]))
             if record.get("proxy"):
                 raise HardCheck("Proxy render cannot pass final check", "ve render --final")
-            if record["rev"] != doc.rev or record.get("alt") != args.alt or not path.is_file():
+            if (
+                record["rev"] != doc.rev
+                or record.get("alt") != args.alt
+                or not path.is_file()
+                or (record.get("size"), record.get("mtime_ns")) != _stamp(path)
+            ):
                 raise HardCheck("Stale or missing render", "ve render --final")
             try:
                 streams = probe(path).streams
@@ -486,22 +502,45 @@ def execute(args: Namespace, root: Path) -> dict[str, object]:
     if otio:
         atomic(out, to_otio(t, t.findings))
     else:
-        render(
-            t,
-            out,
-            getattr(args, "proxy", False),
-            getattr(args, "codec", "h264"),
-            getattr(args, "backend", "auto"),
-            start=start,
-            end=end,
-            project_dir=root,
-            on_chunks=lambda counts: result.update(chunks=counts),
-        )
+        # Encode the loaded snapshot without blocking edits. Publish it only if every file it read is unchanged.
+        keep_sources(t, out)
+        inputs = input_stamps(t)
+        unlock()
+        tmp = out.with_name(f"{uuid4()}{out.suffix}")
+        failure: Exception | None = None
+        try:
+            try:
+                render(
+                    t,
+                    tmp,
+                    getattr(args, "proxy", False),
+                    getattr(args, "codec", "h264"),
+                    getattr(args, "backend", "auto"),
+                    start=start,
+                    end=end,
+                    project_dir=root,
+                    on_chunks=lambda counts: result.update(chunks=counts),
+                    inputs=inputs,
+                )
+            except Exception as e:
+                # A half-written input can surface as an encoder failure.
+                failure = e
+            if input_stamps(t) != inputs:
+                raise Refused("An input changed while rendering", shlex.join(["ve", *sys.argv[1:]])) from failure
+            if failure:
+                raise failure
+            size, mtime_ns = _stamp(tmp)
+            tmp.replace(out)
+        finally:
+            tmp.unlink(missing_ok=True)
         if start is not None and end is not None:
             result.update(span=[start, end], duration_s=(end - start) / t.fps)
         elif verb == "render":
-            atomic(root / ".ve/last_render.json", dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy))
-    return success(doc, result, args.alt)
+            atomic(
+                root / ".ve/last_render.json",
+                dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy, size=size, mtime_ns=mtime_ns),
+            )
+    return success(doc, result, args.alt, compiled=t)
 
 
 def _terminate(signum: int, _frame: object) -> None:

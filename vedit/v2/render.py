@@ -16,7 +16,7 @@ import msgspec
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
-from . import klippt
+from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
@@ -27,6 +27,8 @@ from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transi
 from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
+
+Stamps = dict[str, tuple[int, ...] | None]
 
 
 def _camera_crop(op: Op | None, inset: bool) -> str:
@@ -71,6 +73,11 @@ def _cursor_focus(screen: SourceTrack, start: float, duration: float) -> tuple[f
     return median(p[1] for p in points), median(p[2] for p in points)
 
 
+def keep_sources(t: CompiledTimeline, out: Path) -> None:
+    if any(Path(p).resolve() == out.resolve() for s in t.doc.sources.values() for p in (s.path, s.media)):
+        raise Refused("Would overwrite source", "ve render --out new.mp4")
+
+
 def render(
     t: CompiledTimeline,
     out: Path,
@@ -84,13 +91,14 @@ def render(
     project_dir: Path | None = None,
     on_chunks: Callable[[dict[str, int]], None] | None = None,
     decoder_threads: int = 0,
+    inputs: Stamps | None = None,
 ) -> Path:
+    """Pass the input_stamps that t was compiled from when files may have changed since. Default: they have not."""
     if backend == "klippt" and (reasons := klippt_unsupported(t)):
         raise BackendUnavailable(", ".join(reasons), FALLBACK)
     if any(f.sev == "hard" for f in t.findings):
         raise HardCheck("Timeline has hard findings", "ve show findings")
-    if any(Path(p).resolve() == out.resolve() for s in t.doc.sources.values() for p in (s.path, s.media)):
-        raise Refused("Would overwrite source", "ve render --out new.mp4")
+    keep_sources(t, out)
     full = start is None and end is None and not video_filter
     start = 0 if start is None else start
     stop = min(t.frames, end if end is not None else t.frames)
@@ -129,7 +137,7 @@ def render(
     aligned = bool(shots) and shots[0].start_frame == start and shots[-1].end_frame == stop
     if (full or aligned) and not still and not audio_only:
         root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), out.parent)
-        counts = _chunked(t, out, root, proxy, codec) if full else _chunked(t, out, root, proxy, codec, shots=shots)
+        counts = _chunked(t, out, root, proxy, codec, inputs, shots=None if full else shots)
         if on_chunks:
             on_chunks(counts)
     else:
@@ -541,6 +549,30 @@ def _stamp(path: str) -> tuple[int, int]:
     return stat.st_size, stat.st_mtime_ns
 
 
+def input_stamps(t: CompiledTimeline) -> Stamps:
+    """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
+    doc = t.doc
+    names = {doc.assets[name].path if name in doc.assets else name for name in play_cache.asset_refs(doc)}
+    names.update(s.media for s in doc.sources.values())
+    if any(options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
+        names.update(a.path for a in doc.assets.values() if a.kind == "alpha")
+    if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
+        names.update(s.path + ".cursor.json" for s in doc.sources.values())
+    stamps: Stamps = {}
+    for name in names:
+        path = Path(name)
+        try:
+            stats = [path.stat()]
+            # A link can be pointed elsewhere and back, so stamp every link on the way to the file.
+            while path.is_symlink():
+                stats.append(path.lstat())
+                path = path.parent / path.readlink()
+            stamps[name] = tuple(x for s in stats for x in (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+        except OSError:
+            stamps[name] = None
+    return stamps
+
+
 def _identity(src: SourceTrack) -> tuple[object, ...]:
     return src.sha256, _stamp(src.media), src.offset_s, src.duration_s, src.width, src.height
 
@@ -730,8 +762,16 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
 
 
 def _chunks(
-    t: CompiledTimeline, shots: tuple[Shot, ...], cache: Cache, folder: Path, proxy: bool, codec: str, encoder: str
+    t: CompiledTimeline,
+    shots: tuple[Shot, ...],
+    cache: Cache,
+    folder: Path,
+    proxy: bool,
+    codec: str,
+    encoder: str,
+    inputs: Stamps | None = None,
 ) -> tuple[Path, int]:
+    inputs = inputs or input_stamps(t)
     rendered = 0
     reused: list[str] = []
     listing = folder / "list.txt"
@@ -749,7 +789,13 @@ def _chunks(
                     if not hit:
                         cache.touch(reused)
                         reused.clear()
-                        _span(t, path, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                        fresh = folder / "chunk.mp4"
+                        _span(t, fresh, shot.start_frame, shot.end_frame, proxy, encoder, chunk=True)
+                        # Never file a picture under the key of an input it was not made from.
+                        if input_stamps(t) != inputs:
+                            raise Refused("An input changed while rendering", "Render again")
+                        path.parent.mkdir(exist_ok=True)
+                        fresh.replace(path)
                     # From here gc can drop the cache entry but not this render's file.
                     link.hardlink_to(path)
                     if hit:
@@ -771,7 +817,14 @@ def _chunks(
 
 
 def _chunked(
-    t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str, *, shots: tuple[Shot, ...] | None = None
+    t: CompiledTimeline,
+    out: Path,
+    root: Path,
+    proxy: bool,
+    codec: str,
+    inputs: Stamps | None = None,
+    *,
+    shots: tuple[Shot, ...] | None = None,
 ) -> dict[str, int]:
     if shots is None:
         shots = t.shots
@@ -782,7 +835,7 @@ def _chunked(
             folder = Path(work)
             for encoder in _encoders(codec):
                 try:
-                    listing, rendered = _chunks(t, shots, cache, folder, proxy, codec, encoder)
+                    listing, rendered = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
                     break
                 except media.ToolFailed:
                     if not encoder.endswith("_nvenc"):

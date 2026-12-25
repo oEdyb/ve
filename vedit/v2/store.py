@@ -142,8 +142,8 @@ def prepare_undo(root: Path, current: ProjectDoc, to: int | None, msg: str, by: 
 
 
 @contextmanager
-def locked(root: Path) -> Generator[None, None, None]:
-    path = root / ".ve/lock"
+def locked(root: Path, name: str = "lock") -> Generator[None, None, None]:
+    path = root / ".ve" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
