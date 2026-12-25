@@ -9,10 +9,12 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from fractions import Fraction
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -24,15 +26,20 @@ SR = 48000
 CUDA_LIBS = os.environ.get("VE_CUDA_LIBS", "/usr/local/lib/ollama/cuda_v12")
 MATTE_TOOL = Path(__file__).resolve().parents[1] / "matte"
 MATTE_TIMEOUT_S = 3600
+MAX_WORKERS = 6
 
+T = TypeVar("T")
+R = TypeVar("R")
 
-_LIVE_PGIDS: set[int] = set()
+# Process group -> thread that started it.
+_LIVE_PGIDS: dict[int, int] = {}
 _LIVE_LOCK = threading.Lock()
 
 
-def kill_all() -> None:
+def kill_all(threads: Sequence[threading.Thread] | None = None) -> None:
+    owners = None if threads is None else {t.ident for t in threads}
     with _LIVE_LOCK:
-        groups = _LIVE_PGIDS.copy()
+        groups = {pid for pid, owner in _LIVE_PGIDS.items() if owners is None or owner in owners}
 
     def send(pgid: int, sig: int) -> bool:
         try:
@@ -99,7 +106,7 @@ def run(
     ):
         try:
             with _LIVE_LOCK:
-                _LIVE_PGIDS.add(proc.pid)
+                _LIVE_PGIDS[proc.pid] = threading.get_ident()
             stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -112,12 +119,34 @@ def run(
             raise
         finally:
             with _LIVE_LOCK:
-                _LIVE_PGIDS.discard(proc.pid)
+                _LIVE_PGIDS.pop(proc.pid, None)
         done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
         raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
     return done
+
+
+def _cpus() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
+def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    """Run CPU tool jobs a few at a time. Results and the first error come in item order, as in a loop.
+
+    GPU jobs still queue in vedit.gpu, because each one goes through run().
+    """
+    threads: list[threading.Thread] = []
+    with ThreadPoolExecutor(min(MAX_WORKERS, _cpus()), initializer=lambda: threads.append(threading.current_thread())) as pool:
+        try:
+            return [future.result() for future in [pool.submit(work, item) for item in items]]
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            # A worker may be about to start a child, so repeat until every worker has stopped.
+            while alive := [t for t in threads if t.is_alive()]:
+                kill_all(alive)
+                time.sleep(0.01)
+            raise
 
 
 def spawn(args: Sequence[str | Path], log: Path, env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
