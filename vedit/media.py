@@ -105,6 +105,11 @@ class Owner:
 _OWNER: ContextVar[Owner | None] = ContextVar("media_owner", default=None)
 
 
+def literal_protocol_path(name: str) -> bool:
+    """Path drops ./, which would turn a local name like ./file:a.png into an FFmpeg URL."""
+    return name.startswith("./") and ":" in str(Path(name)).partition("/")[0]
+
+
 def tool_env() -> dict[str, str]:
     env = dict(os.environ)
     if Path(CUDA_LIBS).exists() and CUDA_LIBS not in env.get("LD_LIBRARY_PATH", ""):

@@ -1073,7 +1073,10 @@ def _chunk_key(
             stamps.append(transition_bounds(t, op)[1] - start)
         if op.name == "place":
             name = op.args[1]
-            stamps.append(play_cache.file_stamp(play_cache.opened_media(t.doc.assets[name].path if name in t.doc.assets else name)))
+            raw = t.doc.assets[name].path if name in t.doc.assets else name
+            if media.literal_protocol_path(raw):
+                stamps.append("literal")  # Older chunks could contain the URL target instead.
+            stamps.append(play_cache.file_stamp(play_cache.opened_media(raw)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
             stamps.append((play_cache.file_stamp(play_cache.opened_media(matte)), origin - start))

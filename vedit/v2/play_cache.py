@@ -14,6 +14,8 @@ from pathlib import Path
 import msgspec
 from msgspec.structs import replace
 
+from vedit import media
+
 from . import klippt
 from .cache import file_stamp
 from .core.ops import versioned, zoom_follow
@@ -43,7 +45,8 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
     if root is not None:
         paths = {asset.path for asset in effective.assets.values()}
         paths.update(asset_refs(effective) - effective.assets.keys())
-        paths = {str(opened_media(name)) for name in paths}
+        # Separate previews made before plate_input preserved explicit local paths.
+        paths = {name if media.literal_protocol_path(name) else str(opened_media(name)) for name in paths}
         # Stage state for the current edit skips digest verification, even for hashed sources.
         paths.update(s.media for s in effective.sources.values())
         paths.update(s.words_path for s in effective.sources.values() if s.words_path)

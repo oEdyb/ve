@@ -32,7 +32,8 @@ def plate_input(
     t: CompiledTimeline, op: Op, lo: int, hi: int, start: float, stop: float, width: int, rate: str
 ) -> tuple[Path, int, float, str]:
     name = op.args[1]
-    path = Path(t.doc.assets[name].path if name in t.doc.assets else name)
+    raw = t.doc.assets[name].path if name in t.doc.assets else name
+    path = Path(raw).absolute() if media.literal_protocol_path(raw) else Path(raw)
     if path.suffix.lower() in (".html", ".htm"):
         raise BackendUnavailable("HTML playback requires a rasterized plate", "ve run html file=plate.html target=0s")
     cue = round(duration(options(op.args).get("cue", "0s"), zero=True) * t.fps)
