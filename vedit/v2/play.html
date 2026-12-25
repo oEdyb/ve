@@ -263,6 +263,7 @@ const ICON = {
 
 let T = 0;               // program playhead in seconds, shared by every pane
 let playing = false;
+let rafForward = 0;
 let rate = 1;
 let shuttle = 0;         // J/L shuttle: negative = reverse
 let rafReverse = 0;
@@ -857,6 +858,7 @@ function tipAttrs(title, lines, fix) {
 const laneOf = (it) => (it.lane === "audio" ? "aud" : ["zoom", "cam", "layout"].includes(it.kind) ? "mot" : "vis");
 
 function drawRibbon() {
+  timelineState = null; // Rebuilding the ribbon replaces the highlighted node.
   const S = active.S;
   lanes.classList.toggle("blank", !S);
   lanes.classList.toggle("pending", !!S?.signals_pending);
@@ -933,34 +935,57 @@ function seek(t) {
   tick();
 }
 
+let timelineState = null, shownPlaying, shownTime;
 function tick() {
   for (const p of panes()) {
     const ended = !!p.S && T > p.dur;
     p.el.classList.toggle("ended", ended);
     drawPins(p);
   }
-  $("i-play").innerHTML = playing ? ICON.pause : ICON.play;
+  if (shownPlaying !== playing) {
+    $("i-play").innerHTML = playing ? ICON.pause : ICON.play;
+    shownPlaying = playing;
+  }
   $("head").style.left = pct(T);
   const S = active.S;
   if (!S) return;
   const frame = frameAt(S, T);
-  $("tc").innerHTML = `${fmt(Math.floor(T * S.fps + 1e-4) / S.fps)}<i> / ${fmt(span())}</i>`;
-  $("fr").textContent = "f" + frame;
-  const cut = S.shots.find((s) => s.start_s <= T && T < s.end_s) || S.shots.at(-1);
+  const time = `${fmt(Math.floor(T * S.fps + 1e-4) / S.fps)}<i> / ${fmt(span())}</i>`;
+  if (time !== shownTime) {
+    $("tc").innerHTML = time;
+    shownTime = time;
+  }
+  if ($("fr").textContent !== "f" + frame) $("fr").textContent = "f" + frame;
+
+  // Cuts and badges stay constant between adjacent start/end times, even on reverse seeks.
+  if (timelineState?.S === S && timelineState.from <= T && T < timelineState.until) return;
+  let from = -Infinity, until = Infinity;
+  function covers(item) {
+    if (item.start_s > T) { until = Math.min(until, item.start_s); return false; }
+    if (item.end_s <= T) { from = Math.max(from, item.end_s); return false; }
+    from = Math.max(from, item.start_s);
+    until = Math.min(until, item.end_s);
+    return true;
+  }
+  const cut = S.shots.find(covers) || S.shots.at(-1);
   $("cutnow").textContent = cut ? cut.id : "k—";
   for (const node of document.querySelectorAll(".cut.now")) node.classList.remove("now");
   if (cut) document.querySelector(`.cut[data-cut="${CSS.escape(cut.id)}"]`)?.classList.add("now");
-  $("active").innerHTML = Object.values(S.tracks).flat()
-    .filter((it) => it.start_s <= T && T < it.end_s)
-    .slice(0, 6)
+  $("active").innerHTML = Object.values(S.tracks).flat().filter(covers).slice(0, 6)
     .map((it) => `<span class="badge ${{ aud: "a", mot: "z", vis: "v" }[laneOf(it)]}" title="${esc(it.label + (it.by ? ` · by ${it.by}` : ""))}">${esc(it.id)}</span>`)
     .join("");
+  timelineState = { S, from, until };
+}
+
+function start() {
+  if (playing) return;
+  playing = true;
+  rafForward = requestAnimationFrame(drive);
 }
 
 // One clock: the active pane, or the longer one once the active pane has ended.
 function drive() {
-  requestAnimationFrame(drive);
-  if (!playing) return;
+  rafForward = requestAnimationFrame(drive);
   const live = [];
   for (const p of panes()) {
     if (!p.video) continue;
@@ -987,6 +1012,7 @@ function drive() {
 }
 
 function stop() {
+  cancelAnimationFrame(rafForward);
   playing = false;
   for (const p of panes()) p.video?.pause();
   seek(T);
@@ -1046,7 +1072,7 @@ function togglePlay() {
   if (playing) { stop(); return; }
   if (!panes().some((p) => p.video)) return;
   if (T > span() - 1 / (active.S?.fps || 30)) seek(0);
-  playing = true;
+  start();
 }
 function step(n) {
   stopShuttle();
@@ -1067,7 +1093,7 @@ function shuttleTo(dir) {
     if (shuttle < 0) stopShuttle();
     shuttle = Math.min(3, shuttle + 1);
     setRate(RATES[shuttle - 1]);
-    playing = true;
+    start();
     return;
   }
   if (playing) stop();
@@ -1457,7 +1483,6 @@ new ResizeObserver(layout).observe($("panes"));
 B.load();
 if (params.get("vs")) openCompare(parseTarget(params.get("vs")));
 connect();
-drive();
 </script>
 </body>
 </html>

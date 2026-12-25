@@ -78,17 +78,20 @@ class EventSource extends Emitter {
 }
 
 const window = new Element("window");
+const frames = new Map();
+let frameId = 0;
 const context = vm.createContext({
   document, window, fetch, EventSource, URL, URLSearchParams, console, AbortController, setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {}, CSS: { escape: String },
-  addEventListener() {}, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, ResizeObserver: class { observe() {} },
+  addEventListener() {}, performance,
+  requestAnimationFrame(fn) { frames.set(++frameId, fn); return frameId; }, cancelAnimationFrame(id) { frames.delete(id); }, ResizeObserver: class { observe() {} },
   location: { search: process.argv[4] || "", pathname: "/" }, history: { replaceState() {} }, navigator: {}, localStorage: { getItem: () => null, setItem() {} },
 });
 
 const html = fs.readFileSync(process.argv[2], "utf8");
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-// Drawing is not under test. Everything that requests, orders or swaps snapshots is the real code.
+// Stub automatic drawing, keeping the real tick for explicit timeline checks.
 const page = vm.runInContext(
-  script.replace("const params =", "drawAll = drawPicker = drawStatus = drawNotes = tick = drive = () => {};\nconst params =") +
+  script.replace("const params =", "const renderTick = tick; drawAll = drawPicker = drawStatus = drawNotes = tick = () => {};\nconst params =") +
     "\n({ get A() { return A; }, get B() { return B; }, retarget, openCompare })",
   context,
 );
@@ -110,6 +113,58 @@ const answer = async (request, data, ok) => { request.reply(data, ok); await set
 const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
 
 const scenarios = {
+  async transport_only_schedules_while_playing() {
+    await open();
+    assert.equal(frames.size, 0);
+    ids["t-play"].onclick();
+    assert.equal(frames.size, 1);
+    vm.runInContext("shuttleTo(1); shuttleTo(1)", context);
+    assert.equal(frames.size, 1);
+    const advance = () => {
+      const [id, fn] = frames.entries().next().value;
+      frames.delete(id);
+      fn(performance.now());
+    };
+    advance();
+    assert.equal(frames.size, 1);
+    vm.runInContext("shuttleTo(-1)", context);
+    assert.equal(frames.size, 1);
+    vm.runInContext("shuttleTo(1)", context);
+    assert.equal(frames.size, 1);
+    ids["t-play"].onclick();
+    assert.equal(frames.size, 0);
+    ids["t-play"].onclick();
+    vm.runInContext("T = 10", context);
+    advance();
+    assert.equal(frames.size, 0);
+  },
+
+  async timeline_reuses_badges_between_exact_boundaries() {
+    await open();
+    const item = (id, start_s, end_s) => ({ id, start_s, end_s, label: id });
+    const S = page.B.S;
+    S.shots = [item("first", 0, 1.01), item("last", 1.01, 10)];
+    S.tracks = { a: [item("late", 1.02, 2), item("early", 0, 1.02)] };
+    let writes = 0, badges;
+    Object.defineProperty(document.getElementById("active"), "innerHTML", {
+      set(value) { writes++; badges = value; },
+    });
+    const show = (t, cut, badge) => {
+      vm.runInContext(`T = ${t}; renderTick()`, context);
+      assert.equal(ids.cutnow.textContent, cut);
+      assert.equal(badges.match(/>(.*?)<\/span>/)?.[1], badge);
+    };
+    show(1, "first", "early");
+    show(1.005, "first", "early");
+    assert.equal(writes, 1);
+    show(1.01, "last", "early");
+    show(1.02, "last", "late");
+    show(2, "last", undefined);
+    show(1, "first", "early");
+    page.B.S = { ...S, shots: [], tracks: { a: [item("new", 0, 3)] } };
+    show(1, "k—", "new");
+  },
+
   async reopening_storyboard_retries_after_worker_recovery() {
     await open(1);
     page.B.S.storyboard_url = "/media/storyboard.jpg?key=k1";
