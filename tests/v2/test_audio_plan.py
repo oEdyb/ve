@@ -70,3 +70,63 @@ def test_partial_envelope(doc, tmp_path):
             return f.readframes(f.getnframes())
 
     assert pcm(58, 63) == pcm(0, 120)[58 * 6400 : 63 * 6400]
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("start", [3.123456, 4.995])
+def test_late_pcm_preview_seeks_and_keeps_fade_clock(doc, tmp_path, monkeypatch, channels, start):
+    from vedit.v2 import render as renderer
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "take.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=8:seed=17", "-ac", str(channels), path])
+    source = replace(doc.sources["sys"], path=str(path), offset_s=0.01235)
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "1s", "6s"),)), {})
+    seeks = []
+    original = renderer._input
+
+    def record(args, src, at, length):
+        seeks.append(at)
+        original(args, src, at, length)
+
+    monkeypatch.setattr(renderer, "_input", record)
+    preview = audio_slice(t, start, 5, tmp_path / "preview")
+    # Leave less than one packet ahead of the first requested sample.
+    assert 1 + start - source.offset_s - 4096 / 48000 <= seeks[0] <= 1 + start - source.offset_s + 1 / 48000
+    monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: False)
+    reference = audio_slice(t, start, 5, tmp_path / "reference")
+    assert seeks[1] < 1
+    assert preview.read_bytes() == reference.read_bytes()
+
+
+def test_seek_requires_complete_native_pcm(tmp_path):
+    from vedit.v2.render import _seekable_pcm
+
+    path = tmp_path / "take.wav"
+    for rate, width in [(44100, 2), (48000, 3), (48000, 2)]:
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, width, rate, 0, "NONE", ""))
+            wav.writeframes(bytes(width * 200))
+        assert _seekable_pcm(path, 200) == (rate == 48000 and width == 2)
+        assert not _seekable_pcm(path, 201)
+    path.write_bytes(path.read_bytes()[:-1])
+    assert not _seekable_pcm(path, 200)
+    path.write_bytes(b"RIFF")
+    assert not _seekable_pcm(path, 1)
+    assert not _seekable_pcm(tmp_path / "missing.wav", 1)
+
+
+@pytest.mark.parametrize("speed, effect", [(1.5, False), (1, True)])
+def test_preview_keeps_history_for_tempo_and_gain(doc, tmp_path, monkeypatch, speed, effect):
+    from vedit.v2 import render as renderer
+    from vedit.v2.core.ops import apply_ops, parse_op
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "take.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=8", path])
+    source = replace(doc.sources["sys"], path=str(path))
+    doc = replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s", speed=speed),))
+    if effect:
+        doc = apply_ops(replace(doc, state="ingested"), [parse_op("audio-fx 2s gain=-3 dur=1s")])[0]
+    monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: pytest.fail("Stateful audio must keep the original input"))
+    audio_slice(compile_timeline(doc, {}), 2.5, 3.5, tmp_path)

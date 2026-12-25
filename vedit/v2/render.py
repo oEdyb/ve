@@ -5,6 +5,7 @@ import shutil
 import struct
 import threading
 import time
+import wave
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
@@ -292,6 +293,21 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+def _seekable_pcm(path: Path, end: int) -> bool:
+    """Only uncompressed samples on the mix clock can skip the prefix without changing resampling or decoder state."""
+    if path.suffix.lower() != ".wav" or not path.is_file():
+        return False
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if wav.getframerate() != RATE or wav.getsampwidth() != 2 or wav.getnchannels() > 2 or wav.getnframes() < end:
+                return False
+            # A truncated recording can still advertise the original size in its header.
+            wav.setpos(end - 1)
+            return len(wav.readframes(1)) == 2 * wav.getnchannels()
+    except (OSError, EOFError, RuntimeError, wave.Error):
+        return False
+
+
 def _mix(
     spans: list[PlannedAudio],
     first: int,
@@ -316,7 +332,19 @@ def _mix(
         # A span with mutes is read from a spliced file, whose packets place timed gains differently. Every window must choose alike.
         a, b = program or (first, last)
         muted_from, muted_to = max(a, lo), min(b, hi)
-        length = (hi - lo) * shot.speed / RATE
+        # A late preview of a long take otherwise decodes every sample before the requested range.
+        # Keep the original clock for fades. Timed effects and tempo changes depend on packet boundaries or history.
+        skip = 0
+        if (
+            program is None
+            and left - lo >= RATE
+            and shot.speed == 1
+            and not plan.effects
+            and _seekable_pcm(Path(src.media), right - span.origin)
+        ):
+            # Leave a partial packet for atrim so fades see the same packet timestamps as a full decode.
+            skip = (left - lo) // 4096 * 4096
+        length = (hi - lo - skip) * shot.speed / RATE
         chain = ["aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"atrim=duration={length}"]
         tempo = shot.speed
         while tempo < 0.5:
@@ -327,14 +355,15 @@ def _mix(
             tempo /= 2
         if tempo != 1:
             chain.append(f"atempo={tempo}")
-        chain.extend([f"apad=whole_len={hi - lo}", f"atrim=end_sample={hi - lo}", "asetpts=N/SR/TB"])
+        clock = f"asetpts=(N+{skip})/SR/TB" if skip else "asetpts=N/SR/TB"
+        chain.extend([f"apad=whole_len={hi - lo - skip}", f"atrim=end_sample={hi - lo - skip}", clock])
         mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             path = splice(span, lo, hi, chain, mutes, folder, cache)
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
-            idx = add(src, (lo - span.origin) * shot.speed / RATE, length)
+            idx = add(src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:
             op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
@@ -345,7 +374,9 @@ def _mix(
         ):
             if size:
                 chain.append(f"afade=t={kind}:ss={offset}:ns={size}" + (":curve=qsin" if blend else ""))
-        chain.extend([f"atrim=start_sample={left - lo}:end_sample={right - lo}", "asetpts=N/SR/TB", f"adelay={left - first}S:all=1"])
+        chain.extend(
+            [f"atrim=start_sample={left - lo - skip}:end_sample={right - lo - skip}", "asetpts=N/SR/TB", f"adelay={left - first}S:all=1"]
+        )
         filters.append(f"[{idx}:a]" + ",".join(chain) + f"[m{idx}]")
         labels.append(f"[m{idx}]")
     filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[{label}]")
