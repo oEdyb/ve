@@ -55,7 +55,7 @@ def probe(path: Path) -> Info:
     )
 
 
-# Codecs and picture formats whose NVDEC frames, converted back to the format, hash the same as FFmpeg's own decoder's.
+# Codecs and picture formats whose NVDEC frames give the same pictures through ve's filters as FFmpeg's own decoder's.
 # This held from the start and from seeks between keyframes, with B-frames, open GOPs, edit lists, odd sizes, variable
 # frame rates, rotation and full range. Damaged pictures are concealed differently, and are not detected.
 NVDEC = {

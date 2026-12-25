@@ -17,7 +17,7 @@ from msgspec.structs import replace
 from .core.ops import versioned, zoom_follow
 from .core.schema import ProjectDoc
 
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 KEY = re.compile("[0-9a-f]{12}")
 
 
