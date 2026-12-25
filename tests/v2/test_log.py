@@ -1,6 +1,7 @@
 import json
 import sys
 import threading
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -277,3 +278,50 @@ def test_stage_log_checks_changed_headers_past_page(ve, tmp_path):
     path.write_bytes(b'{"rev":1,"extra":' + b"[" * 2000 + b"]" * 2000 + b"}")
     with pytest.raises(RecursionError):
         store.history(tmp_path, limit=1, cache=cache)
+
+
+@pytest.mark.parametrize("warm", [None, {"before": 2}, {"limit": 1}], ids=["cold", "cached-tail", "cached-head"])
+def test_stage_log_does_not_mix_histories_after_restore(ve, tmp_path, monkeypatch, warm):
+    ve("init", "a")
+    ve("do", "text k1 hi")
+    folder = tmp_path / ".ve/history"
+    backup = tmp_path / "backup"
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    for rev in (1, 2):
+        doc = store.load(tmp_path, rev)
+        store.atomic(replacement / f"r{rev}.json", replace(doc, commit=replace(doc.commit, msg="temporary")))
+
+    scan = store._history_files
+
+    def swap_after_scan(*args):
+        result = scan(*args)
+        if replacement.exists():
+            folder.rename(backup)
+            replacement.rename(folder)
+        return result
+
+    cache = store.HistoryCache()
+    if warm:
+        store.history(tmp_path, cache=cache, **warm)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_history_files", swap_after_scan)
+        page = store.history(tmp_path, cache=cache)
+    assert [entry.get("msg", "") for entry in page["entries"]] == ["temporary", "temporary"]
+    folder.rename(replacement)
+    backup.rename(folder)
+    restored = store.history(tmp_path, cache=cache)
+    assert [entry.get("msg", "") for entry in restored["entries"]] == ["", ""]
+
+
+def test_stage_log_can_read_without_caching_when_identity_check_fails(ve, tmp_path, monkeypatch):
+    ve("init", "a")
+    expected = store.history(tmp_path)
+    cache = store.HistoryCache()
+
+    def unavailable(fd):
+        raise OSError("metadata unavailable")
+
+    monkeypatch.setattr(store, "os", SimpleNamespace(fstat=unavailable))
+    assert store.history(tmp_path, cache=cache) == expected
+    assert not cache.entries

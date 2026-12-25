@@ -67,11 +67,19 @@ def head_header(root: Path) -> _Header:
     return msgspec.json.decode(path.read_bytes(), type=_Header)
 
 
+class _HistoryChanged(Exception):
+    """The scanned identities cannot be used for this page."""
+
+
 class HistoryCache:
     """Last stage page plus stamps for validated headers beyond it."""
 
     def __init__(self) -> None:
         self.entries: dict[tuple[int, ...], dict[str, object] | None] = {}
+
+
+def _stamp(rev: int, s: os.stat_result) -> tuple[int, ...]:
+    return rev, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
 def _history_files(folder: Path, head_rev: int, collect_stamps: bool) -> tuple[list[int], dict[int, tuple[int, ...]]]:
@@ -90,7 +98,7 @@ def _history_files(folder: Path, head_rev: int, collect_stamps: bool) -> tuple[l
                 continue
             if not stat.S_ISREG(s.st_mode):
                 continue
-            stamps[rev] = rev, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+            stamps[rev] = _stamp(rev, s)
         elif not path.is_file():
             continue
         revs.append(rev)
@@ -115,6 +123,21 @@ def history(
     saved = cache.entries if cache else {}
     fresh: dict[tuple[int, ...], dict[str, object] | None] = {}
     revs, stamps = _history_files(folder, head.rev, cache is not None)
+
+    def read(rev: int) -> bytes:
+        with (folder / f"r{rev}.json").open("rb") as file:
+            data = file.read()
+            # A restore can swap directories between the scan and open. Never publish
+            # comparisons under another file's identity, even if the old path returns.
+            if cache:
+                try:
+                    actual = _stamp(rev, os.fstat(file.fileno()))
+                except OSError as exc:
+                    raise _HistoryChanged from exc
+                if actual != stamps.get(rev):
+                    raise _HistoryChanged
+            return data
+
     entries: list[dict[str, object]] = []
     total = 0
     # Reuse the predecessor on contiguous pages. A filtered gap still needs the actual chronological parent.
@@ -137,7 +160,7 @@ def history(
         entry: dict[str, object] = dict(rev=rev, parent_rev=parent)
         try:
             cached = previous if previous and previous.rev == rev else None
-            raw = b"" if cached else (folder / f"r{rev}.json").read_bytes()
+            raw = b"" if cached else read(rev)
             header = cached or msgspec.json.decode(raw, type=_Header)
             if header.rev != rev:
                 raise ValueError
@@ -153,13 +176,17 @@ def history(
                 else:
                     entry["kind"] = "legacy"
                 current = cached or msgspec.json.decode(raw, type=ProjectDoc)
-                previous = load(root, parent) if parent else None
+                previous = msgspec.json.decode(read(parent), type=ProjectDoc) if parent else None
                 if previous and previous.rev != parent:
                     previous = None
                     raise ValueError
                 entry["changes"] = diff_docs(previous, current, info.alt if info else None)
             if key:
                 fresh[key] = entry if total < limit else None
+        except _HistoryChanged:
+            # Earlier hits may already belong to the old directory. Start over
+            # without a cache, so even repeated restores cannot trigger a loop.
+            return history(root, limit, before, by, alt)
         except (OSError, ValueError, KeyError, IndexError):
             entry.update(error=f"Cannot compare history r{rev}", fix="ve show status")
         total += 1
