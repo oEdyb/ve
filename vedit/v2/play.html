@@ -339,6 +339,8 @@ class Pane {
     this.target = target;
     this.S = null;         // state matching the frame on screen
     this.fp = null;        // newest snapshot requested
+    this.loading = 0;      // token of the state request in flight
+    this.announced = null; // newest snapshot the server announced during it
     this.video = null;
     this.notes = noNotes();
     this.token = 0;
@@ -406,14 +408,25 @@ class Pane {
     this.el.remove();
   }
 
+  refresh(fp) {
+    if (this.loading) this.announced = fp;
+    else if (this.fp !== fp) this.load();
+  }
+
   async load() {
     const token = ++this.token;
+    this.loading = token;
+    this.announced = null;
     this.held = false;
     this.queued = null;
     const target = name(this.target);
     if (!this.video) this.wait("loading");
     const data = await api("/api/state?" + this.query());
+    if (this.loading === token) this.loading = 0;
     if (token !== this.token) return;
+    // The project moved on meanwhile. A finished picture is still worth showing first, a render would be refused.
+    const behind = this.announced && this.announced !== data.fp;
+    if (behind && !data.video_ready) { await this.load(); return; }
     this.retargeting = false;
     this.frame.classList.toggle("live", !!this.S?.is_current);
     const keep = this.video && this.shown === target; // same target: keep the old picture until the new one can play
@@ -425,7 +438,11 @@ class Pane {
     this.target.alt = data.alt;
     this.shown = name(this.target);
     this.fp = data.fp;
-    if (data.video_ready) { await this.mount(data.video_url, data, token, keep); return; }
+    if (data.video_ready) {
+      await this.mount(data.video_url, data, token, keep);
+      if (behind && token === this.token) await this.load();
+      return;
+    }
     if (!keep) { this.drop(); this.adopt(data); }
     if (data.is_current) { await this.render(data); return; }
     this.say("");
@@ -1353,7 +1370,7 @@ function connect() {
   es.addEventListener("rev", (ev) => {
     const { fp, comments_generation } = JSON.parse(ev.data);
     loadLog();
-    for (const p of panes()) if (!p.target.rev && p.fp !== fp) p.load();
+    for (const p of panes()) if (!p.target.rev) p.refresh(fp);
     if (comments_generation !== undefined) freshNotes(comments_generation);
   });
 }
