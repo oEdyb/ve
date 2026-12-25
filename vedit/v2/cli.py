@@ -520,6 +520,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                     end=end,
                     project_dir=root,
                     on_chunks=lambda counts: result.update(chunks=counts),
+                    inputs=inputs,
                 )
             except Exception as e:
                 # A half-written input can surface as an encoder failure.

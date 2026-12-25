@@ -152,7 +152,8 @@ def test_cache_gc_during_render(ve, project, monkeypatch):
     mux = renderer._mux
 
     def collect(*args):
-        assert other(project, "cache", "gc", "--max-gb", "0")["data"]["removed_total"] == 2
+        assert other(project, "cache", "gc", "--max-gb", "0")["ok"]
+        assert not list((project / ".ve/cache/chunks").glob("*.mp4"))
         mux(*args)
 
     monkeypatch.setattr(renderer, "_mux", collect)
@@ -248,24 +249,45 @@ def test_swapped_layer_never_enters_cache(ve, project, monkeypatch, badge, old_r
     assert md5(project / "render.mp4") == quiet
 
 
-def test_layer_swapped_and_restored_never_enters_cache(ve, project, monkeypatch, badge):
-    """The layer is back with its original bytes and modification time before the chunk is checked."""
+@pytest.mark.parametrize("when", ["encode", "before keys", "link"])
+def test_layer_swapped_and_restored_never_enters_cache(ve, project, monkeypatch, badge, when):
+    """A blue layer is encoded, then the red one is back with its original size and modification time."""
     red = project / "badge.png"
+    if when == "link":
+        red = red.rename(project / "red.png")
+        (project / "badge.png").symlink_to(red)
     original, stat = red.read_bytes(), red.stat()
+    blue = project / "blue.png"
+    Image.new("RGB", (80, 80), "blue").save(blue)
+    blue.write_bytes(blue.read_bytes().ljust(len(original), b"\0"))
+    red.write_bytes(original.ljust(blue.stat().st_size, b"\0"))
+    for path in (red, blue):
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    original = red.read_bytes()
     quiet = md5(ve(*RENDER, "--out", "quiet.mp4")["data"]["path"])
     ve("cache", "gc", "--max-gb", "0")
-    span = renderer._span
 
-    def swap(*args, **kwargs):
-        badge()
-        try:
-            return span(*args, **kwargs)
-        finally:
-            red.write_bytes(original)
+    def put(color, data):
+        if when == "link":
+            fresh = project / "fresh"
+            fresh.symlink_to(color)
+            fresh.replace(project / "badge.png")
+        else:
+            red.write_bytes(data)
             os.utime(red, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
+    name = "_chunks" if when == "before keys" else "_span"
+    real = getattr(renderer, name)
+
+    def swap(*args, **kwargs):
+        put(blue, blue.read_bytes())
+        try:
+            return real(*args, **kwargs)
+        finally:
+            put(red, original)
+
     with monkeypatch.context() as patch:
-        patch.setattr(renderer, "_span", swap)
+        patch.setattr(renderer, name, swap)
         refused(ve, project, *RENDER)
     assert not list((project / ".ve/cache/chunks").glob("*.mp4"))
     ve(*RENDER)
