@@ -24,6 +24,7 @@ from .store import atomic
 TILE_S = 30.0
 TILE_BUCKETS = int(TILE_S * 4)
 FLOOR = {"audio": 0.01, "motion": 2.0}
+RETRY_S = 60.0
 Job = tuple[SourceTrack, str, int | None]
 
 
@@ -228,7 +229,7 @@ class CurveWorker:
         self.queue: dict[str, Job] = {}
         self.running: dict[str, Job] = {}
         self.waiting: list[set[str]] = []
-        self.failed: set[str] = set()  # Tried, but the result could not be stored. Retrying would loop forever.
+        self.failed: dict[str, float] = {}  # When a result could not be stored. Pages stop waiting for it until RETRY_S has passed.
         self.threads: set[threading.Thread] = set()
         self.tools = media.Owner()
         self.holds = 0
@@ -245,7 +246,7 @@ class CurveWorker:
         def read(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
             found: dict[str, Job] = {}
             values = _curve(cache, root, src, kind, tile, missing=found)
-            missing[kind].update({key: job for key, job in found.items() if key not in self.failed})
+            missing[kind].update({key: job for key, job in found.items() if time.monotonic() >= self.failed.get(key, 0) + RETRY_S})
             return values
 
         signals = analyze_timeline(t, self.root, curve=read)
@@ -307,7 +308,7 @@ class CurveWorker:
             with self.lock:
                 del self.running[key]
                 if not stored:
-                    self.failed.add(key)
+                    self.failed[key] = time.monotonic()
                 for keys in self.waiting:
                     keys.discard(key)
                 if not all(self.waiting):

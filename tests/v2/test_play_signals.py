@@ -164,6 +164,22 @@ def test_failure_ends_pending_without_retrying(server, project, monkeypatch, nam
     assert cached == (["null", "null"] if name == "_decode" else [])
 
 
+def test_a_passing_cache_failure_is_retried_later(server, monkeypatch):
+    real = signals.atomic
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(signals, "atomic", fail)
+    get(server)
+    assert settled(server)["signals"]["motion"] == []
+    monkeypatch.setattr(signals, "atomic", real)
+    assert "signals_pending" not in json.loads(get(server))
+    monkeypatch.setattr(signals, "RETRY_S", 0.0)
+    assert json.loads(get(server))["signals_pending"]
+    assert len(settled(server)["signals"]["motion"]) == 21
+
+
 def test_missing_source_is_not_pending(server, project):
     (project / "a.mp4").unlink()
     state = json.loads(get(server))
