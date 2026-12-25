@@ -170,11 +170,7 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
                 page.call("Emulation.setDefaultBackgroundColorOverride", color=dict(r=0, g=0, b=0, a=0))
                 yield page
     finally:
+        # Chrome ignores SIGTERM here, and its profile is disposable.
         with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()

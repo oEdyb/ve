@@ -1,7 +1,14 @@
+import os
+import signal
+import subprocess
+import sys
+import time
+
 import pytest
 
 from vedit import media
 from vedit.v2.tools import _animation
+from vedit.v2.tools._cdp import Page, chrome
 
 W, H = 160, 90
 
@@ -84,3 +91,88 @@ def test_pages_that_only_write_the_names_need_no_signals(tmp_path):
     plate = tmp_path / "plate.mkv"
     _animation.animate(page, plate, W, H, 0.2, 10, lambda: pytest.fail("computed signals"))
     assert pixels(plate) == ["00ff00ff"] * 2
+
+
+@pytest.mark.parametrize(
+    ("colors", "copied", "stored"),
+    [
+        (["#f00", "#f00", "#00f"], True, b"png,rgb24"),
+        (["transparent", "#f008", "transparent"], True, b"png,rgba"),
+        (["#f00", "transparent"], False, b"png,rgba"),
+    ],
+    ids=["opaque", "alpha", "mixed"],
+)
+def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, stored):
+    real, calls = media.run, []
+    monkeypatch.setattr(media, "run", lambda args, **kw: calls.append(args) or real(args, **kw))
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(solid(tmp_path / "a.html", colors), plate, W, H, len(colors) / 10, 10, dict)
+    assert [("copy" in args) for args in calls] == [copied]
+    info = real(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", plate]).stdout
+    assert info.split() == [stored]
+    known = {"transparent": "00000000", "#f00": "ff0000ff", "#f008": "ff000088", "#00f": "0000ffff"}
+    assert pixels(plate) == [known[c] for c in colors]
+
+
+def group_is_gone(pgid):
+    for _ in range(100):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_chrome_closes_without_waiting_out_an_ignored_signal(tmp_path, monkeypatch):
+    real, sent = os.killpg, []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)) or real(pgid, sig))
+    with chrome(tmp_path, W, H):
+        pass
+    monkeypatch.undo()
+    assert [sig for _, sig in sent] == [signal.SIGKILL]
+    assert group_is_gone(sent[0][0])
+
+
+def test_chrome_crash_fails_the_plate_and_cleans_up(tmp_path, monkeypatch):
+    real, groups = media.spawn, []
+
+    def spawn(*args, **kw):
+        proc = real(*args, **kw)
+        groups.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(media, "spawn", spawn)
+    evaluate = Page.call
+
+    def call(self, method, *args, **kw):
+        if method == "Page.captureScreenshot":
+            os.killpg(groups[0], signal.SIGKILL)
+        return evaluate(self, method, *args, **kw)
+
+    monkeypatch.setattr(Page, "call", call)
+    with pytest.raises(OSError):
+        _animation.animate(solid(tmp_path / "a.html", ["#f00"]), tmp_path / "plate.mkv", W, H, 0.1, 10, dict)
+    assert len(groups) == 1 and group_is_gone(groups[0])
+    assert not (tmp_path / "plate.mkv").exists()
+
+
+def test_sigterm_during_capture_leaves_nothing_behind(project):
+    solid(project / "a.html", ["#f00"])
+    ve = [sys.executable, "-c", "import sys; from vedit.v2.cli import main; sys.exit(main())"]
+    proc = subprocess.Popen([*ve, "run", "html", "file=a.html", "target=0s", "dur=30s", "fps=60"], cwd=project, stdout=subprocess.DEVNULL)
+    try:
+        assets = project / ".ve/assets"
+        deadline = time.monotonic() + 60
+        while not any(assets.glob("tmp*/tmp*/000003.png")):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        listing = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+        chromes = [int(pid) for pid, parent in map(str.split, listing.splitlines()) if int(parent) == proc.pid]
+        proc.terminate()
+        assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+    finally:
+        proc.kill()
+        proc.wait()
+    assert len(chromes) == 1 and group_is_gone(chromes[0])
+    assert not any(assets.iterdir())

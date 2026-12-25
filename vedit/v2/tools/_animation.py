@@ -63,6 +63,7 @@ def _capture(
     )
     total = max(1, math.ceil(dur * fps - 1e-9))
     names: set[str] = set()
+    formats: set[bytes] = set()
     with chrome(folder, w, h) as client:
         if context is None:
             client.call("Runtime.addBinding", name="__veRead")
@@ -72,33 +73,21 @@ def _capture(
         client.wait_event("Page.loadEventFired", timeout=15.0)
         for i in range(total):
             client.call("Runtime.evaluate", expression=f"{SEEK}({i},{fps},{dur})", awaitPromise=True)
-            data = base64.b64decode(client.call("Page.captureScreenshot", format="png", fromSurface=True)["data"])
+            data = base64.b64decode(client.call("Page.captureScreenshot", format="png", fromSurface=True, optimizeForSpeed=True)["data"])
             name = hashlib.sha256(data).hexdigest() + ".png"
             if name not in names:
                 names.add(name)
+                formats.add(data[24:29])  # IHDR bit depth to interlace
                 (folder / name).write_bytes(data)
             # One entry per output frame. Holding a still inside a filter loses frames when Chrome switches between RGB and RGBA.
             (folder / f"{i:06d}.png").symlink_to(name)
         # The page answers in order, so this also delivers a read made just before the last screenshot.
         client.call("Runtime.evaluate", expression="0")
+    # Readers rebuild their filters when the pixel format changes, so copy Chrome's PNGs only when they all match.
+    codec = ["-c", "copy"] if len(formats) == 1 else ["-c:v", "png", "-pix_fmt", "rgba"]
     # Run inside the folder: the image2 pattern would read a % in its path.
     media.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "image2",
-            "-framerate",
-            str(fps),
-            "-i",
-            "%06d.png",
-            "-c:v",
-            "png",
-            "-pix_fmt",
-            "rgba",
-            out.resolve(),
-        ],
+        ["ffmpeg", "-v", "error", "-f", "image2", "-framerate", str(fps), "-i", "%06d.png", *codec, out.resolve()],
         timeout=300,
         cwd=folder,
     )
