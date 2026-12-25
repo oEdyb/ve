@@ -15,6 +15,7 @@ import msgspec
 from msgspec.structs import replace
 
 from . import klippt
+from .cache import file_stamp
 from .core.ops import versioned, zoom_follow
 from .core.scene import prefers_native
 from .core.schema import ProjectDoc
@@ -27,12 +28,6 @@ KEY = re.compile("[0-9a-f]{12}")
 def opened_media(name: str | Path) -> Path:
     """The file FFmpeg opens for a name. It reads file:mic.wav as a URL for mic.wav."""
     return Path(str(name).removeprefix("file:"))
-
-
-def file_stamp(path: Path) -> tuple[int, ...]:
-    """A replacement or rewrite can preserve both size and modification time."""
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
 
 
 def render_key(doc: ProjectDoc, alt: str | None = None, root: Path | None = None) -> str:

@@ -9,6 +9,12 @@ from stat import S_ISREG
 from vedit import media
 
 
+def file_stamp(path: Path) -> tuple[int, ...]:
+    """A replacement or rewrite can preserve both size and modification time."""
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
+
+
 class Cache:
     def __init__(self, project_dir: Path, global_dir: Path | None = None):
         self.root = global_dir or project_dir / ".ve/cache"
