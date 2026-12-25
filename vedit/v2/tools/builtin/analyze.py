@@ -151,8 +151,18 @@ def _contained(event: IndexEvent, windows: list[Interval]) -> bool:
     return bool(pos and event.end <= windows[pos - 1][1])
 
 
+def _restriction_index(spans: list[Interval]) -> list[Interval]:
+    # Saved restrictions may be empty or reversed. Keep the original strict
+    # comparisons: among starts before the event ends, only the greatest end matters.
+    index: list[Interval] = []
+    for start, end in sorted((a, b) for a, b in spans if not math.isnan(a) and not math.isnan(b)):
+        if not index or end > index[-1][1]:
+            index.append((start, end))
+    return index
+
+
 def _overlaps(event: IndexEvent, spans: list[Interval]) -> bool:
-    # Merged spans have increasing ends. Touching edges do not overlap.
+    # Both starts and ends are ordered. Touching edges do not overlap.
     pos = bisect_left(spans, (event.end,))
     return bool(pos and spans[pos - 1][1] > event.start)
 
@@ -192,11 +202,11 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             continue
         restricted = [r for x in ctx.doc.sections for r in x.sources if r.roles and same_take(ctx.compiled, r.source, src.id)]
         if external:
-            # Merge only identical permissions. Every overlapping group must allow the event.
+            # Every overlapping group must allow the event.
             groups: dict[tuple[str, ...], list[Interval]] = {}
             for r in restricted:
                 groups.setdefault(r.roles, []).append((r.start_s, r.end_s))
-            restrictions = [(roles, merge(spans)) for roles, spans in groups.items()]
+            restrictions = [(roles, _restriction_index(spans)) for roles, spans in groups.items()]
             fresh = [
                 e
                 for e in imported(ctx.root / external, src)

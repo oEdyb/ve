@@ -348,3 +348,26 @@ def test_import_checks_overlapping_roles_without_rescanning_every_span(tmp_path)
     result = run(ctx, {"from_json": "events", "frames": "false"})
     assert read_index(Path(result.artifacts["c0"])).events == (screen, *safe)
     assert comparisons < 4 * n * n.bit_length()
+
+
+@pytest.mark.parametrize(("start", "end"), [(1, 1), (1.5, 0.5)])
+def test_import_respects_degenerate_saved_restrictions(tmp_path, start, end):
+    import msgspec
+
+    from vedit.v2.core.index import IndexEvent
+    from vedit.v2.core.schema import ReviewSpan, Section
+    from vedit.v2.tools.builtin.analyze import run
+    from vedit.v2.tools.registry import ToolCtx
+
+    src = SourceTrack("c0", "screen", "unused", sha256="abc", width=640, height=360, duration_s=2)
+    span = ReviewSpan("c0", start, end, ("screen",))
+    doc = ProjectDoc(sources={"c0": src}, sections=(Section("open", sources=(span,)),))
+    ctx = ToolCtx(tmp_path, False, doc, compile_timeline(doc, {}))
+    both = ("screen", "microphone")
+    # Both strict comparisons must hold, even when the saved endpoints are reversed.
+    blocked = IndexEvent(0, 2, "motion", roles=both)
+    left = IndexEvent(0, start, "motion", roles=both)
+    right = IndexEvent(end, 2, "motion", roles=both)
+    (tmp_path / "events").write_bytes(msgspec.json.encode([blocked, left, right]))
+    result = run(ctx, {"from_json": "events", "frames": "false"})
+    assert read_index(Path(result.artifacts["c0"])).events == (left, right)
