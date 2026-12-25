@@ -198,6 +198,9 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
 
     sources = {s.media: s for _, used in parts for s in used}
     info = dict(zip(sources, media.parallel(lambda s: _probe(s, sorted(set(windows[s.media]))), sources.values()), strict=True))
+    # A track whose file lost its picture since ingest fails the whole render, even in a segment no tile shows.
+    if not all(i.streams for i in info.values()):
+        return None
     # One scaler converts every tile, so a segment whose base picture has other colour tags changes shade.
     looks = {
         tuple(
