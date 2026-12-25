@@ -1,16 +1,19 @@
 import hashlib
 import math
+from bisect import bisect_left, bisect_right, insort
 from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
+from functools import cached_property
+from itertools import pairwise
 
 import msgspec
 
-from .index import fraction, kept
+from .index import Interval, fraction, kept
 from .ops import CUT_ID, FIELDS, duration, fades, join_target, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
-from .schema import Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
+from .schema import CutItem, Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
 
 
 class Shot(msgspec.Struct, frozen=True):
@@ -28,7 +31,7 @@ class Shot(msgspec.Struct, frozen=True):
         return self.start_s + (frame - self.start_frame) * self.speed / fps
 
 
-class CompiledTimeline(msgspec.Struct, frozen=True):
+class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     doc: ProjectDoc
     shots: tuple[Shot, ...]
     findings: tuple[Finding, ...]
@@ -42,9 +45,33 @@ class CompiledTimeline(msgspec.Struct, frozen=True):
     def fps(self) -> float:
         return self.doc.canvas.fps
 
+    # Lookups are derived from frozen fields, so they never go stale. `replace` starts a fresh cache.
+    # The first of any duplicate ids wins, as in a scan.
+    @cached_property
+    def shot_by_id(self) -> dict[str, Shot]:
+        return {s.id: s for s in reversed(self.shots)}
+
+    @cached_property
+    def cut_by_id(self) -> dict[str, CutItem]:
+        return {c.id: c for c in reversed(self.doc.cuts)}
+
+    @cached_property
+    def speech_index(self) -> dict[str, list[int]]:
+        """Positions in `findings` of broken joins by "join", and of muted words by "cut:"."""
+        rows: dict[str, list[int]] = {}
+        for i, f in enumerate(self.findings):
+            if f.code == "BROKEN_THOUGHT":
+                rows.setdefault(f.at, []).append(i)
+            elif f.code == "MUTED_SPEECH":
+                # Addresses are "cut:track", but branch cuts and split tracks contain colons too. File under every prefix.
+                for end, c in enumerate(f.at, 1):
+                    if c == ":":
+                        rows.setdefault(f.at[:end], []).append(i)
+        return rows
+
     def tracks(self, shot: Shot) -> list[SourceTrack]:
         src = self.doc.sources[shot.source]
-        cut = next(c for c in self.doc.cuts if c.id == shot.id)
+        cut = self.cut_by_id[shot.id]
         dialogue = self.doc.sources.get("dialogue")
         clean = dialogue is not None and cut.dialogue_offset_s is not None
         tracks = [src] + [
@@ -62,9 +89,8 @@ class CompiledTimeline(msgspec.Struct, frozen=True):
 
 
 def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], end: bool = False) -> int:
-    for shot in t.shots:
-        if shot.id == pin:
-            return shot.end_frame if end else shot.start_frame
+    if hit := t.shot_by_id.get(pin):
+        return hit.end_frame if end else hit.start_frame
     if parse_pin(pin).kind in ("time", "frame"):
         return round(seconds(pin, "", words, t.fps) * t.fps)
     if parse_pin(pin).kind == "range":
@@ -74,11 +100,16 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
         if len(screens) != 1:
             raise Refused("Ambiguous screen", "ve show status")
         pin = screens[0] + pin[6:]
+    points: dict[str, float | None] = {}
     for shot in t.shots:
-        src = t.doc.sources[shot.source]
-        try:
-            s = seconds(pin, shot.source, words, src.fps_num / src.fps_den or t.fps, end)
-        except (IndexError, KeyError):
+        if shot.source not in points:
+            src = t.doc.sources[shot.source]
+            try:
+                points[shot.source] = seconds(pin, shot.source, words, src.fps_num / src.fps_den or t.fps, end)
+            except (IndexError, KeyError):
+                points[shot.source] = None
+        s = points[shot.source]
+        if s is None:
             continue
         f = shot.start_frame + round((s - shot.start_s) * t.fps / shot.speed)
         if shot.start_frame <= f < shot.end_frame or (end and f == shot.end_frame):
@@ -87,7 +118,7 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
 
 
 def _owned_range(t: CompiledTimeline, pin: str, owner: str) -> tuple[int, int]:
-    shot = next((s for s in t.shots if s.id == owner), None)
+    shot = t.shot_by_id.get(owner)
     if shot is None:
         raise ValueError
     src = t.doc.sources[shot.source]
@@ -121,10 +152,13 @@ def beat_interval(t: CompiledTimeline, target: str, words: dict[str, list[WordTi
 
 def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]]) -> dict[str, bool]:
     result: dict[str, bool] = {}
+    intervals: dict[str, list[Interval]] = {}
     for beat in t.doc.beats:
         if interval := beat_interval(t, beat.target, words):
             src, a, b = interval
-            result[beat.id] = b >= a and fraction(kept(t, src), a, b) >= 0.5 - 1e-9
+            if src not in intervals:
+                intervals[src] = kept(t, src)
+            result[beat.id] = b >= a and fraction(intervals[src], a, b) >= 0.5 - 1e-9
         else:
             try:
                 result[beat.id] = 0 <= resolve(t, beat.target, words) < t.frames
@@ -138,15 +172,22 @@ def screen_plate(op: Op) -> bool:
 
 
 def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[Shot, float, float, list[Op]]]:
+    # Sweep forward once. Each pin enters `active` when reached and leaves when passed, always in t.pins order.
+    pins = [(op, lo, hi) for op, lo, hi in t.pins if lo < stop and hi > start]
+    edges = sorted({f for op, lo, hi in pins if op.name in ("layout", "cam", "zoom") or screen_plate(op) for f in (lo, hi)})
+    entering = sorted(range(len(pins)), key=lambda i: pins[i][1])
+    entered = 0
+    active: list[int] = []
     for shot in t.shots:
         a, b = max(start, shot.start_frame), min(stop, shot.end_frame)
         if a >= b:
             continue
-        marks = sorted(
-            {a, b, *(f for op, lo, hi in t.pins if op.name in ("layout", "cam", "zoom") or screen_plate(op) for f in (lo, hi) if a < f < b)}
-        )
-        for left, right in zip(marks, marks[1:], strict=False):
-            yield shot, left, right, [op for op, lo, hi in t.pins if lo <= left < hi]
+        for left, right in pairwise([a, *edges[bisect_right(edges, a) : bisect_left(edges, b)], b]):
+            while entered < len(entering) and pins[entering[entered]][1] <= left:
+                insort(active, entering[entered])
+                entered += 1
+            active = [i for i in active if left < pins[i][2]]
+            yield shot, left, right, [pins[i][0] for i in active]
 
 
 def transition_bounds(t: CompiledTimeline, op: Op) -> tuple[int, int, int]:
@@ -326,7 +367,7 @@ def compile_timeline(
                     findings.append(Finding("HTML_UNRASTERIZED", "hard", op.id, "Rasterize HTML first", "ve run html --help"))
             opts = options(op.args)
             target = op.args[0]
-            shot = next((s for s in shots if s.id == target), None)
+            shot = t.shot_by_id.get(target)
             if op.name == "mute" and not shot and not opts.keys() & {"dur", "to"} and not CUT_ID.fullmatch(target) and not span_pin(target):
                 raise Refused("Mute needs a span, dur= or to=", "ve show schema")
             try:
@@ -376,11 +417,10 @@ def compile_timeline(
             if op.name == "place" and cut_edges:
                 gaps: list[str] = []
                 for edge_name, frame in (("start", lo), ("end", hi)):
-                    if frame in cut_edges:
+                    if frame in cut_edges or cut_edges.isdisjoint(range(frame - 3, frame + 4)):
                         continue
                     near = min(cut_edges, key=lambda e: abs(e - frame))
-                    if 0 < abs(frame - near) <= 3:
-                        gaps.append(f"{edge_name} f{frame} is {frame - near:+d}f from cut f{near}")
+                    gaps.append(f"{edge_name} f{frame} is {frame - near:+d}f from cut f{near}")
                 if gaps:
                     findings.append(
                         Finding(
