@@ -110,3 +110,23 @@ def test_last_cut_survives_bucket_cap(clip, tmp_path):
     signals = analyze_timeline(t, tmp_path)
     assert signals["bucket_s"] == 0.5
     assert signals["audio"] == [0] * 239 + [1]
+
+
+def test_flat_beats_bound_boundary_work_per_bucket(tmp_path, monkeypatch):
+    t = timeline(tmp_path / "missing")
+    text = Op("text", ("0s", "hi"))
+    # Unsorted, nested captions cover exactly [0.5, 1.5) and [2, 2.5).
+    pins = ((text, 60, 75), (text, 15, 45)) + tuple((text, i, i + 1) for i in range(16, 44))
+    calls = 0
+
+    def counted_round(value, digits):
+        nonlocal calls
+        calls += 1
+        return round(value, digits)
+
+    monkeypatch.setattr("vedit.v2.core.map.round", counted_round, raising=False)
+    beats, totals = detect_beats(replace(t, pins=pins), [0.8] * 6, [0.1] * 6, 0.5)
+    assert [(b["from_s"], b["to_s"]) for b in beats["emphasis_flat"]] == [(0, 0.5), (1.5, 2), (2.5, 3)]
+    assert totals["emphasis_flat"] == 3
+    # Two edges per bucket plus two per emitted span, independent of caption count.
+    assert calls <= 2 * 6 + 2 * 3
