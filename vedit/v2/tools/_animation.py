@@ -7,7 +7,7 @@ import zlib
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor  # noqa: TID251 - zlib only, no GPU work
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory
 
 from vedit import media
 from vedit.v2.tools._cdp import Interrupted, chrome
@@ -91,7 +91,14 @@ def _capture(
     path: Path, html: bytes, out: Path, w: int, h: int, dur: float, fps: float, context: dict[str, object] | None
 ) -> dict[str, object]:
     """Capture every frame. Without context, raise Interrupted when the page reads it or throws."""
-    folder = Path(mkdtemp(dir=out.parent))
+    # The frames go once the plate is made. A discarded probe takes its frames with it.
+    with TemporaryDirectory(dir=out.parent) as folder:
+        return _frames(Path(folder), path, html, out, w, h, dur, fps, context)
+
+
+def _frames(
+    folder: Path, path: Path, html: bytes, out: Path, w: int, h: int, dur: float, fps: float, context: dict[str, object] | None
+) -> dict[str, object]:
     page = folder / "animated.html"
     page.write_bytes(
         f'<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{CSP}"><base href="{path.as_uri()}">'.encode()
