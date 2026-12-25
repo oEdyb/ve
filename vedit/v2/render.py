@@ -1211,10 +1211,14 @@ def _soundtrack(
 DELIVERY_LIMIT = 128 << 20
 
 
-def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes) -> str | None:
+def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes, stamps: dict[Path, tuple[int, ...]]) -> str | None:
+    stamps[listing] = play_cache.file_stamp(listing)
     manifest = listing.read_bytes()
     chunks = [listing.parent / line[5:].decode() for line in manifest.splitlines() if line.startswith(b"file ")]
-    size = audio.stat().st_size + sum(path.stat().st_size for path in chunks)
+    stamps[audio] = play_cache.file_stamp(audio)
+    for path in chunks:
+        stamps[path] = play_cache.file_stamp(path)
+    size = stamps[audio][0] + sum(stamps[path][0] for path in chunks)
     if size > min(DELIVERY_LIMIT, len(chunks) * 512 * 1024):
         return None
     # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
@@ -1255,10 +1259,11 @@ def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
+        stamps: dict[Path, tuple[int, ...]] = {}
         key = None
         if cache and out.suffix == ".mp4":
             with suppress(OSError):
-                key = _delivery_key(t, listing, audio, tools)
+                key = _delivery_key(t, listing, audio, tools, stamps)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
             hit = False
@@ -1312,7 +1317,10 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 path.parent.mkdir(exist_ok=True)
                 shutil.copyfile(tmp, entry)
                 kind = f"delivery:{media.sha256(tmp)}"
-                _publish_delivery(cache, key, kind, entry, path)
+                # A hardlink pins the inode, not its contents. Even a rewrite restored before FFmpeg exits changes ctime.
+                # Concurrent linking or gc can also change ctime, in which case only this cache fill is skipped.
+                if all(play_cache.file_stamp(src) == stamp for src, stamp in stamps.items()):
+                    _publish_delivery(cache, key, kind, entry, path)
         tmp.replace(out)
     finally:
         tmp.unlink(missing_ok=True)
