@@ -21,6 +21,10 @@ from vedit import media
 START_S = 30
 
 
+class BindingCalled(Exception):
+    """The page called a function added with Runtime.addBinding."""
+
+
 class Page:
     def __init__(self, conn: socket.socket, port: int, path: str):
         self.conn = conn
@@ -81,7 +85,10 @@ class Page:
             elif opcode in (0, 1):
                 data.extend(chunk)
                 if flags & 128:
-                    return json.loads(data)
+                    message = json.loads(data)
+                    if message.get("method") == "Runtime.bindingCalled":
+                        raise BindingCalled(message["params"]["payload"])
+                    return message
 
     def call(self, method: str, timeout: float = 15.0, **params: object) -> dict[str, Any]:
         self.sequence += 1

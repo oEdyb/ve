@@ -3,9 +3,10 @@ from msgspec.structs import replace
 
 from vedit import media
 from vedit.v2.core.map import detect_beats, timeline_map
-from vedit.v2.core.schema import PRESETS, Canvas, CutItem, Op, SourceTrack
+from vedit.v2.core.schema import PRESETS, Canvas, CutItem, Op, Refused, SourceTrack
 from vedit.v2.core.timeline import compile_timeline
 from vedit.v2.signals import analyze_timeline
+from vedit.v2.tools.builtin import html_plate
 from vedit.v2.tools.builtin.html_plate import run
 from vedit.v2.tools.registry import ToolCtx
 
@@ -88,6 +89,17 @@ def test_reactive_plate(clip, tmp_path):
     raw = media.run(["ffmpeg", "-v", "error", "-i", asset.path, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
     assert raw[:4] == bytes.fromhex("0000ffff")
     assert raw[160 * 90 * 4 :][:4] == bytes.fromhex("ff0000ff")
+
+
+def test_plain_plate_skips_analysis_but_still_checks_the_target(clip, tmp_path, monkeypatch):
+    monkeypatch.setattr(html_plate, "analyze_timeline", lambda *a: pytest.fail("analyzed the timeline"))
+    (tmp_path / "a.html").write_text("<style>body{margin:0;background:#0f0}</style>")
+    ctx = ToolCtx(tmp_path, False, clip.doc, clip)
+    result = run(ctx, dict(file="a.html", target="0.9s", dur="0.2s", fps="10"))
+    assert result.data["total_frames"] == 2
+    monkeypatch.setattr(html_plate, "animate", lambda *a: pytest.fail("captured for a bad target"))
+    with pytest.raises(Refused):
+        run(ctx, dict(file="a.html", target="nope", dur="0.2s", fps="10"))
 
 
 def test_last_cut_survives_bucket_cap(clip, tmp_path):
