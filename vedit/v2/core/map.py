@@ -17,6 +17,8 @@ def detect_beats(
     visual = [
         (lo / t.fps, hi / t.fps) for op, lo, hi in t.pins if op.name in ("place", "text", "hook", "transition", "zoom", "cam", "layout")
     ]
+    visual.sort()
+    cursor = 0
     result: dict[str, list[dict[str, object]]] = {"emphasis_flat": [], "visual_spikes": [], "silence_dips": []}
     totals: dict[str, int] = {"emphasis_flat": 0, "visual_spikes": 0, "silence_dips": 0}
     lengths = {
@@ -37,9 +39,13 @@ def detect_beats(
         for i in range(count + 1):
             if i < count:
                 if name == "emphasis_flat":
-                    active = (
-                        audio[i] >= 0.65 and motion[i] <= 0.15 and not any(lo < boundary(i + 1) and hi > boundary(i) for lo, hi in visual)
-                    )
+                    active = audio[i] >= 0.65 and motion[i] <= 0.15
+                    if active and cursor < len(visual):
+                        left, right = boundary(i), boundary(i + 1)
+                        # Buckets advance in time. The first unexpired pin starts earliest.
+                        while cursor < len(visual) and visual[cursor][1] <= left:
+                            cursor += 1
+                        active = cursor == len(visual) or visual[cursor][0] >= right
                 elif name == "visual_spikes":
                     active = motion[i] >= 0.70
                 else:
