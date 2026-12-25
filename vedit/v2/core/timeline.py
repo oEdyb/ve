@@ -392,6 +392,7 @@ def compile_timeline(
                         )
                     )
             pins.append((op, lo, hi))
+    from .audio import planned_audio
     from .flow import finding_fingerprint, flow_findings
 
     # Older projects have no cross-lane order. Stable ties retain their original precedence.
@@ -403,7 +404,8 @@ def compile_timeline(
         if any(section_span(t, token, words) is None for token in sec.spans):
             findings.append(Finding("SECTION_DRIFT", "advisory", sec.name, "Section span no longer resolves", "ve show sections"))
     findings.extend(camera_findings(t))
-    findings.extend(flow_findings(t, words))
+    plans = planned_audio(t) if words else ()  # Speech findings, the only users, need a transcript.
+    findings.extend(flow_findings(t, words, plans))
     retained = beat_status(t, words)
     for beat in doc.beats:
         if not retained[beat.id]:
@@ -422,10 +424,13 @@ def compile_timeline(
                 Finding("PAYOFF_WITHOUT_SETUP", "advisory", beat.id, f"Beat '{beat.note}' kept without setup {beat.after}", "ve show beats")
             )
 
+    # Acceptances saved before fingerprints existed match by position alone.
+    by_place = {(a.code, a.at) for a in doc.accepted if not a.fingerprint}
+    by_print = {(a.code, a.fingerprint) for a in doc.accepted if a.fingerprint}
+    printed = {code for code, _ in by_print}
+
     def accepted(f: Finding) -> bool:
-        return any(
-            a.code == f.code and (a.fingerprint == finding_fingerprint(t, f) if a.fingerprint else a.at == f.at) for a in doc.accepted
-        )
+        return (f.code, f.at) in by_place or (f.code in printed and (f.code, finding_fingerprint(t, f, plans)) in by_print)
 
     return msgspec.structs.replace(t, findings=tuple(f for f in findings if f.sev == "hard" or not accepted(f)))
 

@@ -3,6 +3,8 @@ import re
 import shlex
 from collections.abc import Sequence
 from fractions import Fraction
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 import msgspec
 from msgspec.structs import replace
@@ -12,6 +14,7 @@ from .schema import (
     AcceptedFinding,
     Beat,
     CutItem,
+    Finding,
     Op,
     ProjectDoc,
     Refused,
@@ -22,6 +25,10 @@ from .schema import (
     parse_pin,
     transition,
 )
+
+if TYPE_CHECKING:
+    from .audio import PlannedAudio
+    from .timeline import CompiledTimeline
 
 LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
 FIELDS = {
@@ -447,7 +454,40 @@ def parse_beat(op: Op, bid: str) -> Beat:
         raise Refused("Invalid beat role", HELP) from e
 
 
-def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: dict[str, list[WordTiming]] | None = None) -> ProjectDoc:
+class Unaccepted:
+    """A document's findings before acceptances hide any. Compiled on first use, then shared."""
+
+    def __init__(self, doc: ProjectDoc, words: dict[str, list[WordTiming]] | None) -> None:
+        self.doc = replace(doc, accepted=())
+        self.words = words or {}
+
+    @cached_property
+    def timeline(self) -> "CompiledTimeline":
+        from .timeline import compile_timeline
+
+        return compile_timeline(self.doc, self.words)
+
+    @cached_property
+    def plans(self) -> "tuple[PlannedAudio, ...]":
+        from .audio import planned_audio
+
+        return planned_audio(self.timeline)
+
+    def fingerprint(self, finding: Finding) -> str:
+        from .flow import finding_fingerprint
+
+        return finding_fingerprint(self.timeline, finding, self.plans if finding.code == "MUTED_SPEECH" else ())
+
+
+def _apply(
+    doc: ProjectDoc,
+    op: Op,
+    ns: str,
+    *,
+    replaying: bool = False,
+    words: dict[str, list[WordTiming]] | None = None,
+    unaccepted: Unaccepted | None = None,
+) -> ProjectDoc:
     name, a = op.name, op.args
     key = a[0]
     if name in ("merge", "promote"):
@@ -477,15 +517,12 @@ def _apply(doc: ProjectDoc, op: Op, ns: str, *, replaying: bool = False, words: 
             raise Refused("Reserved version name: main", "ve do --help")
         return replace(doc, versions={key: VersionPatch(), **doc.versions})
     if name == "accept":
-        from .flow import finding_fingerprint
-        from .timeline import compile_timeline
-
         fp = op.id
         if not fp and (a[1].startswith("j") or key in ("MUTED_SPEECH", "CAM_DROPPED")):
-            timeline = compile_timeline(replace(doc, accepted=()), words or {})
-            finding = next((f for f in timeline.findings if (f.code, f.at) == a), None)
+            unaccepted = unaccepted or Unaccepted(doc, words)
+            finding = next((f for f in unaccepted.timeline.findings if (f.code, f.at) == a), None)
             if finding:
-                fp = finding_fingerprint(timeline, finding)
+                fp = unaccepted.fingerprint(finding)
         accepted = AcceptedFinding(key, a[1], fp)
         return replace(doc, accepted=tuple(dict.fromkeys((*doc.accepted, accepted))))
     if name == "remove":
@@ -776,8 +813,11 @@ def apply_batch(
     recorded: list[Op] = []
     current = doc
     changes: list[str] = []
+    unaccepted: Unaccepted | None = None
     for op in ops:
-        updated = _apply(current, op, namespace, words=words)
+        # An accept changes nothing but the acceptance list, so a run of them shares one compile. Any other op ends the run.
+        unaccepted = (unaccepted or Unaccepted(current, words)) if op.name == "accept" else None
+        updated = _apply(current, op, namespace, words=words, unaccepted=unaccepted)
         # Store positional joins against the cuts at this step of the batch.
         if op.name == "transition" and op.args[1] == "dip" and op.args[0].startswith("j"):
             op = replace(op, args=(join_target(current, op.args[0]), *op.args[1:]))
@@ -833,14 +873,11 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
             mapped_key = ":".join(ids.get(part, part) for part in pair.groups())
         mapped = replace(op, args=(mapped_key, *rest))
         if op.name == "accept" and op.id and ids:
-            from .flow import finding_fingerprint
-            from .timeline import compile_timeline
-
             # Recompute only a still-valid acceptance. A stale patch must never
             # accept an unrelated edge that now occupies the same join number.
-            timeline = compile_timeline(replace(branch, accepted=()), words or {})
-            for finding in timeline.findings:
-                if finding.code == key and finding_fingerprint(timeline, finding) == op.id:
+            unaccepted = Unaccepted(branch, words)
+            for finding in unaccepted.timeline.findings:
+                if finding.code == key and unaccepted.fingerprint(finding) == op.id:
                     target = rest[0] if key in ("MUTED_SPEECH", "CAM_DROPPED") else finding.at
                     mapped = replace(mapped, args=(key, target), id="")
                     break
