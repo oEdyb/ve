@@ -418,3 +418,18 @@ def test_older_picture_gets_its_curves_when_the_newer_render_fails(server, proje
         until(lambda: js("!B.S.signals_pending"))
         assert js("B.S.rev") == 3 and js("$('l-wave').querySelectorAll('path').length") == 2
         assert js("B.S.signals") == stage_state(project, rev=3)["signals"]
+
+
+def test_curves_follow_a_source_replaced_in_place(project, tmp_path):
+    """The live edit does not re-check a stored digest, so the preview follows the file on disk. The curves must too."""
+    before = stage_state(project)
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=10", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"]
+        + ["-t", "10", "-c:v", "libx264", "-c:a", "aac", "-shortest", str(project / "b.mp4")]
+    )
+    (project / "b.mp4").replace(project / "a.mp4")
+    after = stage_state(project)
+    fresh = tmp_path / "fresh"
+    shutil.copytree(project, fresh, ignore=shutil.ignore_patterns("cache"))
+    expected = stage_state(fresh)
+    assert after["signals"] == expected["signals"] != before["signals"]

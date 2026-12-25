@@ -15,7 +15,7 @@ import numpy as np
 
 from vedit import media
 
-from .cache import Cache
+from .cache import Cache, file_stamp
 from .core.map import Signals
 from .core.schema import SourceTrack
 from .core.timeline import CompiledTimeline, Shot, audio_sources, audio_window
@@ -76,6 +76,12 @@ def _signal_key(sha: str, kind: str, tile: int | None = None) -> str:
     return "signals-" + hashlib.sha256(f"{sha}:{kind}:{version}".encode()).hexdigest()[:16]
 
 
+def _identity(path: Path, sha: str) -> str:
+    """The live edit trusts a stored digest without reading the file, like its preview does since a replacement can keep
+    the name, size and modification time. Tie the digest to the file actually there, so a replacement decodes again."""
+    return sha + ":" + ",".join(map(str, file_stamp(path)))
+
+
 def cached_loud_peaks(
     root: Path, src: SourceTrack, start_s: float, end_s: float, limit: int = 3, *, tracks: tuple[SourceTrack, ...] = ()
 ) -> list[dict[str, object]]:
@@ -83,8 +89,8 @@ def cached_loud_peaks(
     for track in [*candidates, src]:
         if not track.sha256:
             continue
-        file = root / ".ve/cache" / (_signal_key(track.sha256, "audio") + ".json")
         try:
+            file = root / ".ve/cache" / (_signal_key(_identity(root / track.media, track.sha256), "audio") + ".json")
             values = msgspec.json.decode(file.read_bytes(), type=list[float])
         except (OSError, msgspec.DecodeError):
             continue
@@ -115,7 +121,7 @@ def _curve(
     if not path.is_file():
         return None
     try:
-        sha = src.sha256 or cache.file_fingerprint(path)
+        sha = _identity(path, src.sha256) if src.sha256 else cache.file_fingerprint(path)
         key = _signal_key(sha, kind, tile)
         file = cache.root / f"{key}.json"
         try:
