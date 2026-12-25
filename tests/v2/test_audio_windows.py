@@ -296,3 +296,39 @@ def test_no_edge_falls_inside_a_span_with_effects(take, tmp_path, monkeypatch, s
     assert held and len(edges) > 2
     assert not [e for e in edges[1:-1] for lo, hi in held if lo < e < hi]
     compare(doc, tmp_path, monkeypatch, spans=spans)
+
+
+@pytest.mark.parametrize("codec", ["pcm_s24le", "pcm_s32le", "flac", "pcm_f32le", "aac"])
+def test_any_source_format_matches_one_graph(take, tmp_path, monkeypatch, codec):
+    # A gain off the 16-bit grid fills the extra bits, so a change in mixing precision shows in the output.
+    for name in ("mic", "sys"):
+        path = tmp_path / f"{name}-{codec}.{'m4a' if codec == 'aac' else 'flac' if codec == 'flac' else 'wav'}"
+        extra = ["-sample_fmt", "s32"] if codec == "flac" else []
+        media.run(["ffmpeg", "-v", "error", "-i", tmp_path / f"{name}.wav", "-af", "volume=0.7731", "-c:a", codec, *extra, path])
+        take = replace(take, sources={**take.sources, name: replace(take.sources[name], path=str(path))})
+    runs = recorded(monkeypatch)
+    compare(take, tmp_path, monkeypatch)
+    # Only the windowed render streams, so this proves the comparison was not one graph against itself.
+    assert len(windows(runs)) > 2
+
+
+def test_a_video_render_reads_the_streamed_mix(take, tmp_path, monkeypatch):
+    # A preview of part of the program encodes the picture in the same FFmpeg that reads the windows.
+    video = tmp_path / "screen.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=24", "-g", "300", "-pix_fmt", "yuv420p", video])
+    take = replace(
+        take,
+        sources={**take.sources, "screen": replace(take.sources["screen"], path=str(video), fps_num=30, frames=720, width=128, height=72)},
+    )
+    t = compile_timeline(take, {})
+    runs = recorded(monkeypatch)
+    sound = []
+    for limit in (10**6, 4):
+        monkeypatch.setattr(renderer, "MIX_SPANS", limit)
+        out = renderer.render(t, tmp_path / f"{limit}.mp4", backend="ffmpeg", start=3, end=t.frames - 2, project_dir=tmp_path)
+        # Every channel as stored, so a difference in one channel cannot cancel out in a downmix.
+        pcm = media.run(["ffmpeg", "-v", "error", "-i", out, "-map", "0:a", "-f", "f32le", "-"]).stdout
+        sound.append(np.frombuffer(pcm, "<f4").reshape(-1, 2))
+    assert len(windows(runs)) > 2 and any("pipe:0" in argv and argv[-1].endswith(".mp4") for argv, _ in runs)
+    assert sound[0][:, 0].any() and sound[0][:, 1].any() and not np.array_equal(sound[0][:, 0], sound[0][:, 1])
+    assert np.array_equal(*sound)
