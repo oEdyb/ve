@@ -807,11 +807,50 @@ def apply_ops(
     return updated, changes
 
 
+def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
+    """Filter each lane once for bulk removals, including undo by author."""
+    if len(ops) < 2 or not all(op.name == "remove" and op.args for op in ops):
+        return None
+    keys = {op.args[0] for op in ops}
+    # Leave repeated requests, non-track targets and ambiguous IDs to ordered replay.
+    if len(keys) != len(ops) or any("section:" + s.name in keys for s in doc.sections) or any(b.id in keys for b in doc.beats):
+        return None
+    found: set[str] = set()
+    lanes: dict[str, tuple[Op, ...]] = {}
+    for field in set(FIELDS.values()):
+        items: tuple[Op, ...] = getattr(doc.tracks, field)
+        kept: list[Op] = []
+        for item in items:
+            if item.id not in keys:
+                kept.append(item)
+            elif item.id in found:
+                return None
+            else:
+                found.add(item.id)
+        if len(kept) != len(items):
+            lanes[field] = tuple(kept)
+    if found != keys:
+        return None
+    return replace(doc, tracks=replace(doc.tracks, **lanes))
+
+
 def apply_batch(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
 ) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
+    current = _remove_tracks(doc, ops)
+    if current is None:
+        current, changes, recorded = _apply_ordered(doc, ops, namespace, words)
+    else:
+        changes, recorded = ["remove"] * len(ops), tuple(ops)
+    if current == doc:
+        return doc, [], recorded
+    return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes, recorded
+
+
+def _apply_ordered(
+    current: ProjectDoc, ops: Sequence[Op], namespace: str, words: dict[str, list[WordTiming]] | None
+) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
     recorded: list[Op] = []
-    current = doc
     changes: list[str] = []
     unaccepted: Unaccepted | None = None
     for op in ops:
@@ -825,9 +864,7 @@ def apply_batch(
         if updated != current:
             changes.append(op.name)
         current = updated
-    if current == doc:
-        return doc, [], tuple(recorded)
-    return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes, tuple(recorded)
+    return current, changes, tuple(recorded)
 
 
 def versioned(doc: ProjectDoc, version: str | None) -> ProjectDoc:

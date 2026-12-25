@@ -6,7 +6,7 @@ import msgspec
 import pytest
 
 from vedit.v2 import cli, play
-from vedit.v2.core.ops import apply_ops, parse_op
+from vedit.v2.core.ops import apply_batch, apply_ops, parse_op
 from vedit.v2.core.schema import AssetItem, CommitInfo, CutItem, Op, ProjectDoc, SourceTrack
 from vedit.v2.store import load, save
 from vedit.v2.tools.registry import Result, ToolSpec
@@ -57,6 +57,20 @@ def test_provenance(ve, tmp_path, monkeypatch):
     ve("undo", "--by", "b", "--to", 2, error="REFUSED")
     for name in ("", "bad name", "a/b"):
         ve("do", "drop k1", "--by", name, error="REFUSED")
+
+
+def test_bulk_remove(ve, tmp_path):
+    ve("do", "text k1 first", "text k1 second", "zoom k2 2", "text k2 third")
+    before = load(tmp_path)
+    for target in ("t1", "t99"):
+        assert ve("do", "remove t1", f"remove {target}", error="REFUSED") == "Unknown track item"
+
+    ops = (parse_op("remove z1"), parse_op("remove t2"))
+    updated, changes, recorded = apply_batch(before, ops)
+    assert recorded == ops and changes == ["remove", "remove"]
+    assert updated.rev == before.rev + 1 and updated.counters == before.counters
+    assert updated.tracks.zooms == ()
+    assert updated.tracks.texts == (before.tracks.texts[0], before.tracks.texts[2])
 
 
 def test_scope(ve):
