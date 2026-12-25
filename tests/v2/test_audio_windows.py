@@ -306,7 +306,10 @@ def test_any_source_format_matches_one_graph(take, tmp_path, monkeypatch, codec)
         extra = ["-sample_fmt", "s32"] if codec == "flac" else []
         media.run(["ffmpeg", "-v", "error", "-i", tmp_path / f"{name}.wav", "-af", "volume=0.7731", "-c:a", codec, *extra, path])
         take = replace(take, sources={**take.sources, name: replace(take.sources[name], path=str(path))})
+    runs = recorded(monkeypatch)
     compare(take, tmp_path, monkeypatch)
+    # Only the windowed render streams, so this proves the comparison was not one graph against itself.
+    assert len(windows(runs)) > 2
 
 
 def test_a_video_render_reads_the_streamed_mix(take, tmp_path, monkeypatch):
@@ -323,6 +326,9 @@ def test_a_video_render_reads_the_streamed_mix(take, tmp_path, monkeypatch):
     for limit in (10**6, 4):
         monkeypatch.setattr(renderer, "MIX_SPANS", limit)
         out = renderer.render(t, tmp_path / f"{limit}.mp4", backend="ffmpeg", start=3, end=t.frames - 2, project_dir=tmp_path)
-        sound.append(media.decode_mono(out))
+        # Every channel as stored, so a difference in one channel cannot cancel out in a downmix.
+        pcm = media.run(["ffmpeg", "-v", "error", "-i", out, "-map", "0:a", "-f", "f32le", "-"]).stdout
+        sound.append(np.frombuffer(pcm, "<f4").reshape(-1, 2))
     assert len(windows(runs)) > 2 and any("pipe:0" in argv and argv[-1].endswith(".mp4") for argv, _ in runs)
-    assert sound[0].any() and np.array_equal(*sound)
+    assert sound[0][:, 0].any() and sound[0][:, 1].any() and not np.array_equal(sound[0][:, 0], sound[0][:, 1])
+    assert np.array_equal(*sound)
