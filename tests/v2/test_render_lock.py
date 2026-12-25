@@ -396,3 +396,30 @@ def test_killed_render_leaves_no_lock(ve, project, sig):
     assert not (project / ".ve/last_render.json").exists()
     assert ve("do", "drop k2")["rev"] == 4
     assert ve(*RENDER)["rev"] == 4 and ve("check", "--final")["data"]["render_verified"]
+
+
+def test_input_replaced_after_render_fails_final(ve, project):
+    Image.new("RGB", (32, 18), "red").save(project / "logo.png")
+    ve("do", "place k1 logo.png")
+    ve(*RENDER)
+    assert ve("check", "--final")["data"]["render_verified"]
+    # Same revision and output, different picture behind it. Size and modification time are kept.
+    stat = (project / "logo.png").stat()
+    Image.new("RGB", (32, 18), (200, 0, 0)).save(project / "logo.png")
+    assert (project / "logo.png").stat().st_size == stat.st_size
+    os.utime(project / "logo.png", ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+    ve(*RENDER)
+    assert ve("check", "--final")["data"]["render_verified"]
+    media.run(["ffmpeg", "-v", "error", "-y", "-i", "a.mp4", "-vf", "negate", "-c:a", "copy", "b.mp4"])
+    (project / "b.mp4").replace(project / "a.mp4")
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
+def test_receipt_without_inputs_still_passes(ve, project):
+    ve(*RENDER)
+    receipt = project / ".ve/last_render.json"
+    record = json.loads(receipt.read_bytes())
+    assert record.pop("inputs")
+    receipt.write_text(json.dumps(record))
+    assert ve("check", "--final")["data"]["render_verified"]

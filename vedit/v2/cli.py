@@ -274,6 +274,18 @@ def dispatch(args: Namespace) -> dict[str, object]:
         return execute(args, root, editing.close)
 
 
+def _inputs_unchanged(record: dict[str, object], t: CompiledTimeline) -> bool:
+    """The same revision can read replaced media. Receipts from before the inputs field cannot tell."""
+    if "inputs" not in record:
+        return True
+    from .render import input_stamps
+
+    stored = record["inputs"]
+    current = input_stamps(t)
+    # JSON stores each stamp as a list.
+    return isinstance(stored, dict) and stored == {name: stamp and list(stamp) for name, stamp in current.items()}
+
+
 def _select_comment(root: Path, args: Namespace, cid: str) -> Comment:
     c = find_comment(comments.load_book(root), cid, deleted=args.verb == "show")
     if args.alt_explicit and args.alt != c.alt:
@@ -459,6 +471,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                 or record.get("alt") != args.alt
                 or not path.is_file()
                 or (record.get("size"), record.get("mtime_ns")) != _stamp(path)
+                or not _inputs_unchanged(record, t)
             ):
                 raise HardCheck("Stale or missing render", "ve render --final")
             try:
@@ -545,7 +558,16 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         elif verb == "render":
             atomic(
                 root / ".ve/last_render.json",
-                dict(rev=doc.rev, path=str(out.resolve()), alt=args.alt, proxy=args.proxy, size=size, mtime_ns=mtime_ns),
+                dict(
+                    rev=doc.rev,
+                    path=str(out.resolve()),
+                    alt=args.alt,
+                    proxy=args.proxy,
+                    size=size,
+                    mtime_ns=mtime_ns,
+                    # What the render read, checked before it was published. Edits may have changed a file since.
+                    inputs=inputs,
+                ),
             )
     return success(doc, result, args.alt, compiled=t)
 
