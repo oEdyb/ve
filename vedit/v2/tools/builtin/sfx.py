@@ -23,7 +23,11 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     query = params.get("query", params.get("job", "")).lower().split()
     found: list[Path] = []
     for path in sorted(root.rglob("*")):
-        if path.name.startswith(".") or path.suffix.lower() not in (".wav", ".mp3") or not all(q in str(path.relative_to(root)).lower() for q in query):
+        if (
+            path.name.startswith(".")
+            or path.suffix.lower() not in (".wav", ".mp3")
+            or not all(q in str(path.relative_to(root)).lower() for q in query)
+        ):
             continue
         found.append(path)
         if len(found) >= int(limit):
