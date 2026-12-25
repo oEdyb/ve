@@ -1,7 +1,7 @@
 """Offline screen evidence on the take clock."""
 
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 import msgspec
@@ -145,6 +145,18 @@ def extract(src: SourceTrack, event: IndexEvent, folder: Path) -> Path | None:
     return out
 
 
+def _contained(event: IndexEvent, windows: list[Interval]) -> bool:
+    # Allowed windows are sorted and disjoint, including after hidden spans are removed.
+    pos = bisect_right(windows, (event.start, math.inf))
+    return bool(pos and event.end <= windows[pos - 1][1])
+
+
+def _overlaps(event: IndexEvent, spans: list[Interval]) -> bool:
+    # Merged spans have increasing ends. Touching edges do not overlap.
+    pos = bisect_left(spans, (event.end,))
+    return bool(pos and spans[pos - 1][1] > event.start)
+
+
 def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allowed: list[Interval]) -> list[IndexEvent]:
     if not old:
         return []
@@ -153,17 +165,7 @@ def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allow
         by_kind.setdefault(event.kind, []).append((event.start, event.end))
     coverage = {kind: merge(spans) for kind, spans in by_kind.items()}
 
-    result: list[IndexEvent] = []
-    for event in old:
-        if not any(a <= event.start and event.end <= b for a, b in allowed):
-            continue
-        spans = coverage.get(event.kind, [])
-        # Disjoint intervals have increasing ends. Only the last start before
-        # this event's end can matter, and touching edges do not overlap.
-        pos = bisect_left(spans, (event.end,))
-        if not pos or spans[pos - 1][1] <= event.start:
-            result.append(event)
-    return result
+    return [event for event in old if _contained(event, allowed) and not _overlaps(event, coverage.get(event.kind, []))]
 
 
 def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
@@ -190,11 +192,15 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             continue
         restricted = [r for x in ctx.doc.sections for r in x.sources if r.roles and same_take(ctx.compiled, r.source, src.id)]
         if external:
+            # Merge only identical permissions. Every overlapping group must allow the event.
+            groups: dict[tuple[str, ...], list[Interval]] = {}
+            for r in restricted:
+                groups.setdefault(r.roles, []).append((r.start_s, r.end_s))
+            restrictions = [(roles, merge(spans)) for roles, spans in groups.items()]
             fresh = [
                 e
                 for e in imported(ctx.root / external, src)
-                if any(a <= e.start and e.end <= b for a, b in allowed)
-                and all(allowed_event(e, r.roles) for r in restricted if e.start < r.end_s and e.end > r.start_s)
+                if _contained(e, allowed) and all(allowed_event(e, roles) for roles, spans in restrictions if _overlaps(e, spans))
             ]
         else:
             speech = words.get(src.id, []) if all("microphone" in r.roles for r in restricted) else []

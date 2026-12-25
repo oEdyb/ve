@@ -315,3 +315,36 @@ def test_analysis_refresh_does_not_compare_every_pair():
     fresh = [IndexEvent(Start(i), i + 0.25, "scene") for i in reversed(range(n))]
     assert preserved_events(old, fresh, [(0, n)]) == list(old)
     assert comparisons < 4 * n * n.bit_length()
+
+
+def test_import_checks_overlapping_roles_without_rescanning_every_span(tmp_path):
+    import msgspec
+
+    from vedit.v2.core.index import IndexEvent
+    from vedit.v2.core.schema import ReviewSpan, Section
+    from vedit.v2.tools.builtin.analyze import run
+    from vedit.v2.tools.registry import ToolCtx
+
+    comparisons = 0
+
+    class End(float):
+        def __gt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    n = 512
+    src = SourceTrack("c0", "screen", "unused", sha256="abc", width=640, height=360, duration_s=n)
+    both = ("screen", "microphone")
+    spans = tuple(ReviewSpan("c0", i, End(i + 0.5), ("screen",)) for i in reversed(range(n)))
+    section = Section("open", sources=(*spans, ReviewSpan("c0", 0, n, both)))
+    doc = ProjectDoc(sources={"c0": src}, sections=(section,))
+    ctx = ToolCtx(tmp_path, False, doc, compile_timeline(doc, {}))
+    # Touching either edge is safe. Crossing into a screen-only span blocks mixed evidence.
+    safe = [IndexEvent(i + 0.5, i + 1, "motion", roles=both) for i in range(n)]
+    blocked = IndexEvent(0.75, 1.25, "motion", roles=both)
+    screen = IndexEvent(0, 1, "scene", roles=("screen",))
+    (tmp_path / "events").write_bytes(msgspec.json.encode([blocked, *reversed(safe), screen]))
+    result = run(ctx, {"from_json": "events", "frames": "false"})
+    assert read_index(Path(result.artifacts["c0"])).events == (screen, *safe)
+    assert comparisons < 4 * n * n.bit_length()
