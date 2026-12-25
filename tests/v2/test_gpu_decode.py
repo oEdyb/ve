@@ -45,6 +45,33 @@ def _spy(monkeypatch) -> list[bool]:
     return decoded
 
 
+def _attempts(monkeypatch, tmp_path) -> list[tuple[bool, Path | None]]:
+    """Encode chunks with libx264 in place of NVENC, so the GPU-first path runs with NVDEC alone.
+
+    Records each chunk run: whether it decoded on the GPU and, if FFmpeg succeeded, a copy of its output from before any retry.
+    libx264 encodes the same frames to the same bytes, so equal copies mean equal pictures.
+    """
+    run = media.run
+    attempts: list[tuple[bool, Path | None]] = []
+
+    def cpu_encoder(args, **kwargs):
+        if "-an" not in args:
+            return run(args, **kwargs)
+        args = list(args)
+        if "-cq" in args:
+            args[args.index("-c:v") + 1] = "libx264"
+            args[args.index("-cq")] = "-crf"
+            args[args.index("p2")] = "veryfast"
+        done = run(args, **kwargs)
+        copy = tmp_path / f"attempt-{len(attempts)}.mp4"
+        copy.write_bytes(Path(args[-1]).read_bytes())
+        attempts.append(("-hwaccel" in args, copy))
+        return done
+
+    monkeypatch.setattr(media, "run", cpu_encoder)
+    return attempts
+
+
 @pytest.mark.skipif(not Path("/dev/nvidia0").exists() or not prober._cuda(), reason="needs NVDEC")
 @pytest.mark.parametrize(
     ("codec", "pix_fmt", "on_gpu"),
@@ -65,7 +92,7 @@ def test_gpu_decode_gives_the_same_frames(tmp_path, monkeypatch, codec, pix_fmt,
 
 @pytest.mark.skipif(not Path("/dev/nvidia0").exists() or not prober._cuda(), reason="needs NVDEC")
 @pytest.mark.parametrize("later", ["yuv420p10le", "yuv444p"])
-def test_gpu_decode_follows_a_format_change_like_the_cpu(tmp_path, later):
+def test_gpu_decode_follows_a_format_change_like_the_cpu(tmp_path, monkeypatch, later):
     # Joined recordings can switch picture format partway. The CPU filters convert the new frames where they scale them.
     parts = []
     for i, (pattern, pix_fmt) in enumerate((("testsrc2", "yuv420p"), ("smptehdbars", later))):
@@ -83,12 +110,17 @@ def test_gpu_decode_follows_a_format_change_like_the_cpu(tmp_path, later):
         cuts=(CutItem("k1", "c0", "f30", "f90"),),
     )
     t = compile_timeline(doc, {})
-    hashes = []
-    for nvdec in (False, True):
-        out = tmp_path / f"{nvdec}.mp4"
-        renderer._encode(t, out, 0, t.frames, True, "libx264", chunk=True, nvdec=nvdec)
-        hashes.append(hashlib.sha256(out.read_bytes()).hexdigest())
-    assert hashes[0] == hashes[1]
+    attempts = _attempts(monkeypatch, tmp_path)
+    cpu, out = tmp_path / "cpu.mp4", tmp_path / "out.mp4"
+    renderer._encode(t, cpu, 0, t.frames, True, "h264_nvenc", chunk=True)
+    renderer._span(t, out, 0, t.frames, True, "h264_nvenc", chunk=True)
+    (_, reference), (on_gpu, first), *retry = attempts
+    assert on_gpu
+    # The GPU run itself gives the CPU's pictures: its frames reach the filters as decoded.
+    assert first.read_bytes() == reference.read_bytes()
+    # FFmpeg also reports the join's missing references, so the chunk is then decoded again on the CPU.
+    assert [hw for hw, _ in retry] == [False]
+    assert out.read_bytes() == cpu.read_bytes()
 
 
 def test_gpu_decode_failure_retries_on_cpu_with_same_encoder(tmp_path, monkeypatch):
@@ -234,8 +266,8 @@ def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
         assert "-hwaccel" in attempts[0]
 
 
-def test_gpu_decode_fix_drops_old_nvenc_chunks_and_previews_only(monkeypatch):
-    # Keys from before GPU-decoded frames went into the filters unconverted, for a fixed timeline.
+def test_gpu_decode_fixes_drop_old_nvenc_chunks_and_previews_only(monkeypatch):
+    # Keys for a fixed timeline from before each GPU decode fix: unconverted frames, then CPU decoding of reported damage.
     monkeypatch.setattr(renderer, "_stamp", lambda path: (1, 2))
     doc = ProjectDoc(
         canvas=Canvas(320, 180),
@@ -245,5 +277,33 @@ def test_gpu_decode_fix_drops_old_nvenc_chunks_and_previews_only(monkeypatch):
     t = compile_timeline(doc, {})
     key = lambda encoder: renderer._chunk_key(t, t.shots[0], True, "h264", encoder)  # noqa: E731
     assert key("libx264") == "edba5efcb7ba9c3586f8e009a8fd719dd44a91af8ca5673efdc96c4279453cee"
-    assert key("h264_nvenc") != "ada279b0307fa256ff7703a37d8294852220a90459fee1f93226900bc33192ca"
-    assert play_cache.render_key(doc) != "f0a9ad68ef39"
+    assert key("h264_nvenc") not in (
+        "ada279b0307fa256ff7703a37d8294852220a90459fee1f93226900bc33192ca",
+        "e162a85412782d3e96adfca7eed9041538e412d400da2fabc36bd65564effedc",
+    )
+    assert play_cache.render_key(doc) not in ("f0a9ad68ef39", "5492b285c238")
+
+
+@pytest.mark.skipif(not Path("/dev/nvidia0").exists() or not prober._cuda(), reason="needs NVDEC")
+def test_damage_ffmpeg_reports_is_decoded_on_the_cpu(tmp_path, monkeypatch):
+    # A zeroed run, as from a bad sector. The CPU conceals the broken picture differently from NVDEC.
+    clean = _source(tmp_path / "clean.mp4", "h264", "yuv420p")
+    path = tmp_path / "damaged.mkv"
+    media.run(["ffmpeg", "-v", "error", "-i", clean, "-c", "copy", path])
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2 : len(data) // 2 + 8000] = bytes(8000)
+    path.write_bytes(data)
+    doc = ProjectDoc(
+        canvas=Canvas(320, 180),
+        sources={"c0": SourceTrack("c0", "screen", str(path), width=320, height=180, duration_s=3)},
+        cuts=(CutItem("k1", "c0", "f0", "f90"),),
+    )
+    t = compile_timeline(doc, {})
+    attempts = _attempts(monkeypatch, tmp_path)
+    cpu, out = tmp_path / "cpu.mp4", tmp_path / "out.mp4"
+    renderer._encode(t, cpu, 0, t.frames, True, "h264_nvenc", chunk=True)
+    renderer._span(t, out, 0, t.frames, True, "h264_nvenc", chunk=True)
+    assert [hw for hw, _ in attempts] == [False, True, False]
+    # The GPU run's pictures differ, so only the retry on the CPU gives today's chunk.
+    assert attempts[1][1].read_bytes() != cpu.read_bytes()
+    assert out.read_bytes() == cpu.read_bytes()

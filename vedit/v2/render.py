@@ -707,7 +707,10 @@ def _encode(
                     raise _DecodeFailed("Insufficient GPU memory for all decoder inputs")
             try:
                 with _streamed(windows) as stdin:
-                    media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
+                    done = media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
+                # FFmpeg reported a damaged or broken stream. NVDEC conceals damage differently from the CPU decoder.
+                if "-hwaccel" in args and done.stderr.strip():
+                    raise media.ToolFailed(done.stderr.decode(errors="replace")[-1200:])
                 if chunk:
                     video = next(v for v in probe(tmp).streams if v.codec_type == "video")
                     if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
@@ -727,8 +730,9 @@ def _encode(
 
 
 CHUNK_VERSION = 6
-# NVENC chunks before this could carry GPU-decoded frames converted at the wrong place. CPU chunk keys stay as they were.
-NVENC_VERSION = 1
+# NVENC chunks from before a version could hold GPU-decoded pictures that differ from the CPU's: converted at the wrong place
+# (1), or concealing damage FFmpeg reported (2). CPU chunk keys stay as they were.
+NVENC_VERSION = 2
 
 
 def _opened(name: str | Path) -> Path:
