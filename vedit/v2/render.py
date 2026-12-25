@@ -1,6 +1,7 @@
 import hashlib
 import math
 import os
+import shutil
 import struct
 import threading
 import time
@@ -769,11 +770,23 @@ def _even_ticks(path: Path, rate: Fraction) -> int:
 
 def _grid_rule() -> str:
     """Name the code and FFprobe that judged a frame grid, so an answer is measured again when the rule may have changed."""
-    return hashlib.sha256(msgspec.json.encode((CODE, _ffprobe()))).hexdigest()
+    program = _executable("ffprobe")
+    return hashlib.sha256(msgspec.json.encode((CODE, program, _ffprobe(program)))).hexdigest()
 
 
-@lru_cache(maxsize=1)
-def _ffprobe() -> bytes:
+def _executable(name: str) -> tuple[object, ...]:
+    """The program a command name runs now. A replaced or relinked binary gives a new identity."""
+    found = shutil.which(name)
+    if not found:
+        return (name,)
+    path = Path(found).resolve()
+    s = path.stat()
+    return str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _ffprobe(identity: tuple[object, ...]) -> bytes:
+    """FFprobe's version text, asked again whenever its executable changes."""
     return media.run(["ffprobe", "-version"], nice=True).stdout
 
 

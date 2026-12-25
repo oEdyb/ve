@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -296,6 +298,46 @@ def test_remembered_frame_grid_is_measured_again_by_new_code(tmp_path, monkeypat
             assert len(renderer._pieces(t, t.shots[0], cache)) == 2
         monkeypatch.setattr(renderer, "CODE", [*renderer.CODE, ("newer.py", 1, 1)])
         assert renderer._pieces(t, t.shots[0], cache) == [(0, 175)]
+    finally:
+        cache.db.close()
+
+
+def test_replacing_ffprobe_in_a_running_process_measures_the_grid_again(tmp_path, monkeypatch):
+    real = shutil.which("ffprobe")
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+
+    def install(version):
+        # Write a new file and rename it over the old one, as a package update does.
+        script = folder / "ffprobe.new"
+        script.write_text(f'#!/bin/sh\n[ "$1" = -version ] && echo "{version}" && exit 0\nexec {real} "$@"\n')
+        script.chmod(0o755)
+        script.replace(folder / "ffprobe")
+
+    path = tmp_path / "source.mp4"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=5:d=35", "-c:v", "libx264", path])
+    src = SourceTrack("c0", "screen", str(path), width=128, height=72, duration_s=35, fps_num=5, fps_den=1)
+    doc = ProjectDoc(canvas=Canvas(128, 72, 5), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "35s"),))
+    t = compile_timeline(doc, {})
+    measured = []
+
+    def count(path, rate):
+        measured.append(path)
+        return 10240
+
+    monkeypatch.setattr(renderer, "_even_ticks", count)
+    cache = Cache(tmp_path)
+    try:
+        install("ffprobe 1")
+        for _ in range(2):
+            assert renderer._pieces(t, t.shots[0], cache) == [(0, 150), (150, 175)]
+        assert len(measured) == 1
+        # Same version text, new program: still measured again.
+        for version in ("ffprobe 1", "ffprobe 2"):
+            install(version)
+            renderer._pieces(t, t.shots[0], cache)
+        assert len(measured) == 3
     finally:
         cache.db.close()
 
