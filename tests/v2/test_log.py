@@ -280,7 +280,8 @@ def test_stage_log_checks_changed_headers_past_page(ve, tmp_path):
         store.history(tmp_path, limit=1, cache=cache)
 
 
-def test_stage_log_does_not_cache_a_different_history_under_scanned_stamps(ve, tmp_path, monkeypatch):
+@pytest.mark.parametrize("warm", [None, {"before": 2}, {"limit": 1}], ids=["cold", "cached-tail", "cached-head"])
+def test_stage_log_does_not_mix_histories_after_restore(ve, tmp_path, monkeypatch, warm):
     ve("init", "a")
     ve("do", "text k1 hi")
     folder = tmp_path / ".ve/history"
@@ -295,14 +296,18 @@ def test_stage_log_does_not_cache_a_different_history_under_scanned_stamps(ve, t
 
     def swap_after_scan(*args):
         result = scan(*args)
-        folder.rename(backup)
-        replacement.rename(folder)
+        if replacement.exists():
+            folder.rename(backup)
+            replacement.rename(folder)
         return result
 
     cache = store.HistoryCache()
+    if warm:
+        store.history(tmp_path, cache=cache, **warm)
     with monkeypatch.context() as patch:
         patch.setattr(store, "_history_files", swap_after_scan)
-        store.history(tmp_path, cache=cache)
+        page = store.history(tmp_path, cache=cache)
+    assert [entry.get("msg", "") for entry in page["entries"]] == ["temporary", "temporary"]
     folder.rename(replacement)
     backup.rename(folder)
     restored = store.history(tmp_path, cache=cache)

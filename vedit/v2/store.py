@@ -67,6 +67,10 @@ def head_header(root: Path) -> _Header:
     return msgspec.json.decode(path.read_bytes(), type=_Header)
 
 
+class _HistoryChanged(Exception):
+    """The scanned identities cannot be used for this page."""
+
+
 class HistoryCache:
     """Last stage page plus stamps for validated headers beyond it."""
 
@@ -121,7 +125,6 @@ def history(
     revs, stamps = _history_files(folder, head.rev, cache is not None)
 
     def read(rev: int) -> bytes:
-        nonlocal cache
         with (folder / f"r{rev}.json").open("rb") as file:
             data = file.read()
             # A restore can swap directories between the scan and open. Never publish
@@ -129,11 +132,10 @@ def history(
             if cache:
                 try:
                     actual = _stamp(rev, os.fstat(file.fileno()))
-                except OSError:
-                    cache = None
-                else:
-                    if actual != stamps.get(rev):
-                        cache = None
+                except OSError as exc:
+                    raise _HistoryChanged from exc
+                if actual != stamps.get(rev):
+                    raise _HistoryChanged
             return data
 
     entries: list[dict[str, object]] = []
@@ -181,6 +183,10 @@ def history(
                 entry["changes"] = diff_docs(previous, current, info.alt if info else None)
             if key:
                 fresh[key] = entry if total < limit else None
+        except _HistoryChanged:
+            # Earlier hits may already belong to the old directory. Start over
+            # without a cache, so even repeated restores cannot trigger a loop.
+            return history(root, limit, before, by, alt)
         except (OSError, ValueError, KeyError, IndexError):
             entry.update(error=f"Cannot compare history r{rev}", fix="ve show status")
         total += 1
