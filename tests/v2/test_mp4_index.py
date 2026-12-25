@@ -1,5 +1,6 @@
 import random
 import struct
+import tracemalloc
 
 import pytest
 
@@ -7,7 +8,7 @@ from vedit import media
 from vedit.v2 import probe
 from vedit.v2.cache import Cache
 from vedit.v2.core.schema import Refused
-from vedit.v2.mp4_index import indexed_grid
+from vedit.v2.mp4_index import MAX_SAMPLES, indexed_grid
 
 X264 = ("-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "12")
 FRAGMENTED = ("-movflags", "frag_keyframe+empty_moov+default_base_moof")
@@ -181,6 +182,81 @@ def test_truncated_files_behave_as_before(tmp_path, clip, flags):
             probe.track(cache, cut, "c0", "camera")
 
 
+def swapped(data, kind, *replacements, n=0):
+    """Replace a whole box and grow or shrink the boxes around it. Media offsets are left alone."""
+    start, stop = find(data, kind, n)
+    new, out = b"".join(replacements), bytearray(data)
+    for _, a, b in boxes(data):
+        if a < start and b >= stop:
+            struct.pack_into(">I", out, a, b - a + len(new) - (stop - start))
+    return bytes(out[:start] + new + out[stop:])
+
+
+def box(kind, *values):
+    body = b"".join(values)
+    return struct.pack(">I4s", len(body) + 8, kind) + body
+
+
+def peak_memory(path, v):
+    tracemalloc.start()
+    try:
+        return indexed(path, v), tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("offset", [2**63 - 10, 2**63, 2**64 - 1])
+def test_chunk_offset_near_the_integer_limit(tmp_path, clip, offset):
+    data, path = clip.read_bytes(), tmp_path / "offset.mp4"
+    a, b = find(data, b"stco")
+    offsets = [*struct.unpack(f">{(b - a - 16) // 4}I", data[a + 16 : b])[:-1], offset]
+    path.write_bytes(swapped(data, b"stco", box(b"co64", struct.pack(f">II{len(offsets)}Q", 0, len(offsets), *offsets))))
+    assert indexed(path) is None
+    if offset < 2**63:  # FFmpeg reads the larger ones as negative and carries on, so its own scan decides
+        with pytest.raises(Refused):
+            probe.grid(path, video(path))
+
+
+@pytest.fixture
+def fragment(tmp_path, clip):
+    """A fragmented file whose last video run is replaced by runs of one-byte samples, given as (count, offset in mdat)."""
+    good = tmp_path / "good.mp4"
+    ffmpeg("-i", clip, "-an", "-c", "copy", *FRAGMENTED, good)
+
+    def build(*runs):
+        data = good.read_bytes()
+        data = patched(data, b"tfhd", 20, 1, -1)
+        moof = find(data, b"moof", -1)
+        grown = moof[1] - moof[0] + 20 * len(runs) - (find(data, b"trun", -1)[1] - find(data, b"trun", -1)[0])
+        truns = [box(b"trun", struct.pack(">III", 1, count, grown + 8 + at)) for count, at in runs]
+        path = tmp_path / "runs.mp4"
+        path.write_bytes(swapped(data, b"trun", *truns, n=-1))
+        return path, video(good)
+
+    return build
+
+
+def test_runs_may_not_share_media_bytes(fragment):
+    path, v = fragment((100, 0), (100, 100))
+    assert indexed(path, v) == probe.grid(path, v) == (48 + 200, True)
+    for runs in ([(100, 0), (100, 99)], [(100, 100), (100, 50)], [(200, 0)] * 1000, [(1, 0)] * 1025):
+        path, _ = fragment(*runs)
+        answer, peak = peak_memory(path, v)
+        assert answer is None
+        assert peak < 2 << 20
+
+
+def test_sample_budget_is_checked_before_expanding(fragment):
+    path, v = fragment((MAX_SAMPLES, 0))
+    data = path.read_bytes()
+    with path.open("wb") as f:
+        f.write(patched(data, b"mdat", 0, 4 * MAX_SAMPLES, -1))
+        f.truncate(find(data, b"mdat", -1)[0] + 4 * MAX_SAMPLES)
+    answer, peak = peak_memory(path, v)
+    assert answer is None
+    assert peak < 2 << 20
+
+
 def test_long_file_with_a_wide_edit_list(tmp_path, clip):
     # Past 380 s, FFmpeg's fine movie timescale no longer fits 32 bits and it writes the version 1 boxes.
     path = tmp_path / "long.mp4"
@@ -210,8 +286,14 @@ def test_random_damage_never_changes_an_answer(tmp_path, clip):
             damaged = bytearray(data)
             a, b = rng.choice(leaves)
             damaged[rng.randrange(a, min(b, a + 64))] ^= 1 << rng.randrange(8)
+            if rng.random() < 0.3:
+                at = a + 8 + 4 * rng.randrange((b - a - 8) // 4) if b - a >= 12 else a
+                value = rng.choice([2**31, 2**32, 2**63, 2**64 - 1]) + rng.randrange(-10, 1)
+                wide = value >= 2**32
+                struct.pack_into(">Q" if wide else ">I", damaged, at, min(value, 2**64 - 1 if wide else 2**32 - 1))
             path.write_bytes(damaged)
-            answer = indexed(path, v)
+            answer, peak = peak_memory(path, v)
+            assert peak < 4 << 20
             if answer and answers < 16:
                 answers += 1
                 try:
