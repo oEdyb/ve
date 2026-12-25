@@ -190,7 +190,7 @@ def analyze_timeline(
                 tile = j // TILE_BUCKETS if kind == "motion" else None
                 base = (tile or 0) * TILE_BUCKETS
                 stop = min(last, base + TILE_BUCKETS) if tile is not None else last
-                key = (src.sha256 or src.media, kind, tile)
+                key = (src.media, kind, tile)  # Two paths with one stored digest can hold different files.
                 if key not in curves:
                     curves[key] = read(cache, root, src, kind, tile)
                 values = curves[key]

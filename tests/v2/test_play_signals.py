@@ -433,3 +433,42 @@ def test_curves_follow_a_source_replaced_in_place(project, tmp_path):
     shutil.copytree(project, fresh, ignore=shutil.ignore_patterns("cache"))
     expected = stage_state(fresh)
     assert after["signals"] == expected["signals"] != before["signals"]
+
+
+def test_identical_sources_at_two_paths_keep_their_own_curves(tmp_path, monkeypatch, capsys):
+    """Two copies share a stored digest. Replace one: within a request and in the worker, each path reads its own file."""
+    monkeypatch.chdir(tmp_path)
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4"]
+        + ["-c:v", "libx264", "-shortest", "a.mp4"]
+    )
+    shutil.copyfile("a.mp4", "b.mp4")
+    monkeypatch.setattr("sys.argv", ["ve", "init", "a.mp4", "b.mp4", "--preset", "short"])
+    assert main() == 0
+    capsys.readouterr()
+    sources = json.loads((tmp_path / "ve.json").read_text())["sources"]
+    assert len({s["sha256"] for s in sources.values()}) == 1 and len(sources) == 2
+    stage_state(tmp_path)
+    media.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=4", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"]
+        + ["-t", "4", "-c:v", "libx264", "-c:a", "aac", "-shortest", "c.mp4"]
+    )
+    (tmp_path / "c.mp4").replace(tmp_path / "b.mp4")
+    # Expected: the same two files in a project that never saw them identical, so their digests differ.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    for name in ("a.mp4", "b.mp4"):
+        shutil.copyfile(tmp_path / name, fresh / name)
+    monkeypatch.chdir(fresh)
+    monkeypatch.setattr("sys.argv", ["ve", "init", "a.mp4", "b.mp4", "--preset", "short"])
+    assert main() == 0
+    capsys.readouterr()
+    monkeypatch.chdir(tmp_path)
+    expected = stage_state(fresh)["signals"]
+    assert stage_state(tmp_path)["signals"] == expected
+    for f in (tmp_path / ".ve/cache").glob("signals-*.json"):
+        f.unlink()
+    worker = signals.CurveWorker(tmp_path, threading.Event())
+    stage_state(tmp_path, curves=worker)
+    until(lambda: not worker.threads)
+    assert stage_state(tmp_path, curves=worker)["signals"] == expected
