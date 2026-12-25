@@ -31,10 +31,10 @@ from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
-from .core.scene import FALLBACK, compile_scene, klippt_unsupported
+from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
-from .layers import matte_for, picture, plate_input, screen_plate, segments, soundtrack
+from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
 from .probe import grid, probe
 from .tools.builtin.cursor_zoom import samples
@@ -89,6 +89,10 @@ def keep_sources(t: CompiledTimeline, out: Path) -> None:
         raise Refused("Would overwrite source", "ve render --out new.mp4")
 
 
+def auto_klippt(t: CompiledTimeline) -> bool:
+    return needs_klippt(t) and klippt.available() is not None and not klippt_unsupported(t)
+
+
 def render(
     t: CompiledTimeline,
     out: Path,
@@ -118,11 +122,12 @@ def render(
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
     partial_proxy = proxy and not full and project_dir is not None and not video_filter
-    if backend == "klippt" or (backend == "auto" and not partial_proxy and klippt.available()):
+    # The timeline alone decides, so a preview, its stills and the final look the same. FFmpeg keeps finished shots, ve-render keeps none.
+    if backend == "klippt" or (backend == "auto" and not partial_proxy and auto_klippt(t)):
         try:
             if video_filter or int(start) != start or int(stop) != stop:
                 raise BackendUnavailable("FFmpeg filter or subframe range", FALLBACK)
-            scene = compile_scene(t, proxy)
+            scene = compile_scene(t, proxy, layout_text=scene_text)
             kind = "still" if still else "audio" if audio_only else "video"
             interval = (int(start), int(start) + 1 if still else int(stop)) if still or start or stop != t.frames else None
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -623,7 +628,7 @@ def _span(
             tmp.unlink(missing_ok=True)
 
 
-CHUNK_VERSION = 5
+CHUNK_VERSION = 6
 
 
 def _opened(name: str | Path) -> Path:
@@ -988,6 +993,10 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+# Seconds a render waits for a chunk another process encodes, plus twice the piece's length.
+CLAIM_WAIT_S = 30.0
+
+
 def _chunks(
     t: CompiledTimeline,
     shots: tuple[Shot, ...],
@@ -1006,40 +1015,55 @@ def _chunks(
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
     pieces = [(shot, piece) for shot in shots for piece in _pieces(t, shot, cache)]
-    with listing.open("w") as stream:
-        for i, (shot, (lo, hi)) in enumerate(pieces):
-            key = _chunk_key(t, shot, proxy, codec, encoder, (lo, hi))
-            path = cache.chunk(key)
-            link = folder / f"{encoder}-{i}.mp4"
-            for attempt in range(3):
-                try:
-                    hit = cache.reusable(key, path)
-                    if not hit:
-                        cache.touch(reused)
-                        reused.clear()
-                        fresh = folder / "chunk.mp4"
-                        _span(t, fresh, lo, hi, proxy, encoder, chunk=True)
-                        # Never file a picture under the key of an input it was not made from.
-                        if input_stamps(t) != inputs:
-                            raise Refused("An input changed while rendering", "Render again")
-                        path.parent.mkdir(exist_ok=True)
-                        fresh.replace(path)
+    keys = [_chunk_key(t, shot, proxy, codec, encoder, piece) for shot, piece in pieces]
+    order = list(range(len(pieces)))
+    patient = True
+    for n, i in enumerate(order):
+        (_, (lo, hi)), key = pieces[i], keys[i]
+        path = cache.chunk(key)
+        link = folder / f"{encoder}-{i}.mp4"
+        for attempt in range(3):
+            try:
+                hit = cache.reusable(key, path)
+                if not hit:
+                    # A chunk another process (ve play beside ve render) is encoding goes last, and is then most likely ready to reuse.
+                    # A stopped or hung owner gets one bounded wait, then this render encodes alone as before.
+                    first = n < len(pieces)
+                    wait = 0 if first or not patient else CLAIM_WAIT_S + 2 * (hi - lo) * c.fps_den / c.fps_num
+                    with cache.claim(key, wait) as claimed:
+                        if not claimed and first:
+                            order.append(i)
+                            break
+                        patient = patient and claimed
+                        hit = cache.reusable(key, path)
+                        if not hit:
+                            cache.touch(reused)
+                            reused.clear()
+                            fresh = folder / "chunk.mp4"
+                            _span(t, fresh, lo, hi, proxy, encoder, chunk=True)
+                            # Never file a picture under the key of an input it was not made from.
+                            if input_stamps(t) != inputs:
+                                raise Refused("An input changed while rendering", "Render again")
+                            path.parent.mkdir(exist_ok=True)
+                            fresh.replace(path)
+                            link.hardlink_to(path)
+                            # Commit each new chunk now, so a killed render keeps it, and before the claim ends.
+                            cache.register(key, "chunk", path)
+                            rendered += 1
+                if hit:
                     # From here gc can drop the cache entry but not this render's file.
                     link.hardlink_to(path)
-                    if hit:
-                        reused.append(key)
-                    else:
-                        # Commit each new chunk now, so a killed render keeps it.
-                        cache.register(key, "chunk", path)
-                        rendered += 1
-                    break
-                except FileNotFoundError:
-                    # gc removed the chunk before it was linked or registered. Treat it as a miss.
-                    link.unlink(missing_ok=True)
-                    if attempt == 2:
-                        raise
+                    reused.append(key)
+                break
+            except FileNotFoundError:
+                # gc removed the chunk before it was linked or registered. Treat it as a miss.
+                link.unlink(missing_ok=True)
+                if attempt == 2:
+                    raise
+    with listing.open("w") as stream:
+        for i, (_, (lo, hi)) in enumerate(pieces):
             us = round(hi * tick) - round(lo * tick)
-            stream.write(f"file {link.name}\nduration {us / 1_000_000:.6f}\n")
+            stream.write(f"file {encoder}-{i}.mp4\nduration {us / 1_000_000:.6f}\n")
     cache.touch(reused)
     return listing, rendered, len(pieces)
 

@@ -251,3 +251,29 @@ def test_missing_grid_input_keeps_the_shot_whole(tmp_path, vanish):
         assert cache.frame_grid(path, "30", measure) == 0
     finally:
         cache.db.close()
+
+
+def test_busy_piece_waits_for_its_own_duration_and_keeps_mux_order(timeline, chunks, monkeypatch):
+    from contextlib import contextmanager
+
+    waits = []
+
+    @contextmanager
+    def claim(self, key, wait):
+        waits.append((key, wait))
+        yield len(waits) != 1
+
+    def pieces(t, shot, cache):
+        if shot.start_frame == 0:
+            return [(0, 6), (6, shot.end_frame)]
+        return [(shot.start_frame, shot.end_frame)]
+
+    monkeypatch.setattr(renderer, "_pieces", pieces)
+    monkeypatch.setattr(Cache, "claim", claim)
+    rendered, _, data = chunks()
+    assert rendered == SHOTS + 1
+    assert chunks.spans[-1] == 0
+    assert data == [b"chunk 0", b"chunk 6", *expected(timeline)[1:]]
+    assert waits[0][0] != waits[1][0]
+    assert waits[-1] == (waits[0][0], renderer.CLAIM_WAIT_S + 2 * 6 / 30)
+    assert chunks()[0] == 0

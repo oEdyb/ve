@@ -14,17 +14,15 @@ from PIL import Image, ImageDraw
 
 from vedit import media
 
-from . import klippt
 from .core.audio import RATE
 from .core.comments import Comment, position
 from .core.flow import Repair, analyze_joins
 from .core.ops import apply_ops, parse_op
-from .core.scene import klippt_unsupported
 from .core.schema import Refused
 from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, compile_timeline, resolve
 from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
-from .render import render
+from .render import auto_klippt, render
 from .store import atomic
 from .tiles import render_tiles
 
@@ -45,7 +43,7 @@ def frame(t: CompiledTimeline, target: str | float | int) -> int:
 
 def look_at(project: CompiledTimeline, time_or_frame: str | float | int, out_dir: Path) -> Path:
     f = frame(project, time_or_frame)
-    return render(project, out_dir / f"f{f}.png", True, backend="auto", start=f, end=f + 1)
+    return render(project, out_dir / f"f{f}.png", True, start=f, end=f + 1)
 
 
 def look_strip(project: CompiledTimeline, target: str | int, out_dir: Path) -> Path:
@@ -251,7 +249,7 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
 
 
 def _stills(t: CompiledTimeline, frames: list[int], folder: Path) -> list[Path]:
-    if klippt.available() and not klippt_unsupported(t):
+    if auto_klippt(t):
         # ve-render has one warm worker. Parallel stills could overflow its queue and fall back to FFmpeg pixels.
         return [look_at(t, f, folder) for f in frames]
     return media.parallel(lambda f: render(t, folder / f"f{f}.png", True, backend="ffmpeg", start=f, end=f + 1, decoder_threads=1), frames)
