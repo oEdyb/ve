@@ -6,10 +6,11 @@ import msgspec
 
 from .comments import Comment, position
 from .flow import Words, midpoint
-from .index import Hit, Interval, SourceIndex, allowed_event, hits, kept, omitted, raw_pin, visible_words
+from .index import Hit, Interval, SourceIndex, allowed_event, fraction, hits, kept, omitted, raw_pin, visible_words
 from .ops import CUT_ID, CUT_RANGE, split_range
 from .schema import Beat, Refused, ReviewSpan, Section
 from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
+from .word_windows import Window, word_windows
 
 
 def section_span(t: CompiledTimeline, token: str, words: Words) -> tuple[int, int] | None:
@@ -71,18 +72,17 @@ def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceInd
     return hits(t, words, visible_indexes(t, indexes))
 
 
-def speech(r: ReviewSpan, words: Words, intervals: list[Interval]) -> list[str]:
+def speech(r: ReviewSpan, window: Window, intervals: list[Interval]) -> list[str]:
     lines: list[str] = []
     last = None
-    for w in words.get(r.source, []):
+    for _, w in window(r.source, r.start_s, r.end_s):
         at = midpoint(w)
-        if r.start_s <= at < r.end_s:
-            sign = "+" if any(a <= at < b for a, b in intervals) else "-"
-            group = (sign, int((at - r.start_s) // 6))
-            if group != last:
-                lines.append(f"{sign} {at:.2f}s")
-                last = group
-            lines[-1] += " " + w.text
+        sign = "+" if fraction(intervals, at, at) else "-"
+        group = (sign, int((at - r.start_s) // 6))
+        if group != last:
+            lines.append(f"{sign} {at:.2f}s")
+            last = group
+        lines[-1] += " " + w.text
     return lines
 
 
@@ -174,9 +174,11 @@ def _review(
                 decisions.append(dict(code=code, at=finding.at, text=finding.msg, op=fix if fix.startswith("ve ") else f've do "{fix}"'))
     sources: list[dict[str, object]] = []
     continuations: list[dict[str, object]] = []
+    keys = {r.source for r in x.sources}
+    window = word_windows({key: visible_words(t, key, words.get(key, [])) for key in keys}, midpoint)
+    kept_by_source = {key: kept(t, key) for key in keys}
     for r in x.sources:
-        permitted = visible_words(t, r.source, words.get(r.source, []))
-        intervals = kept(t, r.source)
+        intervals = kept_by_source[r.source]
         gaps = omitted(intervals, r.start_s, r.end_s)
         tracks, hidden = tracks_for(t, r)
         row: dict[str, object] = dict(
@@ -189,10 +191,10 @@ def _review(
             omitted=[dict(start_s=a, end_s=b) for a, b in gaps],
         )
         if full:
-            row["transcript"] = speech(r, {r.source: permitted}, intervals)
+            row["transcript"] = speech(r, window, intervals)
         sources.append(row)
         for a, b in gaps:
-            if any(a <= midpoint(w) < b for w in permitted):
+            if next(window(r.source, a, b), None) is not None:
                 continuations.append(dict(code="OMITTED_CONTINUATION", op=f've do "keep {raw_pin(r.source, a, b)}"'))
     for e in events:
         if e.kind in ("subtitle", "reversal", "reaction") and any(
