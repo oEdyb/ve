@@ -1,4 +1,5 @@
 import math
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -6,19 +7,21 @@ from PIL import Image
 
 from vedit import media
 from vedit.v2.core.schema import AssetItem, Op, Refused
-from vedit.v2.core.timeline import resolve
+from vedit.v2.core.timeline import CompiledTimeline, resolve
 from vedit.v2.ingest import read_words
 from vedit.v2.signals import analyze_timeline
 from vedit.v2.tools._animation import animate
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec
 
 
-def _context(ctx: ToolCtx, target: str, dur: float, fps: float) -> dict[str, object]:
+def _start(t: CompiledTimeline, target: str) -> int:
+    lo = next((s.start_frame for s in t.shots if s.id == target), None)
+    return resolve(t, target, read_words(t.doc)) if lo is None else lo
+
+
+def _context(ctx: ToolCtx, lo: int, dur: float, fps: float) -> dict[str, object]:
     t = ctx.compiled
     transcript = read_words(t.doc)
-    lo = next((s.start_frame for s in t.shots if s.id == target), None)
-    if lo is None:
-        lo = resolve(t, target, transcript)
     hi = min(t.frames, lo + round(dur * t.fps))
     start, end = lo / t.fps, hi / t.fps
     signals = analyze_timeline(t, ctx.root)
@@ -83,7 +86,8 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         plate = Path(temp) / ("plate.mkv" if dur else "plate.png")
         try:
             if dur:
-                data = animate(path, plate, c.width, c.height, dur, fps, _context(ctx, params["target"], dur, fps))
+                lo = _start(ctx.compiled, params["target"])
+                data = animate(path, plate, c.width, c.height, dur, fps, partial(_context, ctx, lo, dur, fps))
             else:
                 static = Path(temp) / "static.html"
                 static.write_bytes(
