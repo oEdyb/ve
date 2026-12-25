@@ -131,7 +131,7 @@ def render(
     aligned = bool(shots) and shots[0].start_frame == start and shots[-1].end_frame == stop
     if (full or aligned) and not still and not audio_only:
         root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), out.parent)
-        counts = _chunked(t, out, root, proxy, codec, inputs or input_stamps(t), shots=None if full else shots)
+        counts = _chunked(t, out, root, proxy, codec, inputs, shots=None if full else shots)
         if on_chunks:
             on_chunks(counts)
     else:
@@ -598,8 +598,16 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, master: Path) -> None:
 
 
 def _chunks(
-    t: CompiledTimeline, shots: tuple[Shot, ...], cache: Cache, folder: Path, proxy: bool, codec: str, encoder: str, inputs: Stamps
+    t: CompiledTimeline,
+    shots: tuple[Shot, ...],
+    cache: Cache,
+    folder: Path,
+    proxy: bool,
+    codec: str,
+    encoder: str,
+    inputs: Stamps | None = None,
 ) -> tuple[Path, int]:
+    inputs = inputs or input_stamps(t)
     rendered = 0
     listing = folder / "list.txt"
     c = t.doc.canvas
@@ -628,7 +636,14 @@ def _chunks(
 
 
 def _chunked(
-    t: CompiledTimeline, out: Path, root: Path, proxy: bool, codec: str, inputs: Stamps, *, shots: tuple[Shot, ...] | None = None
+    t: CompiledTimeline,
+    out: Path,
+    root: Path,
+    proxy: bool,
+    codec: str,
+    inputs: Stamps | None = None,
+    *,
+    shots: tuple[Shot, ...] | None = None,
 ) -> dict[str, int]:
     if shots is None:
         shots = t.shots
