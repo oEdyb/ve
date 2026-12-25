@@ -89,3 +89,62 @@ def test_cursor_zoom_reads_samples_once(tmp_path, monkeypatch):
     assert points.passes == 0
     # The cursor clock runs 0.5 s behind the source, so each cut has one click and one zoom centred on it.
     assert [op.args[0] for op in result.data["ops"]] == [f"f{15 + 180 * i}" for i in range(39)]
+
+
+def test_cursor_focus_reads_only_the_half_open_window(tmp_path, monkeypatch):
+    from vedit.v2 import render
+
+    points = Scans([(0, 0, 0, False), (1, 0.25, 0.75, False), (1, 0.5, 0.5, True), (2, 1, 1, False)])
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return points
+
+    monkeypatch.setattr(render, "samples", read)
+    screen = SourceTrack("c0", "screen", str(tmp_path / "screen"))
+    cursor = render._CursorFocus()
+    assert cursor.focus(screen, 1, 1) == (0.375, 0.625)
+    assert cursor.focus(screen, 2, 1) == (1, 1)
+    assert cursor.focus(screen, 3, 1) == (0.5, 0.5)
+    assert points.passes == 0
+    path = tmp_path / "screen.cursor.json"
+    assert reads == [path]
+    cursor.focus(replace(screen, path=str(tmp_path / "other")), 0, 1)
+    cursor.focus(screen, 0, 1)
+    assert reads == [path, tmp_path / "other.cursor.json", path]
+
+
+def test_cursor_edit_invalidates_focus_and_chunk_even_with_restored_mtime(tmp_path):
+    import os
+
+    from vedit.v2 import render
+    from vedit.v2.core.ops import parse_op
+    from vedit.v2.core.schema import Tracks
+
+    screen = SourceTrack("c0", "screen", str(tmp_path / "screen"), fps_num=30, frames=90, width=320, height=180, duration_s=3)
+    (tmp_path / "screen").touch()
+    tracks = Tracks(zooms=(parse_op("zoom k1 2 follow=cursor"),))
+    doc = replace(PRESETS["youtube"], sources={"c0": screen}, cuts=(CutItem("k1", "c0", "c0@0s", "c0@3s"),), tracks=tracks)
+    t = compile_timeline(doc, {})
+
+    def chunk():
+        return render._chunk_key(t, t.shots[0], True, "h264", "libx264")
+
+    cursor = render._CursorFocus()
+    path = tmp_path / "screen.cursor.json"
+    assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
+    path.write_text('[{"timeMs":0,"cx":0.2,"cy":0.7}]')
+    before = chunk()
+    assert cursor.focus(screen, 0, 1) == (0.2, 0.7)
+    stamp = path.stat().st_mtime_ns
+    other = tmp_path / "replacement"
+    other.write_text('[{"timeMs":0,"cx":0.9,"cy":0.7}]')
+    os.utime(other, ns=(stamp, stamp))
+    other.replace(path)
+    assert chunk() != before
+    assert cursor.focus(screen, 0, 1) == (0.9, 0.7)
+    path.write_text("invalid")
+    assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
+    path.unlink()
+    assert cursor.focus(screen, 0, 1) == (0.5, 0.5)
