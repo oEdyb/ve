@@ -69,6 +69,17 @@ def _probe(src: SourceTrack, windows: list[tuple[float, float]]) -> _Probe:
     return msgspec.json.decode(raw, type=_Probe)
 
 
+def _decodes(src: SourceTrack, position: float) -> bool:
+    """Whether a segment that seeks a track to a position gets a frame, so it fills all its frames.
+
+    A segment that gets none adds no frames, and every later frame of the whole render moves up. That happens before the start
+    and after the last frame, which can be up to a frame before the end. A track's input runs 0.2 s past its segment, so frames
+    closer together than that always leave one in it. Ingest makes video tracks constant rate, but the margin keeps a frame of slack.
+    """
+    rate = Fraction(src.fps_num, src.fps_den)
+    return src.width > 0 and src.fps_num > 0 and 1 / rate < Fraction(1, 5) and 0 <= position <= (src.frames - 2) / rate
+
+
 def _first_frame(position: float, base: Fraction, ticks: int) -> int:
     # Match ffmpeg -ss: cut to whole microseconds, then round to the stream time base.
     us = int(Decimal(str(position)) * 1_000_000)
@@ -164,8 +175,7 @@ def _plan(t: CompiledTimeline, a: int, b: int) -> list[tuple[int, int]] | None:
         left, right = int(start), int(stop)
         layout = active_layout(t, active)
         used = _tracks(t, shot, layout)
-        # A track missing at the start of a segment is padded or replaced with black.
-        if any(not s.width or not 0 <= shot.source_at(left, t.fps) - s.offset_s < s.duration_s for s in used):
+        if not all(_decodes(s, shot.source_at(left, t.fps) - s.offset_s) for s in used):
             return None
         parts.append((layout, used))
         whole += (right - left) * shot.speed / t.fps * len(used)

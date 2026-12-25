@@ -1,6 +1,12 @@
 """A long program is mixed in windows. Every sample must match the single graph that a short program still uses."""
 
+import os
+import signal
+import threading
+import time
 import wave
+from itertools import pairwise
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,7 +14,7 @@ from msgspec.structs import replace
 
 from vedit import media
 from vedit.v2 import render as renderer
-from vedit.v2.core.ops import apply_ops, parse_op
+from vedit.v2.core.ops import apply_ops, options, parse_op
 from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
 from vedit.v2.core.timeline import compile_timeline
 
@@ -78,7 +84,11 @@ def compare(doc, root, monkeypatch, start=None, end=None, spans=4):
 def test_windows_match_one_graph(take, tmp_path, monkeypatch, lines):
     doc = edit(take, *(line.format(root=tmp_path) for line in lines))
     inputs = compare(doc, tmp_path, monkeypatch)
-    assert len(inputs) > 4 and max(inputs) <= 7
+    if "gain=-3 to=k6" in " ".join(lines):
+        # Timed gains cover every place an edge could go, so the mix keeps one graph. The edge tests below window gains.
+        assert len(inputs) < 6 and max(inputs) > 7
+    else:
+        assert len(inputs) > 4 and max(inputs) <= 7
 
 
 @pytest.mark.parametrize("spans", [1, 4, 16])
@@ -125,9 +135,164 @@ def test_thousand_cuts_stay_within_file_limits(take, tmp_path, monkeypatch):
         if args[0] == "ffprobe":
             return original(args, **kwargs)
         inputs.append(list(map(str, args)).count("-i"))
-        args[-1].write_bytes(b"")
+        if isinstance(args[-1], Path):
+            args[-1].write_bytes(b"")
 
     monkeypatch.setattr(media, "run", run)
     t = compile_timeline(replace(take, cuts=cuts), {})
     renderer.render(t, tmp_path / "long.wav", backend="ffmpeg", project_dir=tmp_path)
     assert sum(inputs) > 2000 and max(inputs) <= 20
+
+
+def recorded(monkeypatch, fail=None):
+    """Record every FFmpeg run in the render, and let fail make chosen ones fail before they start."""
+    runs = []
+    original = media.run
+
+    def run(args, **kwargs):
+        argv = list(map(str, args))
+        runs.append((argv, kwargs))
+        if fail and fail(argv, runs):
+            raise media.ToolFailed("planned failure")
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", run)
+    return runs
+
+
+def windows(runs):
+    return [(argv, kwargs) for argv, kwargs in runs if argv[-1] == "pipe:1"]
+
+
+@pytest.mark.parametrize("lines", [(), ("duck 0s dur=9999s",)], ids=["plain", "duck"])
+def test_the_bus_streams_instead_of_landing_on_disk(take, tmp_path, monkeypatch, lines):
+    monkeypatch.setattr(renderer, "MIX_SPANS", 4)
+    runs = recorded(monkeypatch)
+    t = compile_timeline(edit(take, *lines), {})
+    renderer.render(t, tmp_path / "out.wav", backend="ffmpeg", project_dir=tmp_path)
+    assert len(windows(runs)) > 2
+    # Only the voice that a duck reads whole is written out, as one graph did.
+    assert [argv[-1] for argv, _ in runs if argv[-1].endswith(".pcm")] == []
+    # The windows run beside the final mix, so it need not be the last run recorded.
+    readers = [argv for argv, _ in runs if "pipe:0" in argv]
+    assert len(readers) == 1 and readers[0][-1].endswith(".wav") and "[master]" in readers[0]
+
+
+def test_the_windows_share_one_time_limit(take, tmp_path, monkeypatch):
+    monkeypatch.setattr(renderer, "MIX_SPANS", 4)
+    runs = recorded(monkeypatch)
+    renderer.render(compile_timeline(take, {}), tmp_path / "out.wav", backend="ffmpeg", project_dir=tmp_path)
+    limits = [kwargs["timeout"] for _, kwargs in windows(runs)]
+    assert len(limits) > 2 and limits[0] <= 7200
+    assert all(a > b for a, b in pairwise(limits))
+
+
+@pytest.mark.parametrize("which", ["window", "reader"])
+def test_a_failed_run_fails_the_render_without_hanging(take, tmp_path, monkeypatch, which):
+    monkeypatch.setattr(renderer, "MIX_SPANS", 4)
+
+    def fail(argv, runs):
+        # The second window, after the reader has taken some samples, or the reader itself.
+        return len(windows(runs)) == 2 and argv[-1] == "pipe:1" if which == "window" else "pipe:0" in argv
+
+    recorded(monkeypatch, fail)
+    before = threading.active_count()
+    with pytest.raises(media.ToolFailed):
+        renderer.render(compile_timeline(take, {}), tmp_path / "out.wav", backend="ffmpeg", project_dir=tmp_path)
+    assert not (tmp_path / "out.wav").exists()
+    assert threading.active_count() == before
+
+
+class Stalled:
+    """Stands in for windows whose FFmpeg never writes and never notices that its reader has gone."""
+
+    def __init__(self):
+        self.started = threading.Event()
+
+    def write(self, out):
+        self.started.set()
+        media.run(["sleep", "600"], stdout=out)
+
+
+@pytest.mark.parametrize("error", [media.ToolFailed, KeyboardInterrupt])
+def test_a_stalled_window_is_killed_when_the_reader_fails(monkeypatch, error):
+    monkeypatch.setattr(renderer, "MIX_GRACE", 500)
+    windows = Stalled()
+    before = threading.active_count()
+    # The test hangs here if the window is waited for.
+    with pytest.raises(error), renderer._streamed(windows):
+        assert windows.started.wait(30)
+        raise error
+    assert threading.active_count() == before
+
+
+def test_a_window_that_outlives_its_reader_fails_the_mix(monkeypatch):
+    monkeypatch.setattr(renderer, "MIX_GRACE", 0.1)
+    windows = Stalled()
+    with pytest.raises(media.ToolFailed), renderer._streamed(windows):
+        assert windows.started.wait(30)
+
+
+def test_an_interrupt_while_waiting_for_a_window_kills_it():
+    # A real signal: Python can report the thread as stopped after an interrupted join, which a stand-in would hide.
+    interrupt = threading.Timer(0.3, os.kill, [os.getpid(), signal.SIGINT])
+    before = set(media._LIVE_PGIDS)
+    # A test run started in the background ignores SIGINT.
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt), renderer._streamed(Stalled()):
+            while before == media._LIVE_PGIDS:
+                time.sleep(0.01)
+            interrupt.start()
+        assert before == media._LIVE_PGIDS
+    finally:
+        interrupt.cancel()
+        signal.signal(signal.SIGINT, handler)
+        media.kill_all()
+
+
+def test_no_pipe_leaks_when_the_thread_cannot_start(monkeypatch):
+    pipes = []
+    pipe = os.pipe
+
+    def recorded_pipe():
+        pipes.append(pipe())
+        return pipes[-1]
+
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(renderer.os, "pipe", recorded_pipe)
+    monkeypatch.setattr(renderer.threading.Thread, "start", refuse)
+    with pytest.raises(RuntimeError), renderer._streamed(Stalled()):
+        pass
+    for end in pipes[0]:
+        with pytest.raises(OSError):
+            os.fstat(end)
+
+
+@pytest.mark.parametrize("spans", [1, 2, 4, 7])
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("audio-fx k3 gain=-3 to=k6 track=system", "audio-fx 7.3s gain=4dB dur=0.5s"),
+        ("mute k2", "mute 2.9s dur=0.4s", "mute 6.8s-8.1s track=microphone", "audio-fx k8 gain=-6"),
+    ],
+    ids=["gain", "mute"],
+)
+def test_no_edge_falls_inside_a_span_with_effects(take, tmp_path, monkeypatch, spans, lines):
+    monkeypatch.setattr(renderer, "MIX_SPANS", spans)
+    doc = edit(take, *lines)
+    t = compile_timeline(doc, {})
+    plans = list(renderer.planned_audio(t))
+    edges = renderer._edges(plans, 0, renderer.sample_at(t.frames, 30, 1))
+    # Read from the ops themselves: a mute, or a gain pinned to a time or a range rather than one whole cut.
+    timed = [
+        p
+        for p in plans
+        if any(e.op.name == "mute" or not e.op.args[0].startswith("k") or options(e.op.args).keys() & {"dur", "to"} for e in p.effects)
+    ]
+    held = [p.span.envelope for p in timed]
+    assert held and len(edges) > 2
+    assert not [e for e in edges[1:-1] for lo, hi in held if lo < e < hi]
+    compare(doc, tmp_path, monkeypatch, spans=spans)

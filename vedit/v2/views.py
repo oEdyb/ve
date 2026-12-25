@@ -19,6 +19,7 @@ from .core.review import visible_hits
 from .core.schema import Finding, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, screen_plate, segments
 from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
+from .core.word_windows import word_windows
 from .ingest import read_indexes
 from .render import inset_box
 from .signals import analyze_timeline, cached_loud_peaks
@@ -331,11 +332,12 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 truncated=len(visible) > limit,
             )
         case "words":
+            window = word_windows(words, lambda w: w.start_s)
             kept = [
                 (s, i, w, at)
                 for s in shots
-                for i, w in enumerate(words.get(s.source, []))
-                if s.start_s <= w.start_s < s.end_s and lo <= (at := s.start_frame / t.fps + (w.start_s - s.start_s) / s.speed) < hi
+                for i, w in window(s.source, s.start_s, s.end_s)
+                if lo <= (at := s.start_frame / t.fps + (w.start_s - s.start_s) / s.speed) < hi
             ]
             return _words(kept, args.search, limit)
         case "cuts":

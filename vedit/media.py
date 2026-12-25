@@ -67,6 +67,15 @@ class ToolFailed(Exception):
     pass
 
 
+class ToolStopped(ToolFailed):
+    """Someone stopped the tool, or it never started. That says nothing about its input."""
+
+
+# Ended by SIGHUP, SIGINT, SIGKILL or SIGTERM. FFmpeg handles all but SIGKILL itself and then exits with 255.
+# nice exits with 126 or 127 when it cannot start the tool.
+STOPPED = frozenset({-1, -2, -9, -15, 126, 127, 255})
+
+
 class Owner:
     """Tools started inside `owns()`, so they can be cancelled without touching anyone else's."""
 
@@ -115,7 +124,8 @@ def vram_mb(decoders: int, encoders: int) -> int:
 def run(
     args: Sequence[str | Path],
     *,
-    stdin: bytes | None = None,
+    stdin: bytes | int | None = None,
+    stdout: int | None = None,
     timeout: float = TIMEOUT_S,
     cwd: Path | None = None,
     need: gpu.Need | None = None,
@@ -130,8 +140,9 @@ def run(
         gpu.lease(wanted) if wanted else nullcontext(),
         subprocess.Popen(
             argv,
-            stdin=subprocess.PIPE if stdin is not None else None,
-            stdout=subprocess.PIPE,
+            # A file descriptor connects the tool to a pipe or file the caller holds.
+            stdin=subprocess.PIPE if isinstance(stdin, bytes) else stdin,
+            stdout=subprocess.PIPE if stdout is None else stdout,
             stderr=subprocess.PIPE,
             cwd=cwd,
             env=tool_env(),
@@ -144,8 +155,8 @@ def run(
                 if owner:
                     owner.pgids.add(proc.pid)
                     if owner.cancelled:
-                        raise ToolFailed(f"{argv[0]} cancelled")
-            stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+                        raise ToolStopped(f"{argv[0]} cancelled")
+            output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -160,10 +171,11 @@ def run(
                 _LIVE_PGIDS.discard(proc.pid)
                 if owner:
                     owner.pgids.discard(proc.pid)
-        done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
+        done = subprocess.CompletedProcess(argv, proc.wait(), output, errors)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
-        raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")
+        failed = ToolStopped if done.returncode in STOPPED else ToolFailed
+        raise failed(f"{argv[0]} exited {done.returncode}: {tail}")
     return done
 
 
