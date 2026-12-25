@@ -214,12 +214,13 @@ def test_fallback(worker, cpu, tmp_path, monkeypatch):
         (timeline(), b"cpu"),
         (timeline(tracks=Tracks(texts=(Op("text", ("k1", "Hi"), "t"),))), b"cpu"),
         (timeline("split", True), b"cpu"),
-        # FFmpeg would jump to this zoom in one frame and leave the webcam out of these layouts.
+        # FFmpeg would draw an empty box for this emoji, jump to this zoom and leave the webcam out of these layouts.
+        (timeline(tracks=Tracks(texts=(Op("text", ("k1", "Hi \U0001f525"), "t"),))), b"gpu"),
         (timeline(tracks=ZOOM), b"gpu"),
         (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "fullscreen")),))), b"gpu"),
         (timeline("split", True, Tracks(cam_modes=(Op("cam", ("k1", "emphasis")),))), b"gpu"),
     ],
-    ids=["cuts", "text", "split", "zoom", "fullscreen", "emphasis"],
+    ids=["cuts", "text", "split", "emoji", "zoom", "fullscreen", "emphasis"],
 )
 def test_preview_stills_and_final_use_one_renderer(worker, cpu, tmp_path, t, drawn_by):
     assert not klippt_unsupported(t)
