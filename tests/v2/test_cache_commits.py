@@ -263,7 +263,7 @@ def test_busy_piece_waits_for_its_own_duration_and_keeps_mux_order(timeline, chu
         waits.append((key, wait))
         yield len(waits) != 1
 
-    def pieces(t, shot, cache):
+    def pieces(t, shot, cache, *, pins):
         if shot.start_frame == 0:
             return [(0, 6), (6, shot.end_frame)]
         return [(shot.start_frame, shot.end_frame)]

@@ -6,7 +6,7 @@ import struct
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from errno import ELOOP
 from fractions import Fraction
@@ -940,7 +940,33 @@ def _piece_unit(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> 
     return unit
 
 
-def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> list[tuple[int, int]]:
+_Pins = tuple[tuple[Op, int, int], ...]
+
+
+def _picture_pins(pins: _Pins, spans: Iterable[tuple[int, int]]) -> Iterator[_Pins]:
+    """Sweep by start frame, but yield overlaps in framing order, including duplicates."""
+    if not pins:
+        yield from (() for _ in spans)
+        return
+    entering = sorted((i for i, pin in enumerate(pins) if pin[0].name in PICTURE_OPS), key=lambda i: pins[i][1])
+    active: list[int] = []
+    pos = previous = 0
+    for start, end in spans:
+        if start < previous:  # A caller can request shots out of order.
+            pos = 0
+            active.clear()
+        previous = end
+        active = [i for i in active if pins[i][2] > start]
+        while pos < len(entering) and pins[entering[pos]][1] < end:
+            i = entering[pos]
+            pos += 1
+            if pins[i][2] > start:
+                active.append(i)
+        active.sort()
+        yield tuple(pins[i] for i in active)
+
+
+def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None, *, pins: _Pins | None = None) -> list[tuple[int, int]]:
     """Split a long shot near fixed source times, so an edit or trim re-encodes only the pieces it touches.
 
     Each piece must hold the same frames as that part of the whole shot. Shots where that cannot be shown stay whole.
@@ -948,14 +974,19 @@ def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> list
     whole = [(shot.start_frame, shot.end_frame)]
     if (shot.end_frame - shot.start_frame) * shot.speed <= PIECE_S * t.fps:
         return whole
-    for op, lo, hi in t.pins:
+    if pins is None:
+        pins = t.pins
+    for op, lo, hi in pins:
         # The focus is the median over a segment, so it would change with where the piece ends.
         if lo < shot.end_frame and hi > shot.start_frame and op.name == "zoom" and zoom_follow(op) == "cursor":
             return whole
     unit = _piece_unit(t, shot, cache)
     if not unit:
         return whole
-    starts = [int(left) for _, left, _, _ in segments(t, shot.start_frame, shot.end_frame)] if unit > 1 else []
+    starts: list[int] = []
+    if unit > 1:
+        local = replace(t, shots=(shot,), pins=pins)
+        starts = [int(left) for _, left, _, _ in segments(local, shot.start_frame, shot.end_frame)]
     edges = [shot.start_frame]
     # Anchor on source time, so trimming either end or splitting the shot keeps the pieces between.
     k = int(shot.start_s // PIECE_S) + 1
@@ -973,7 +1004,16 @@ def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None) -> list
     return list(pairwise([*edges, shot.end_frame]))
 
 
-def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder: str, piece: tuple[int, int] | None = None) -> str:
+def _chunk_key(
+    t: CompiledTimeline,
+    shot: Shot,
+    proxy: bool,
+    codec: str,
+    encoder: str,
+    piece: tuple[int, int] | None = None,
+    *,
+    pins: _Pins | None = None,
+) -> str:
     c = t.doc.canvas
     start, end = piece or (shot.start_frame, shot.end_frame)
     screen = t.doc.sources[shot.source]
@@ -981,8 +1021,8 @@ def _chunk_key(t: CompiledTimeline, shot: Shot, proxy: bool, codec: str, encoder
     layout = t.doc.over.get("layout")
     layouts = {str(layout)}
     cursor = None
-    for op, lo, hi in t.pins:
-        if hi <= start or lo >= end or op.name not in ("layout", "cam", "zoom", "place", "text", "hook", "transition"):
+    for op, lo, hi in t.pins if pins is None else pins:
+        if hi <= start or lo >= end or op.name not in PICTURE_OPS:
             continue
         stamps: list[object] = []
         opts = options(op.args)
@@ -1219,8 +1259,15 @@ def _chunks(
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
     tick = Fraction(1_000_000 * c.fps_den, c.fps_num)
-    pieces = [(shot, piece) for shot in shots for piece in _pieces(t, shot, cache)]
-    keys = [_chunk_key(t, shot, proxy, codec, encoder, piece) for shot, piece in pieces]
+    pieces: list[tuple[Shot, tuple[int, int]]] = []
+    keys: list[str] = []
+    overlaps = _picture_pins(t.pins, ((s.start_frame, s.end_frame) for s in shots))
+    for shot, pins in zip(shots, overlaps, strict=True):
+        spans = _pieces(t, shot, cache, pins=pins)
+        by_piece = (pins,) if len(spans) == 1 else _picture_pins(pins, spans)
+        for piece, local in zip(spans, by_piece, strict=True):
+            pieces.append((shot, piece))
+            keys.append(_chunk_key(t, shot, proxy, codec, encoder, piece, pins=local))
     order = list(range(len(pieces)))
     cursor = _CursorFocus()
     patient = True
