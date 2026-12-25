@@ -489,8 +489,10 @@ class Handler(BaseHTTPRequestHandler):
     def _render(self) -> None:
         root = self.stage.root
         expected = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("fp", [None])[0]
-        snap = load_snapshot(root, *self._selection(), expected)
-        _ensure(root, snap, curves=self.stage.curves)
+        # Renders take turns. Check the snapshot when this one's turn comes, so a burst of edits renders only the newest.
+        with _WORK:
+            snap = load_snapshot(root, *self._selection(), expected)
+            _ensure(root, snap, curves=self.stage.curves)
         self._json(dict(ok=True, rev=snap.doc.rev, fp=snap.fp, key=snap.key, video_url=f"/media/preview.mp4?{snap.query()}"))
 
     def _storyboard(self) -> None:
