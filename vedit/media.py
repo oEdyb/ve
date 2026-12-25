@@ -111,7 +111,8 @@ def gpu_need(argv: Sequence[str]) -> gpu.Need | None:
 def run(
     args: Sequence[str | Path],
     *,
-    stdin: bytes | None = None,
+    stdin: bytes | int | None = None,
+    stdout: int | None = None,
     timeout: float = TIMEOUT_S,
     cwd: Path | None = None,
     need: gpu.Need | None = None,
@@ -126,8 +127,9 @@ def run(
         gpu.lease(wanted) if wanted else nullcontext(),
         subprocess.Popen(
             argv,
-            stdin=subprocess.PIPE if stdin is not None else None,
-            stdout=subprocess.PIPE,
+            # A file descriptor connects the tool to a pipe or file the caller holds.
+            stdin=subprocess.PIPE if isinstance(stdin, bytes) else stdin,
+            stdout=subprocess.PIPE if stdout is None else stdout,
             stderr=subprocess.PIPE,
             cwd=cwd,
             env=tool_env(),
@@ -141,7 +143,7 @@ def run(
                     owner.pgids.add(proc.pid)
                     if owner.cancelled:
                         raise ToolFailed(f"{argv[0]} cancelled")
-            stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+            output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -156,7 +158,7 @@ def run(
                 _LIVE_PGIDS.discard(proc.pid)
                 if owner:
                     owner.pgids.discard(proc.pid)
-        done = subprocess.CompletedProcess(argv, proc.wait(), stdout, stderr)
+        done = subprocess.CompletedProcess(argv, proc.wait(), output, errors)
     if done.returncode:
         tail = done.stderr.decode(errors="replace")[-1200:]
         raise ToolFailed(f"{argv[0]} exited {done.returncode}: {tail}")

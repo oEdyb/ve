@@ -1,6 +1,7 @@
 """Plan non-overlapping zooms from source-clock cursor samples."""
 
 import math
+from bisect import bisect_left
 from pathlib import Path
 from statistics import median
 
@@ -96,10 +97,13 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             continue
         src_lo = max(shot.start_s, shot.source_at(a, t.fps))
         src_hi = min(shot.end_s, shot.source_at(b, t.fps))
+        # samples() is sorted by time, so the shot's samples are one slice. The offset stays inside the key to round as before.
+        rows, offset = cache[path], src.offset_s
+        first = bisect_left(rows, src_lo, key=lambda p: p[0] + offset)
+        last = bisect_left(rows, src_hi, key=lambda p: p[0] + offset)
         points = [
             ((time + src.offset_s - shot.start_s) / shot.speed + shot.start_frame / t.fps, x, y, click)
-            for time, x, y, click in cache[path]
-            if src_lo <= time + src.offset_s < src_hi
+            for time, x, y, click in rows[first:last]
         ]
         for group in clusters(points):
             clicks = [p for p in group if p[3]]
