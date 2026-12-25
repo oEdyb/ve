@@ -48,6 +48,9 @@ class Cache:
     def chunk(self, key: str) -> Path:
         return self.root / "chunks" / f"{key}.mp4"
 
+    def soundtrack(self, key: str) -> Path:
+        return self.root / "audio" / f"{key}.m4a"
+
     def reusable(self, key: str, path: Path) -> bool:
         row = self.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
         return row is not None and path.is_file() and path.stat().st_size == row[0]
