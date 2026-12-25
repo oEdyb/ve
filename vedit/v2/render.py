@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import math
 import os
@@ -1186,20 +1187,47 @@ def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes)
     return hashlib.sha256(msgspec.json.encode(payload)).hexdigest()
 
 
+def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path) -> None:
+    # Serialize the rename and registration. Skip caching if locking fails or another writer is publishing.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = entry.stat()
+        entry.replace(path)
+        try:
+            cache.register(key, kind, path)
+        except (OSError, sqlite3.Error):
+            # GC may already have removed it. Leave any replacement alone.
+            with suppress(FileNotFoundError):
+                if os.path.samestat(original, path.stat()):
+                    path.unlink()
+            raise
+        cache.keep_recent("delivery:", 1)
+    finally:
+        os.close(directory)
+
+
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
-        key = _delivery_key(t, listing, audio, tools) if cache and out.suffix == ".mp4" else None
+        key = None
+        if cache and out.suffix == ".mp4":
+            with suppress(OSError):
+                key = _delivery_key(t, listing, audio, tools)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
+            hit = False
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
             with suppress(OSError, sqlite3.Error):
                 if cache.reusable(key, path):
                     shutil.copyfile(path, tmp)
                     kind = f"delivery:{media.sha256(tmp)}"
                     if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
-                        tmp.replace(out)
-                        return
+                        hit = True
+                        cache.touch([key])
+            if hit:
+                tmp.replace(out)
+                return
             tmp.unlink(missing_ok=True)
         media.run(
             [
@@ -1239,9 +1267,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 path.parent.mkdir(exist_ok=True)
                 shutil.copyfile(tmp, entry)
                 kind = f"delivery:{media.sha256(tmp)}"
-                entry.replace(path)
-                cache.register(key, kind, path)
-                cache.keep_recent("delivery:", 1)
+                _publish_delivery(cache, key, kind, entry, path)
         tmp.replace(out)
     finally:
         tmp.unlink(missing_ok=True)
