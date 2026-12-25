@@ -1,8 +1,9 @@
 import hashlib
 import os
-import shutil
-from collections.abc import Callable
-from contextlib import suppress
+import threading
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -19,7 +20,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
-from .core.audio import RATE, PlannedAudio, planned_audio, sample_at
+from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported
 from .core.schema import Op, Refused, SourceTrack
@@ -301,6 +302,9 @@ def _mix(
 
 
 MIX_SPANS = 16
+MIX_TIMEOUT = 7200
+MIX_GRACE = 60
+STREAM = Path("pipe:0")
 
 
 def _doubles(spans: list[PlannedAudio]) -> bool:
@@ -311,46 +315,106 @@ def _doubles(spans: list[PlannedAudio]) -> bool:
     return any(s.sample_fmt.startswith(("dbl", "s64")) for s in streams)
 
 
+def _timed(effect: AppliedEffect, span: AudioSpan) -> bool:
+    return effect.op.name == "mute" or "enable=" in _gain_filter(effect.op, effect.start, effect.end, span.envelope[0], span.shot)
+
+
 def _edges(spans: list[PlannedAudio], first: int, last: int) -> list[int]:
     """Cut a long program into windows of about MIX_SPANS spans. A span that crosses an edge is rendered in both windows.
 
     One graph grows as spans x duration, because amix visits every input for every sample. Each input also costs a file and threads.
+    Timed gains switch per packet and mutes change the packets, so an edge never falls inside a span with either.
+    Each such span is mixed whole in one window, exactly as in one graph.
     """
     visible = [p for p in spans if p.span.window(first, last)]
     if len(visible) <= MIX_SPANS or _doubles(visible):
         return [first, last]
-    edges = [first]
-    for plan in visible[MIX_SPANS::MIX_SPANS]:
-        if edges[-1] < plan.span.start < last:
-            edges.append(plan.span.start)
+    held = [p.span.envelope for p in visible if any(_timed(e, p.span) for e in p.effects)]
+    edges, count = [first], 0
+    for plan in visible:
+        count += 1
+        edge = plan.span.envelope[0]
+        if count > MIX_SPANS and edges[-1] < edge < last and not any(lo < edge < hi for lo, hi in held):
+            edges.append(edge)
+            count = 1
     return [*edges, last]
 
 
-def _bus_pcm(spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> Path:
-    """Mix each window in span order, so every sample is the same 32-bit float sum as in one graph."""
-    out = folder / f"{label}.pcm"
-    script = folder / f"{label}.filters"
-    part = folder / f"{label}.part.pcm"
-    for first, last in pairwise(edges):
-        inputs: list[str | Path] = []
-        graph: list[str] = []
+class _Windows:
+    """FFmpeg runs that mix a bus window by window, in span order, so every sample is the same 32-bit float sum as in one graph."""
 
-        def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
-            idx = inputs.count("-i")
-            _input(inputs, src, at, length)
-            return idx
+    def __init__(self, spans: list[PlannedAudio], edges: list[int], folder: Path, cache: Cache | None, label: str) -> None:
+        self.jobs: list[list[str | Path]] = []
+        for i, (first, last) in enumerate(pairwise(edges)):
+            inputs: list[str | Path] = []
+            graph: list[str] = []
 
-        _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
-        script.write_text(";\n".join(graph))
-        args = [*FF, "-y", "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, part]
-        media.run(args, timeout=7200, nice=True)
-        if first == edges[0]:
-            part.replace(out)
-        else:
-            with part.open("rb") as stream, out.open("ab") as joined:
-                shutil.copyfileobj(stream, joined, 1 << 20)
-    part.unlink(missing_ok=True)
-    return out
+            def add(src: SourceTrack | Path, at: float, length: float, inputs: list[str | Path] = inputs) -> int:
+                idx = inputs.count("-i")
+                _input(inputs, src, at, length)
+                return idx
+
+            _mix(spans, first, last, graph, add, folder, cache, label, (edges[0], edges[-1]))
+            script = folder / f"{label}{i}.filters"
+            script.write_text(";\n".join(graph))
+            self.jobs.append(
+                [*FF, "-filter_complex_threads", "2", *inputs, "-/filter_complex", script, "-map", f"[{label}]", *PCM, "pipe:1"]
+            )
+
+    def write(self, out: int) -> None:
+        """Write the windows one after another to a file descriptor. The whole mix shares one time limit, as one graph did."""
+        deadline = time.monotonic() + MIX_TIMEOUT
+        for job in self.jobs:
+            media.run(job, stdout=out, timeout=max(0.001, deadline - time.monotonic()), nice=True)
+
+
+@contextmanager
+def _streamed(windows: _Windows | None) -> Generator[int | None]:
+    """Mix the windows into a pipe that the FFmpeg run inside reads, so the bus never lands on disk."""
+    if windows is None:
+        yield None
+        return
+    read, write = os.pipe()
+    failed: list[BaseException] = []
+    owner = media.Owner()
+    done = threading.Event()
+
+    def feed() -> None:
+        try:
+            with owner.owns():
+                windows.write(write)
+        except BaseException as error:
+            failed.append(error)
+        finally:
+            os.close(write)
+            done.set()
+
+    thread = threading.Thread(target=feed, name="audio-windows", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        os.close(read)
+        os.close(write)
+        raise
+    try:
+        yield read
+    except BaseException:
+        owner.cancel()
+        raise
+    finally:
+        # Closing our end stops a window that is still writing. One that hangs instead has no reader left to wait for,
+        # and an interrupt while we wait must not leave it running.
+        try:
+            os.close(read)
+            done.wait(MIX_GRACE)
+        finally:
+            # Not is_alive(): Python can report a running thread as stopped once its join is interrupted.
+            if not done.is_set():
+                owner.cancel()
+            thread.join()
+    if failed:
+        # The reader saw the stream end early and padded it with silence. Never keep that output.
+        raise failed[0]
 
 
 def _bus(
@@ -362,17 +426,22 @@ def _bus(
     folder: Path,
     cache: Cache | None,
     label: str,
-) -> None:
+) -> _Windows | None:
+    """Mix in the graph, or return the windows that stream a long mix into it."""
     edges = _edges(spans, first, last)
     if len(edges) == 2:
         _mix(spans, first, last, filters, add, folder, cache, label)
-    else:
-        idx = add(_bus_pcm(spans, edges, folder, cache, label), 0, (last - first) / RATE)
-        # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
-        filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
+        return None
+    idx = add(STREAM, 0, (last - first) / RATE)
+    # Keep amix's planar float. FFmpeg would otherwise pick doubles for the filters downstream and round differently.
+    filters.append(f"[{idx}:a]aformat=sample_fmts=fltp[{label}]")
+    return _Windows(spans, edges, folder, cache, label)
 
 
 def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: float) -> None:
+    if src == STREAM:
+        args.extend([*PCM, "-i", STREAM])
+        return
     if isinstance(src, Path) and src.suffix == ".pcm":
         args.extend(PCM)
     args.extend(["-ss", str(max(0, at)), "-t", str(length + 0.2), "-i", src if isinstance(src, Path) else src.media])
@@ -380,7 +449,7 @@ def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: f
 
 def _audio_master(
     t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None
-) -> int:
+) -> tuple[int, _Windows | None]:
     c = t.doc.canvas
 
     def sample(f: float) -> int:
@@ -396,14 +465,16 @@ def _audio_master(
     system = [s for s in spans if s.span.src.role == "system"]
     voices = [s for s in spans if s.span.src.role != "system"]
     if not ducks or not system or not voices:
-        _bus(spans, first, last, filters, add, folder, cache, "audio")
-        return samples
+        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio")
 
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
-    voice = _bus_pcm(voices, _edges(voices, begin, finish), folder, cache, "voice")
+    # The duck reads the whole voice, so it is written to a file, as one graph did.
+    voice = folder / "voice.pcm"
+    with voice.open("wb") as stream:
+        _Windows(voices, _edges(voices, begin, finish), folder, cache, "voice").write(stream.fileno())
     gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
-    _bus(system, first, last, filters, add, folder, cache, "system")
+    windows = _bus(system, first, last, filters, add, folder, cache, "system")
     vi = add(voice, 0, (finish - begin) / RATE)
     gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
@@ -415,7 +486,7 @@ def _audio_master(
             "[voice][sys_ducked]amix=inputs=2:duration=first:normalize=0[audio]",
         ]
     )
-    return samples
+    return samples, windows
 
 
 def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str) -> str:
@@ -485,7 +556,7 @@ def _span(
     with TemporaryDirectory(dir=scratch) as folder:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
-            samples = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else 0
+            samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache) if audio else (0, None)
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
                 filters.append(
@@ -528,7 +599,8 @@ def _span(
                     args += ["-c:a", "aac", "-movflags", "+faststart"]
             if decoder_threads:
                 args = [x for arg in args for x in (("-threads", str(decoder_threads), arg) if arg == "-i" else (arg,))]
-            media.run([*args, tmp], timeout=7200, nice=True)
+            with _streamed(windows) as stdin:
+                media.run([*args, tmp], stdin=stdin, timeout=7200, nice=True)
             if chunk:
                 video = next(v for v in probe(tmp).streams if v.codec_type == "video")
                 if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
