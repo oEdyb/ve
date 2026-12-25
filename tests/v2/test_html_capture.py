@@ -1,0 +1,178 @@
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from vedit import media
+from vedit.v2.tools import _animation
+from vedit.v2.tools._cdp import Page, chrome
+
+W, H = 160, 90
+
+
+def pixels(plate):
+    """First RGBA pixel of every frame."""
+    raw = media.run(["ffmpeg", "-v", "error", "-i", plate, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdout
+    return [raw[i : i + 4].hex() for i in range(0, len(raw), W * H * 4)]
+
+
+def solid(path, frames):
+    """A page that fills frame i with frames[i], a CSS color."""
+    path.write_text(f"""<style>*{{margin:0}}div{{position:absolute;inset:0}}</style><div></div><script>
+    const colors={list(frames)};
+    window.__veFrame=i=>document.querySelector('div').style.background=colors[i];
+    </script>""")
+    return path
+
+
+@pytest.mark.parametrize(
+    "colors",
+    [
+        ["transparent", "#f00", "#f00", "#f00", "#0f0", "transparent"],
+        ["#f00", "#f00", "transparent", "transparent", "#00f", "#00f"],
+        ["#f00", "transparent"] * 3,
+    ],
+    ids=["fade-in-and-out", "held-both", "alternating"],
+)
+def test_opaque_and_transparent_frames_mix(tmp_path, colors):
+    # Chrome writes a fully opaque screenshot as RGB and any other as RGBA.
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(solid(tmp_path / "a.html", colors), plate, W, H, len(colors) / 10, 10, dict)
+    known = {"transparent": "00000000", "#f00": "ff0000ff", "#0f0": "00ff00ff", "#00f": "0000ffff"}
+    assert pixels(plate) == [known[c] for c in colors]
+    info = media.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", plate]).stdout
+    assert info.split() == [b"png,rgba"]
+
+
+PAINT = "document.body.style.background=v>.5?'#f00':'#00f'"
+NAME = "['__ve','Context'].join('')"
+# Each page paints red only when it sees the real audio level. None spells out the name, so only the probe can catch them.
+READS = {
+    "computed": f"<script>window.__veFrame=()=>{{const v=window[{NAME}].audio[0];{PAINT}}}</script>",
+    "computed-signal": f"<script>window.__veSeek=t=>{{const v=window['__ve'+'Signal'](t).audio;{PAINT}}}</script>",
+    "external": "<script src=lib.js></script>",
+    "external-late": "<script>window.__veFrame=i=>{if(i==1){const s=document.createElement('script');s.src='lib.js';document.head.append(s)}}</script>",
+    "module": f"<script type=module>const v=window[{NAME}].audio[0];{PAINT}</script>",
+    "enumerated": f"<script>const v=Object.entries(window).find(([k])=>k.endsWith('veContext'))[1].audio[0];{PAINT}</script>",
+    "feature-test": f"<script>const v=typeof self[{NAME}]=='object'?1:0;{PAINT}</script>",
+    "swallowed-error": f"<script>let v=0;try{{v=window[{NAME}].audio[0]}}catch{{}};{PAINT}</script>",
+    "endless-loop": f"<script>const c=window[{NAME}];while(!c?.audio);const v=c.audio[0];{PAINT}</script>",
+    "iframe": f"<script>const f=document.createElement('iframe');document.body.append(f);const v=f.contentWindow[{NAME}].audio[0];{PAINT}</script>",
+    "last-frame": f"<script>window.__veFrame=i=>{{if(i==2){{const v=window[{NAME}].audio[0];{PAINT}}}}}</script>",
+}
+
+
+@pytest.mark.parametrize("name", READS)
+def test_indirect_signal_reads_are_noticed(tmp_path, name):
+    (tmp_path / "lib.js").write_text(f"{{const v=window.__veContext.audio[0];{PAINT}}}")
+    page = tmp_path / "a.html"
+    page.write_text(f"<style>*{{margin:0}}iframe{{display:none}}</style><body>{READS[name]}")
+    calls = []
+
+    def context():
+        calls.append(1)
+        return dict(audio=[1.0], motion=[0.0], bucket_s=0.5)
+
+    plate = tmp_path / "plate.mkv"
+    data = _animation.animate(page, plate, W, H, 0.3, 10, context)
+    assert (len(calls), data["total_frames"], pixels(plate)[-1]) == (1, 3, "ff0000ff")
+
+
+def test_pages_that_only_write_the_names_need_no_signals(tmp_path):
+    page = tmp_path / "a.html"
+    page.write_text("""<style>*{margin:0}</style><body><script>
+    const key = '__ve' + 'Context', leaked = Object.keys(window).includes('__ve' + 'Read');
+    window[key] = {mine: 1};
+    document.body.style.background = window[key].mine && !leaked ? '#0f0' : '#f00';
+    </script>""")
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(page, plate, W, H, 0.2, 10, lambda: pytest.fail("computed signals"))
+    assert pixels(plate) == ["00ff00ff"] * 2
+
+
+@pytest.mark.parametrize(
+    ("colors", "copied", "stored"),
+    [
+        (["#f00", "#f00", "#00f"], True, b"png,rgb24"),
+        (["transparent", "#f008", "transparent"], True, b"png,rgba"),
+        (["#f00", "transparent"], False, b"png,rgba"),
+    ],
+    ids=["opaque", "alpha", "mixed"],
+)
+def test_matching_screenshots_are_copied(tmp_path, monkeypatch, colors, copied, stored):
+    real, calls = media.run, []
+    monkeypatch.setattr(media, "run", lambda args, **kw: calls.append(args) or real(args, **kw))
+    plate = tmp_path / "plate.mkv"
+    _animation.animate(solid(tmp_path / "a.html", colors), plate, W, H, len(colors) / 10, 10, dict)
+    assert [("copy" in args) for args in calls] == [copied]
+    info = real(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", plate]).stdout
+    assert info.split() == [stored]
+    known = {"transparent": "00000000", "#f00": "ff0000ff", "#f008": "ff000088", "#00f": "0000ffff"}
+    assert pixels(plate) == [known[c] for c in colors]
+
+
+def group_is_gone(pgid):
+    for _ in range(100):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_chrome_closes_without_waiting_out_an_ignored_signal(tmp_path, monkeypatch):
+    real, sent = os.killpg, []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)) or real(pgid, sig))
+    with chrome(tmp_path, W, H):
+        pass
+    monkeypatch.undo()
+    assert [sig for _, sig in sent] == [signal.SIGKILL]
+    assert group_is_gone(sent[0][0])
+
+
+def test_chrome_crash_fails_the_plate_and_cleans_up(tmp_path, monkeypatch):
+    real, groups = media.spawn, []
+
+    def spawn(*args, **kw):
+        proc = real(*args, **kw)
+        groups.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(media, "spawn", spawn)
+    evaluate = Page.call
+
+    def call(self, method, *args, **kw):
+        if method == "Page.captureScreenshot":
+            os.killpg(groups[0], signal.SIGKILL)
+        return evaluate(self, method, *args, **kw)
+
+    monkeypatch.setattr(Page, "call", call)
+    with pytest.raises(OSError):
+        _animation.animate(solid(tmp_path / "a.html", ["#f00"]), tmp_path / "plate.mkv", W, H, 0.1, 10, dict)
+    assert len(groups) == 1 and group_is_gone(groups[0])
+    assert not (tmp_path / "plate.mkv").exists()
+
+
+def test_sigterm_during_capture_leaves_nothing_behind(project):
+    solid(project / "a.html", ["#f00"])
+    ve = [sys.executable, "-c", "import sys; from vedit.v2.cli import main; sys.exit(main())"]
+    proc = subprocess.Popen([*ve, "run", "html", "file=a.html", "target=0s", "dur=30s", "fps=60"], cwd=project, stdout=subprocess.DEVNULL)
+    try:
+        assets = project / ".ve/assets"
+        deadline = time.monotonic() + 60
+        while not any(assets.glob("tmp*/tmp*/000003.png")):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        listing = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+        chromes = [int(pid) for pid, parent in map(str.split, listing.splitlines()) if int(parent) == proc.pid]
+        proc.terminate()
+        assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+    finally:
+        proc.kill()
+        proc.wait()
+    assert len(chromes) == 1 and group_is_gone(chromes[0])
+    assert not any(assets.iterdir())

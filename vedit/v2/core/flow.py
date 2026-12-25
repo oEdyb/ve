@@ -208,11 +208,10 @@ def attenuated(plan: PlannedAudio, ws: list[WordTiming]) -> Iterator[Finding]:
         yield Finding("MUTED_SPEECH", "advisory", f"{span.shot.id}:{key}", f"Muted ({levels[key]:g}dB): {' '.join(text)}", f"remove {key}")
 
 
-def flow_findings(t: CompiledTimeline, words: Words) -> list[Finding]:
+def flow_findings(t: CompiledTimeline, words: Words, plans: tuple[PlannedAudio, ...]) -> list[Finding]:
     result: list[Finding] = []
     if not words:
         return result
-    plans = planned_audio(t)
     for row in _analyze(t, words, windows(t, plans)):
         if row.issue:
             look = f"ve listen join {row.join} --variants"
@@ -249,7 +248,8 @@ def flow_findings(t: CompiledTimeline, words: Words) -> list[Finding]:
     return result
 
 
-def finding_fingerprint(t: CompiledTimeline, f: Finding) -> str:
+def finding_fingerprint(t: CompiledTimeline, f: Finding, plans: tuple[PlannedAudio, ...]) -> str:
+    """Identify what a finding was about. `plans` is the timeline's planned_audio, built once by the caller."""
     key: tuple[object, ...]
     if f.at.startswith("j") and f.at[1:].isdigit() and 0 < int(f.at[1:]) < len(t.shots):
         i = int(f.at[1:])
@@ -263,7 +263,7 @@ def finding_fingerprint(t: CompiledTimeline, f: Finding) -> str:
         ]
         key = (s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), (cam.id, cam.offset_s, cam.duration_s) if cam else None, layouts)
     elif f.code == "MUTED_SPEECH":
-        for plan in planned_audio(t):
+        for plan in plans:
             s = plan.span.shot
             if plan.span.src.role != "system" and any(e.op.name == "audio-fx" and f.at == f"{s.id}:{e.op.id}" for e in plan.effects):
                 effects = [
@@ -287,12 +287,12 @@ def digest(key: tuple[object, ...]) -> str:
     return hashlib.sha256(msgspec.json.encode(key)).hexdigest()[:16]
 
 
+def speech_findings(t: CompiledTimeline, *keys: str) -> list[Finding]:
+    return [t.findings[i] for i in sorted({i for key in keys for i in t.speech_index.get(key, ())})]
+
+
 def issues(t: CompiledTimeline, j: JoinFlow) -> list[Finding]:
-    return [
-        f
-        for f in t.findings
-        if (f.code == "BROKEN_THOUGHT" and f.at == j.join) or (f.code == "MUTED_SPEECH" and f.at.startswith((j.left + ":", j.right + ":")))
-    ]
+    return speech_findings(t, j.join, j.left + ":", j.right + ":")
 
 
 def join_data(t: CompiledTimeline, j: JoinFlow, acoustic_issue: Finding | None = None) -> dict[str, object]:
@@ -398,7 +398,7 @@ def flow_receipt(before: CompiledTimeline, after: CompiledTimeline, words: Words
         covered.update(pair)
 
     def mutes(t: CompiledTimeline, key: str) -> list[Finding]:
-        return [f for f in t.findings if f.code == "MUTED_SPEECH" and f.at.startswith(key + ":")]
+        return speech_findings(t, key + ":")
 
     for key in dict.fromkeys((*new, *old)):
         if key in covered:

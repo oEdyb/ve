@@ -14,16 +14,19 @@ from PIL import Image, ImageDraw
 
 from vedit import media
 
+from . import klippt
 from .core.audio import RATE
 from .core.comments import Comment, position
 from .core.flow import Repair, analyze_joins
 from .core.ops import apply_ops, parse_op
+from .core.scene import klippt_unsupported
 from .core.schema import Refused
 from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, compile_timeline, resolve
 from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
 from .render import render
 from .store import atomic
+from .tiles import render_tiles
 
 
 def frame(t: CompiledTimeline, target: str | float | int) -> int:
@@ -53,9 +56,12 @@ def look_strip(project: CompiledTimeline, target: str | int, out_dir: Path) -> P
 
 def look_span(project: CompiledTimeline, start_s: float, end_s: float, out_dir: Path) -> Path:
     a, b = round(start_s * project.fps), min(project.frames, round(end_s * project.fps))
+    out = out_dir / f"span-{a}-{b}.png"
+    if render_tiles(project, a, b, out):
+        return out
     return render(
         project,
-        out_dir / f"span-{a}-{b}.png",
+        out,
         True,
         start=a,
         end=b,
@@ -244,6 +250,13 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
     return result
 
 
+def _stills(t: CompiledTimeline, frames: list[int], folder: Path) -> list[Path]:
+    if klippt.available() and not klippt_unsupported(t):
+        # ve-render has one warm worker. Parallel stills could overflow its queue and fall back to FFmpeg pixels.
+        return [look_at(t, f, folder) for f in frames]
+    return media.parallel(lambda f: render(t, folder / f"f{f}.png", True, backend="ffmpeg", start=f, end=f + 1, decoder_threads=1), frames)
+
+
 def storyboard(t: CompiledTimeline, folder: Path) -> Path:
 
     if not t.shots:
@@ -254,11 +267,11 @@ def storyboard(t: CompiledTimeline, folder: Path) -> Path:
     board = Image.new("RGB", (cols * 300, math.ceil(count / cols) * 332), "#101722")
     draw = ImageDraw.Draw(board)
     with TemporaryDirectory() as tmp:
-        for i in range(count):
-            shot = t.shots[round(i * (len(t.shots) - 1) / max(1, count - 1))]
-            f = (shot.start_frame + shot.end_frame) // 2
+        shots = [t.shots[round(i * (len(t.shots) - 1) / max(1, count - 1))] for i in range(count)]
+        frames = [(shot.start_frame + shot.end_frame) // 2 for shot in shots]
+        for i, (shot, f, still) in enumerate(zip(shots, frames, _stills(t, frames, Path(tmp)), strict=True)):
             x, y = i % cols * 300, i // cols * 332
-            with Image.open(look_at(t, f, Path(tmp))) as im:
+            with Image.open(still) as im:
                 im.thumbnail((294, 300))
                 board.paste(im, (x + (300 - im.width) // 2, y + (300 - im.height) // 2))
             active = [op for op, lo, hi in t.pins if lo <= f < hi]
@@ -333,35 +346,22 @@ def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, obj
     digest = hashlib.sha256(f"{src.sha256}:{src.media}:{key}:{a}:{b}:{shots}".encode()).hexdigest()[:16]
     path = folder / f"source-{digest}.jpg"
     folder.mkdir(parents=True, exist_ok=True)
-    for i in range(count):
-        seek = max(0, math.floor((a + i * step - src.offset_s) * fps + 1e-7) / fps)
-        stamp = src.offset_s + seek
+
+    def extract(seek: float) -> Image.Image:
+        scale = f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1"
+        args = ["ffmpeg", "-v", "error", "-threads", "1", "-ss", f"{seek:.9f}", "-i", src.media, "-frames:v", "1", "-vf", scale]
         try:
-            raw = media.run(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-ss",
-                    f"{seek:.9f}",
-                    "-i",
-                    src.media,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "png",
-                    "-",
-                ]
-            ).stdout
-            x, y = i % 6 * width, i // 6 * height
+            raw = media.run([*args, "-f", "image2pipe", "-vcodec", "png", "-"]).stdout
             with Image.open(io.BytesIO(raw)) as tile:
-                sheet.paste(tile, (x + (width - tile.width) // 2, y + (height - tile.height) // 2))
+                return tile.copy()
         except (media.ToolFailed, OSError, TimeoutExpired) as exc:
-            raise Refused(f"Cannot extract {key}@{stamp:.2f}s", "ve check") from exc
+            raise Refused(f"Cannot extract {key}@{src.offset_s + seek:.2f}s", "ve check") from exc
+
+    seeks = [max(0, math.floor((a + i * step - src.offset_s) * fps + 1e-7) / fps) for i in range(count)]
+    for i, (seek, tile) in enumerate(zip(seeks, media.parallel(extract, seeks), strict=True)):
+        stamp = src.offset_s + seek
+        x, y = i % 6 * width, i // 6 * height
+        sheet.paste(tile, (x + (width - tile.width) // 2, y + (height - tile.height) // 2))
         draw.rectangle((x + 5, y + height - 23, x + 150, y + height - 5), fill="black")
         draw.text((x + 9, y + height - 21), f"{key}@{stamp:.3f}s", fill="white")
         kept = next((s.id for s in shots if s.start_s <= stamp < s.end_s), None)

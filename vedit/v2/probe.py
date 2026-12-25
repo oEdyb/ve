@@ -1,4 +1,6 @@
+import math
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from vedit.v2.core.schema import BackendUnavailable
 
 from .cache import Cache
 from .core.schema import Refused, SourceTrack
+from .mp4_index import indexed_grid
 
 
 class Stream(msgspec.Struct):
@@ -25,6 +28,24 @@ class Stream(msgspec.Struct):
 class Info(msgspec.Struct):
     streams: list[Stream]
     format: dict[str, object]
+
+
+class Packet(msgspec.Struct):
+    pts_time: str = ""
+    flags: str = ""
+
+
+class Start(msgspec.Struct):
+    start_time: str = ""
+    time_base: str = ""
+    codec_name: str = ""
+    format_name: str = ""
+
+
+class Window(msgspec.Struct):
+    packets: list[Packet]
+    streams: list[Start]
+    format: Start
 
 
 def probe(path: Path) -> Info:
@@ -49,6 +70,74 @@ def grid(path: Path, v: Stream) -> tuple[int, bool]:
     return len(pts), any(abs(p - pts[0] - i * step) > tolerance for i, p in enumerate(pts))
 
 
+@lru_cache(maxsize=256)
+def _steady(path: Path, seconds: int, sha: str, stamp: tuple[int, int]) -> bool:
+    """Whether the decoder reports one picture format from the start. `stamp` drops the answer when the file changes."""
+    if sha:
+        return media.sha256(path) == sha
+    # The first filter writes the container's parameter sets, including later sample descriptions, into the stream beside in-band ones.
+    units = ["-map", "0:v:0", "-c", "copy", "-bsf:v", "h264_mp4toannexb,filter_units=pass_types=6|7", "-f", "data", "-"]
+    done = media.run(["ffmpeg", "-v", "error", "-t", str(seconds), "-i", path, *units], nice=True)
+    formats: set[bytes] = set()
+    for unit in done.stdout.split(b"\0\0\1")[1:]:
+        if unit[0] & 31 == 7:
+            formats.add(unit.rstrip(b"\0"))
+            continue
+        # SEI: a list of (type, size, payload). Type 47 rotates the picture.
+        body, i = unit.rstrip(b"\0").replace(b"\0\0\3", b"\0\0"), 1
+        while i < len(body) - 1:
+            header = [0, 0]
+            for field in (0, 1):
+                while body[i] == 255:
+                    header[field] += 255
+                    i += 1
+                header[field] += body[i]
+                i += 1
+            if header[0] == 47:
+                return False
+            i += header[1]
+    return len(formats) == 1 and not done.stderr
+
+
+def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") -> int:
+    """Whole second to input-seek to so canvas frames between `at` and `end` seconds decode the same as from zero. 0 means do not seek.
+
+    `sha` is the recorded hash of a file ve encoded itself, in one pass.
+    """
+    k = int(at) - 2
+    # Decoding a few seconds costs less than asking.
+    if k < 2:
+        return 0
+    entries = "format=format_name,start_time:stream=codec_name,start_time,time_base:packet=pts_time,flags"
+    window = ["-read_intervals", f"{k}%{at}", "-show_entries", entries]
+    try:
+        raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", *window, "-of", "json", path], nice=True).stdout
+        info = msgspec.json.decode(raw, type=Window)
+        stream = info.streams[0]
+        zero = float(info.format.start_time)
+        shown = [float(p.pts_time) - zero for p in info.packets if p.pts_time and "D" not in p.flags]
+        stat = path.stat()
+        if (
+            # These containers index keyframes. Others can land between them.
+            info.format.format_name.startswith(("mov,", "matroska,"))
+            and stream.time_base.startswith("1/")
+            # Unseeked plates count from their first frame, so it must be canvas frame 0.
+            and abs(float(stream.start_time) - zero) * fps < 0.49
+            and "K" in info.packets[0].flags
+            and shown[0] <= k
+            # fps repeats the latest frame. It needs one after the seek and no later than `at`, with a second to spare for decoder warmup.
+            and any(k + 1 <= x <= at for x in shown)
+            # FFmpeg rebuilds the graph when the picture format changes, which restarts fps and trim. Only H.264 is cheap to check.
+            and (sha or stream.codec_name == "h264")
+            # Doubling the checked length lets later cuts reuse the answer. FFmpeg reads a little past `end`.
+            and _steady(path, 2 ** math.ceil(math.log2(end + 4)), sha, (stat.st_size, stat.st_mtime_ns))
+        ):
+            return k
+    except (media.ToolFailed, msgspec.DecodeError, ValueError, IndexError, OSError):
+        pass
+    return 0
+
+
 def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, group: str = "", fps: int = 30) -> SourceTrack:
     path = path.resolve()
     sha = cache.file_fingerprint(path)
@@ -60,7 +149,8 @@ def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, grou
     rate = Fraction(0)
     normalized = None
     if video:
-        frames, vfr = grid(path, video)
+        # Rendered files keep the full packet scan: it also proves that every frame can be read back.
+        frames, vfr = indexed_grid(path, video.r_frame_rate, video.time_base, video.nb_frames) or grid(path, video)
         if vfr:
             name = f"{sha}-{fps}"
             out = cache.root / "cfr" / f"{name}.mp4"

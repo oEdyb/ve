@@ -105,35 +105,69 @@ def sample_for_source(span: AudioSpan, source_s: float) -> int:
     return span.origin + round((source_s - span.src.offset_s) * RATE / span.shot.speed)
 
 
+class PinnedEffect(msgspec.Struct, frozen=True):
+    op: Op
+    start: int
+    end: int
+    opts: dict[str, str]
+    target: str
+    whole: bool
+    owner: str
+
+
+def reaching(spans: tuple[AudioSpan, ...], pins: list[PinnedEffect]) -> list[list[PinnedEffect]]:
+    """The effects that can touch each span, in pin order. Owned effects only reach their own cut."""
+    owned: dict[str, list[int]] = {}
+    free: list[int] = []
+    for i, pin in enumerate(pins):
+        (owned.setdefault(pin.owner, []) if pin.owner else free).append(i)
+    free.sort(key=lambda i: pins[i].start)
+    result: list[list[PinnedEffect]] = [[] for _ in spans]
+    live: list[int] = []
+    entered = 0
+    # Lead, trail and blends reorder envelopes, so sweep by envelope start instead of span order.
+    for n in sorted(range(len(spans)), key=lambda n: spans[n].envelope[0]):
+        lo, hi = spans[n].envelope
+        while entered < len(free) and pins[free[entered]].start < hi:
+            live.append(free[entered])
+            entered += 1
+        live = [i for i in live if pins[i].end > lo]
+        result[n] = [pins[i] for i in sorted([*live, *owned.get(spans[n].shot.id, ())])]
+    return result
+
+
 def planned_audio(t: CompiledTimeline) -> tuple[PlannedAudio, ...]:
     c = t.doc.canvas
 
     def sample(frame: int) -> int:
         return sample_at(frame, c.fps_num, c.fps_den)
 
-    ids = {s.id for s in t.shots}
-    pins = [(op, sample(a), sample(b), options(op.args), track(op)) for op, a, b in t.pins if op.name in ("mute", "audio-fx")]
-    plans: list[PlannedAudio] = []
-    for span in audio_plan(t):
-        shot = span.shot
-        lo, hi = span.envelope
-        active: list[AppliedEffect] = []
-        for op, a, b, opts, target in pins:
-            if not matches_track(span.src, target):
-                continue
-            whole = op.args[0] in ids and not opts.keys() & {"dur", "to"}
+    pins: list[PinnedEffect] = []
+    for op, a, b in t.pins:
+        if op.name in ("mute", "audio-fx"):
+            opts = options(op.args)
+            whole = op.args[0] in t.shot_by_id and not opts.keys() & {"dur", "to"}
             owner = op.args[0] if whole else ""
             if op.name == "mute":
                 owner = opts.get("cut", owner)
-            if owner and owner != shot.id:
+            pins.append(PinnedEffect(op, sample(a), sample(b), opts, track(op), whole, owner))
+    spans = audio_plan(t)
+    plans: list[PlannedAudio] = []
+    for span, near in zip(spans, reaching(spans, pins), strict=True):
+        shot = span.shot
+        lo, hi = span.envelope
+        active: list[AppliedEffect] = []
+        for pin in near:
+            op, a, b, opts = pin.op, pin.start, pin.end, pin.opts
+            if not matches_track(span.src, pin.target):
                 continue
             soft = 0
             if op.name == "mute":
                 soft = min(hi - lo, round(duration(opts.get("soft", "12ms"), zero=True) * RATE))
-                if owner and b >= sample(shot.end_frame):
+                if pin.owner and b >= sample(shot.end_frame):
                     b = hi
             # Ramps retain their picture anchor even across audio handles.
-            if whole and "ramp" not in opts:
+            if pin.whole and "ramp" not in opts:
                 a, b = lo, hi
             if a < hi and b > lo:
                 active.append(AppliedEffect(op, a, b, soft))
