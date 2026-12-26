@@ -6,6 +6,7 @@ import msgspec
 import pytest
 
 from vedit.v2 import cli, play
+from vedit.v2.core import swarm
 from vedit.v2.core.ops import apply_batch, apply_ops, parse_op
 from vedit.v2.core.schema import AssetItem, CommitInfo, Conflict, CutItem, Op, ProjectDoc, SourceTrack
 from vedit.v2.core.swarm import collide
@@ -143,6 +144,52 @@ def test_collision_reports_first_pair_in_edit_order():
     with pytest.raises(Conflict) as exc:
         collide(left, right)
     assert str(exc.value) == "texts: hit [8,10) overlaps first [9,12)"
+
+
+def test_audio_merge_checks_each_effect_a_bounded_number_of_times(monkeypatch):
+    calls = 0
+    slot = swarm.effect_slot
+
+    def counted(op):
+        nonlocal calls
+        calls += 1
+        return slot(op)
+
+    monkeypatch.setattr(swarm, "effect_slot", counted)
+
+    def pins(offset, track):
+        for i in range(offset, 512, 2):
+            yield Op("audio-fx", (f"k{i}", "gain=1", f"track={track}"), f"afx{i}"), i, i + 1
+
+    collide(pins(0, "microphone"), [*pins(0, "system"), *pins(1, "all")])
+    assert calls < 768 * 4
+
+
+def test_audio_merge_preserves_first_overlap_before_later_target_conflict():
+    incoming = Op("audio-fx", ("k1", "gain=1", "track=microphone"), "new")
+    matched = Op("audio-fx", ("k1", "gain=1", "layer=match"), "matched")
+    earlier = Op("audio-fx", ("k2", "gain=1"), "earlier")
+    later = Op("audio-fx", ("k1", "gain=2", "track=microphone"), "later")
+    with pytest.raises(Conflict) as exc:
+        collide([(incoming, 0, 3)], [(matched, 0, 3), (earlier, 2, 4), (later, 5, 6)])
+    assert str(exc.value) == "audio_fx: new [0,3) overlaps earlier [2,4)"
+
+
+def test_audio_merge_only_fails_on_malformed_effect_when_reached():
+    incoming = (Op("audio-fx", ("k1", "gain=1"), "new"), 0, 3)
+    overlap = (Op("audio-fx", ("k2", "gain=2"), "first"), 2, 4)
+    target = (Op("audio-fx", ("k1", "gain=3"), "same"), 5, 6)
+    malformed = (Op("audio-fx", (), "broken"), 7, 8)
+    with pytest.raises(Conflict) as exc:
+        collide([incoming], [overlap, malformed])
+    assert str(exc.value) == "audio_fx: new [0,3) overlaps first [2,4)"
+    with pytest.raises(Conflict) as exc:
+        collide([incoming], [target, malformed])
+    assert str(exc.value) == "audio-fx target k1 (new, same)"
+    with pytest.raises(IndexError, match="tuple index out of range"):
+        collide([incoming], [malformed, overlap])
+    with pytest.raises(IndexError, match="tuple index out of range"):
+        collide([incoming], [malformed])
 
 
 def test_audio_target_conflict_even_without_overlap():
