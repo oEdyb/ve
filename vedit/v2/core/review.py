@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Sequence
+from functools import cached_property
 
 import msgspec
 
@@ -146,6 +147,42 @@ def _comment_frames(t: CompiledTimeline, comments: Sequence[Comment]) -> list[tu
     return located
 
 
+class _FindingIndex:
+    def __init__(self, t: CompiledTimeline):
+        self.findings = t.findings
+
+    @cached_property
+    def exact(self) -> dict[str, list[int]]:
+        positions: dict[str, list[int]] = {}
+        for i, finding in enumerate(self.findings):
+            positions.setdefault(finding.at, []).append(i)
+        return positions
+
+    @cached_property
+    def supported(self) -> bool:
+        # Saved addresses can nest without limit. Bound both prefix storage and
+        # the number of times one finding can be visited through its ancestors.
+        return all(f.at.count(":") <= 4 for f in self.findings)
+
+    @cached_property
+    def children(self) -> dict[str, list[int]]:
+        owners: dict[str, list[int]] = {}
+        for at, positions in self.exact.items():
+            end = at.find(":")
+            while end >= 0:
+                owners.setdefault(at[:end], []).extend(positions)
+                end = at.find(":", end + 1)
+        return owners
+
+    def count(self, cuts: set[str], joins: set[str], beats: list[str]) -> int:
+        # Deduplicate multiple matches, but keep identical findings at different positions.
+        positions = {i for key in cuts | joins | set(beats) for i in self.exact.get(key, ())}
+        if self.children:
+            for cut in cuts:
+                positions.update(self.children.get(cut, ()))
+        return len(positions)
+
+
 def _review(
     t: CompiledTimeline,
     x: Section,
@@ -158,6 +195,7 @@ def _review(
     status: dict[str, bool],
     places: list[BeatPlace],
     summary: bool = False,
+    finding_index: _FindingIndex | None = None,
 ) -> dict[str, object]:
     cuts: list[str] = []
     last = -1
@@ -188,9 +226,14 @@ def _review(
         if frame is not None and any(a <= frame < b for a, b in frames):
             selected.append(place.beat.id)
     lost = [bid for bid in selected if not status[bid]]
-    # Findings name a join, a beat, a cut, or something inside a cut as "cut:item". Branch cut ids contain a colon too.
-    named = joins | ids | set(selected)
-    findings = [f for f in t.findings if f.at in named or any(c == ":" and f.at[:i] in ids for i, c in enumerate(f.at))]
+    # A single section or a broad span is cheaper to scan directly.
+    if not summary or finding_index is None or len(ids) >= len(t.findings) or not finding_index.supported:
+        named = joins | ids | set(selected)
+        findings = [f for f in t.findings if f.at in named or any(c == ":" and f.at[:i] in ids for i, c in enumerate(f.at))]
+        issue_count = len(findings)
+    else:
+        findings = []
+        issue_count = finding_index.count(ids, joins, selected)
     result: dict[str, object] = dict(
         name=x.name,
         title=x.title,
@@ -198,7 +241,7 @@ def _review(
         duration_s=sum(b - a for a, b in frames) / t.fps,
         cuts=len(cuts),
         beats=dict(total=len(selected), kept=len(selected) - len(lost), lost=len(lost)),
-        issue_count=len(findings),
+        issue_count=issue_count,
         open_comments=len(notes),
     )
     if summary:
@@ -304,13 +347,14 @@ def digest(
 ) -> dict[str, object]:
     status, places = beat_status(t, words), beat_places(t, words)
     comments = _comment_frames(t, open_comments) if t.doc.sections else []
+    finding_index = _FindingIndex(t) if len(t.doc.sections) > 1 and t.findings else None
     first_by_name = {x.name: x for x in reversed(t.doc.sections)}
     return dict(
         rev=t.doc.rev,
         duration_s=t.frames / t.fps,
         cuts=len(t.shots),
         sections=[
-            _review(t, x, _frames(t, first_by_name[x.name], words), words, [], comments, False, limit, status, places, True)
+            _review(t, x, _frames(t, first_by_name[x.name], words), words, [], comments, False, limit, status, places, True, finding_index)
             for x in t.doc.sections
         ],
         findings=[
