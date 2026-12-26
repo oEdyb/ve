@@ -1,4 +1,5 @@
 import os
+import signal
 import struct
 import sys
 import wave
@@ -262,7 +263,7 @@ def test_pcm_probe_cache_follows_file_changes_and_retries_failures(tmp_path, mon
         wav.setparams((1, 2, 48000, 0, "NONE", ""))
         wav.writeframes(bytes(400))
     # Vary just one field at a time without depending on the filesystem's timestamp resolution.
-    stat = SimpleNamespace(st_dev=1, st_ino=2, st_size=path.stat().st_size, st_mtime_ns=3, st_ctime_ns=4)
+    stat = SimpleNamespace(st_mode=path.stat().st_mode, st_dev=1, st_ino=2, st_size=path.stat().st_size, st_mtime_ns=3, st_ctime_ns=4)
     stamp = renderer._pcm_stamp
     monkeypatch.setattr(renderer, "_pcm_stamp", lambda _: stamp(stat))
     pcm = Stream("audio", codec_name="pcm_s16le")
@@ -387,6 +388,48 @@ def test_directory_swap_during_probe_cannot_cache_another_files_codec(tmp_path, 
         first = renderer._seekable_pcm(path, 48000)
     assert not renderer._seekable_pcm(path, 48000)
     assert not first
+
+
+@pytest.mark.parametrize("stage", ["pin", "probe"])
+def test_pcm_seek_rejects_pipe_swapped_in_after_file_check(tmp_path, monkeypatch, stage):
+    from vedit.v2 import render as renderer
+
+    path = tmp_path / "take.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", ""))
+        wav.writeframes(bytes(200))
+
+    local, codec = renderer._local_wav, renderer._pcm_codec
+
+    def swap():
+        path.unlink()
+        os.mkfifo(path)
+
+    def check(name):
+        result = local(name)
+        swap()
+        return result
+
+    def probe(*args):
+        swap()
+        return codec(*args)
+
+    if stage == "pin":
+        monkeypatch.setattr(renderer, "_local_wav", check)
+    else:
+        monkeypatch.setattr(renderer, "_pcm_codec", probe)
+
+    def timeout(*_):
+        pytest.fail("PCM verification blocked opening a replacement pipe")
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(2)
+        with renderer._PcmInputs(True) as pcm, pytest.raises(Refused, match="Audio input changed"):
+            pcm.pin(path, 100)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def test_pcm_seek_reads_the_verified_file_even_if_parent_is_swapped(doc, tmp_path, monkeypatch):

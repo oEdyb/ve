@@ -305,7 +305,14 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot, discard: int = 0) 
     return f"asetnsamples=n={RAMP_PACKET}:p=0,{trim}aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
+def _open_pcm(path: Path) -> BufferedReader:
+    # A regular recording can become a pipe after is_file(). Keep regular-file symlinks valid.
+    return open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK))
+
+
 def _pcm_stamp(stat: os.stat_result) -> tuple[int, ...]:
+    if not S_ISREG(stat.st_mode):
+        raise Refused("Audio input changed during verification", "Render again")
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
@@ -314,7 +321,7 @@ def _pcm_codec(path: Path, stamp: tuple[int, ...], program: tuple[object, ...]) 
     """FFmpeg may discover compressed frames even under an ordinary PCM header."""
     # A parent directory can be swapped and restored without touching the file.
     # Give FFprobe a descriptor for the same recording whose header we checked.
-    with path.open("rb") as wav:
+    with _open_pcm(path) as wav:
         if _pcm_stamp(os.fstat(wav.fileno())) != stamp:
             raise OSError("Audio input changed before codec detection")
         streams = probe(wav).streams
@@ -332,8 +339,9 @@ def _seekable_pcm(path: Path, end: int, opened: BinaryIO | None = None) -> bool:
     if opened is None and not _local_wav(path):
         return False
     try:
-        with path.open("rb") if opened is None else nullcontext(opened) as wav:
+        with _open_pcm(path) if opened is None else nullcontext(opened) as wav:
             stat = os.fstat(wav.fileno())
+            stamp = _pcm_stamp(stat)
             size = stat.st_size
             # FFmpeg uses the first fmt chunk while Python wave accepts a later override.
             # Recognize the simple writer layout directly and defer everything else to FFmpeg.
@@ -349,7 +357,6 @@ def _seekable_pcm(path: Path, end: int, opened: BinaryIO | None = None) -> bool:
                 tag, count = struct.unpack("<4sI", wav.read(8))
             if tag != b"data" or count % align or count < end * align or wav.tell() + count != size:
                 return False
-            stamp = _pcm_stamp(stat)
         return _pcm_codec(path.absolute(), stamp, _executable("ffprobe"))
     except media.ToolStopped:
         raise
@@ -370,7 +377,7 @@ class _PcmInputs(ExitStack):
             return None
         try:
             with ExitStack() as pending:
-                wav = pending.enter_context(path.open("rb"))
+                wav = pending.enter_context(_open_pcm(path))
                 fd = wav.fileno()
                 stamp = _pcm_stamp(os.fstat(fd))
                 if fd < 3 or not _seekable_pcm(path, end, wav):
