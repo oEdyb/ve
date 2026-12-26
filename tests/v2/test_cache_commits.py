@@ -585,3 +585,22 @@ def test_gc_evicts_the_oldest_entry_across_project_aliases(tmp_path, registered)
         assert (real / ".ve/cache/audio/new.m4a").read_bytes() == b"abc"
     finally:
         cache.db.close()
+
+
+def test_eviction_ignores_a_folder_linked_back_to_the_cache_root(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        entry = cache.soundtrack("old")
+        entry.parent.mkdir()
+        entry.write_bytes(b"old")
+        cache.register("old", "audio:old", entry)
+        entry.unlink()
+        entry.parent.rmdir()
+        entry.parent.symlink_to(".")  # A link in the cache root to the root itself.
+        unrelated = cache.root / entry.name
+        unrelated.write_bytes(b"keep me")
+        cache.evict_lru(0)
+        assert unrelated.read_bytes() == b"keep me"
+        assert cache.verify() == ["old"]
+    finally:
+        cache.db.close()

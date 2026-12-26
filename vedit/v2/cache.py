@@ -191,9 +191,10 @@ class Cache:
         """The folder in a stored entry path that is this cache's root, whichever alias registered it.
 
         A project opened through a symlink stores paths under that spelling. Match by the root's identity,
-        nearest first. Only the root may be reached through symlinks; folders below it are opened without following.
+        shallowest first: a folder inside the cache that links back to the root also matches, and starting
+        there would skip the no-follow walk below it. Only the root may be reached through symlinks.
         """
-        for folder in path.parents:
+        for folder in reversed(path.parents):
             try:
                 found = os.stat(folder)
             except OSError:
