@@ -18,7 +18,7 @@ import numpy as np
 
 from vedit import media
 
-from .cache import Cache, RedirectedCache, file_stamp, persistent_stamp
+from .cache import Cache, file_stamp, persistent_stamp
 from .core.map import Signals
 from .core.schema import SourceTrack
 from .core.timeline import CompiledTimeline, Shot, audio_sources, audio_window
@@ -362,12 +362,7 @@ class CurveWorker:
             missing[kind].update({key: job for key, job in found.items() if time.monotonic() >= self.failed.get(key, -math.inf) + RETRY_S})
             return values
 
-        try:
-            signals = analyze_timeline(t, self.root, curve=read)
-        except RedirectedCache:
-            # The cache refuses a linked folder. Open the stage without curves rather than fail it: nothing is read,
-            # decoded or written there, and renders and `ve show map` still report the refusal and its fix.
-            return Signals(bucket_s=0.5, audio=[], motion=[]), None
+        signals = analyze_timeline(t, self.root, curve=read)
         if not any(missing.values()):
             return signals, None
         self._request(missing["audio"], missing["motion"])

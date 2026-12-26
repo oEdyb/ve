@@ -22,10 +22,10 @@ from PIL import Image
 from vedit import media
 
 from . import comments, inspect, play_cache
-from .cache import Cache
+from .cache import Cache, RedirectedCache
 from .core.comments import MissingComment, Words
 from .core.diff import diff_timelines
-from .core.map import timeline_map
+from .core.map import Signals, timeline_map
 from .core.ops import FIELDS, op_label, options, versioned
 from .core.schema import Conflict, ProjectDoc, Refused, valid_agent
 from .core.timeline import CompiledTimeline, compile_timeline, resolve
@@ -184,7 +184,12 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
                 end_s=hi / fps,
             )
         )
-    signals, pending = curves.analyze(t) if curves else (analyze_timeline(t, root), None)
+    try:
+        signals, pending = curves.analyze(t) if curves else (analyze_timeline(t, root), None)
+    except RedirectedCache:
+        # The cache refuses a linked folder. Open the stage without curves rather than fail it: nothing is read, decoded
+        # or written there, and renders and `ve show map` still report the refusal and its fix.
+        signals, pending = Signals(bucket_s=0.5, audio=[], motion=[]), None
     tmap = timeline_map(t, signals=signals, include_signals=True)
     raw = cast(list[dict[str, float]], tmap["visual_droughts"])
     droughts = [dict(start_s=d["from_s"], end_s=d["to_s"], duration_s=d["duration_s"]) for d in raw]
