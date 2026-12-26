@@ -3,6 +3,7 @@
 import hashlib
 import math
 import os
+import stat
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -105,26 +106,28 @@ def _scores(root: Path, source: str, a: float, b: float) -> npt.NDArray[np.float
     path = Path(source)
     if ":" in source.partition("/")[0] or not Path("/proc/self/fd").is_dir():
         return _motion(source, a, b)
+    # A FIFO can replace a regular file after is_file(). Never block the
+    # probe, and close rejected inputs before the normal FFmpeg fallback.
     try:
-        stream = path.open("rb") if path.is_file() else None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if path.is_file() else None
     except OSError:
-        stream = None
-    if stream is None:
-        return _motion(source, a, b)
-    with stream:
-        if stream.read(8)[4:] != b"ftyp":
-            return _motion(source, a, b)
-        fd = stream.fileno()
-        pinned = Path(f"/proc/self/fd/{fd}")
-        return measurements(
-            path,
-            root,
-            "motion",
-            ("gray-64x36-4fps-v2", a, b),
-            np.dtype("<f8"),
-            lambda: _motion(str(pinned), a, b, (fd,)),
-            pinned=pinned,
-        )
+        fd = None
+    if fd is not None:
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode) and os.read(fd, 8)[4:] == b"ftyp":
+                pinned = Path(f"/proc/self/fd/{fd}")
+                return measurements(
+                    path,
+                    root,
+                    "motion",
+                    ("gray-64x36-4fps-v2", a, b),
+                    np.dtype("<f8"),
+                    lambda: _motion(str(pinned), a, b, (fd,)),
+                    pinned=pinned,
+                )
+        finally:
+            os.close(fd)
+    return _motion(source, a, b)
 
 
 def candidates(

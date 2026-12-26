@@ -536,3 +536,45 @@ def test_motion_preserves_fractional_scores_and_rejects_bad_payloads(tmp_path, m
         check()
         check()
         assert len(calls) == before + 1
+
+
+@requires_motion_cache
+def test_motion_probe_does_not_block_when_a_fifo_replaces_the_recording(tmp_path, monkeypatch):
+    import errno
+    import os
+    from types import SimpleNamespace
+
+    from vedit.v2.tools.builtin.analyze import _scores
+
+    source = tmp_path / "screen.mp4"
+    source.write_bytes(b"\0\0\0\x10ftypisom0000")
+    original_open = os.open
+    opened = []
+
+    def swap(path, flags, *args, **kwargs):
+        if Path(path) != source:
+            return original_open(path, flags, *args, **kwargs)
+        # Never attempt a blocking open on the real FIFO, even on regression.
+        assert flags & os.O_NONBLOCK
+        source.unlink()
+        os.mkfifo(source)
+        fd = original_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def decode(args, **kwargs):
+        assert len(opened) == 1
+        with pytest.raises(OSError) as exc:
+            os.fstat(opened[0])
+        assert exc.value.errno == errno.EBADF
+        assert args[args.index("-i") + 1] == str(source) and not kwargs.get("pass_fds")
+        return SimpleNamespace(stdout=bytes(64 * 36) + bytes([10]) * (64 * 36))
+
+    def reject_read(fd, size):
+        pytest.fail("The probe must reject the FIFO before reading it")
+
+    monkeypatch.setattr(os, "read", reject_read)
+    monkeypatch.setattr(os, "open", swap)
+    monkeypatch.setattr(media, "run", decode)
+    assert _scores(tmp_path, str(source), 0, 0.5).tolist() == [10]
+    assert not list(tmp_path.glob(".ve/cache/motion-*.json"))
