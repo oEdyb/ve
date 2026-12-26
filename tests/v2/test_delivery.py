@@ -64,7 +64,7 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
 
     def follow_by_default(src, dst, **kwargs):
         # Some systems follow the source symlink unless explicitly told otherwise.
-        if src == track and kwargs.get("follow_symlinks", True):
+        if src in (track, track.name) and kwargs.get("follow_symlinks", True):
             src = track.resolve()
         return link(src, dst, **kwargs)
 
@@ -84,6 +84,31 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
         assert track.read_bytes() == original.read_bytes()
 
 
+@pytest.mark.parametrize("intact", [True, False])
+def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, monkeypatch, intact):
+    export, _ = video_export
+    good = export([1, 2])
+    directory = tmp_path / ".ve/cache/audio"
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    [track] = moved.glob("*.m4a")
+    if not intact:
+        track.write_bytes(b"other project")
+    before = track.read_bytes()
+    run = media.run
+    mixes = []
+
+    def counted(args, **kwargs):
+        if "aac" in args:
+            mixes.append(args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", counted)
+    assert export([1, 2]) == good
+    assert track.read_bytes() == before
+    assert len(mixes) == 1
+
+
 @pytest.mark.parametrize("failure", ["link", "register"])
 def test_soundtrack_cache_failure_still_delivers_fresh_audio(video_export, tmp_path, monkeypatch, failure):
     export, _ = video_export
@@ -95,7 +120,7 @@ def test_soundtrack_cache_failure_still_delivers_fresh_audio(video_export, tmp_p
     mixes = []
 
     def protected_link(src, dst, **kwargs):
-        if src == track and failure == "link":
+        if src in (track, track.name) and failure == "link":
             raise PermissionError("protected hardlink")
         return link(src, dst, **kwargs)
 

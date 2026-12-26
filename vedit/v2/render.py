@@ -1278,6 +1278,16 @@ def _tools() -> bytes:
     return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
+@contextmanager
+def _cache_directory(folder: Path) -> Generator[int]:
+    # O_NOFOLLOW on a file alone would still follow a redirected cache directory.
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
 def _soundtrack(
     t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path, tools: bytes | None = None
 ) -> Path:
@@ -1289,7 +1299,8 @@ def _soundtrack(
     with suppress(OSError, sqlite3.Error):
         if key and cache.reusable(key, path):
             cached = folder / "cached.m4a"
-            os.link(path, cached, follow_symlinks=False)
+            with _cache_directory(path.parent) as directory:
+                os.link(path.name, cached, src_dir_fd=directory, follow_symlinks=False)
             with suppress(OSError, sqlite3.Error, Refused):
                 # Stream copy would carry damaged audio into the export. The kind column holds the hash.
                 kind = f"audio:{_delivery_digest(cached)[1]}"
@@ -1306,8 +1317,11 @@ def _soundtrack(
             path.parent.mkdir(exist_ok=True)
             entry = folder / "entry.m4a"
             entry.hardlink_to(encoded)
-            entry.replace(path)
-            cache.register(key, f"audio:{media.sha256(encoded)}", path)
+            with _cache_directory(path.parent) as directory:
+                os.replace(entry, path.name, dst_dir_fd=directory)
+                if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+                    return encoded
+                cache.register(key, f"audio:{media.sha256(encoded)}", path)
             cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
@@ -1488,15 +1502,10 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
 
 @contextmanager
 def _cached_delivery(path: Path, size: int) -> Generator[BufferedReader]:
-    # O_NOFOLLOW on the file alone would still follow a redirected delivery directory.
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        with _delivery_file(path, directory=directory) as (source, stamp):
-            if stamp[0] != size:
-                raise Refused("Cached export changed size", "Render again")
-            yield source
-    finally:
-        os.close(directory)
+    with _cache_directory(path.parent) as directory, _delivery_file(path, directory=directory) as (source, stamp):
+        if stamp[0] != size:
+            raise Refused("Cached export changed size", "Render again")
+        yield source
 
 
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
