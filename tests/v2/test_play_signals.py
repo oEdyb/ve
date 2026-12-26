@@ -472,3 +472,30 @@ def test_identical_sources_at_two_paths_keep_their_own_curves(tmp_path, monkeypa
     stage_state(tmp_path, curves=worker)
     until(lambda: not worker.threads)
     assert stage_state(tmp_path, curves=worker)["signals"] == expected
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink"])
+def test_a_cached_curve_that_is_not_a_plain_file_is_decoded_again(project, tmp_path, kind):
+    """A pipe would hang the state request, and a link could point at any curve. Both count as missing."""
+    expected = stage_state(project)["signals"]
+    target = sorted((project / ".ve/cache").glob("signals-*.json"))[0]
+    target.unlink()
+    if kind == "fifo":
+        os.mkfifo(target)
+    else:
+        (tmp_path / "other.json").write_text(json.dumps([0.0] * 400))
+        target.symlink_to(tmp_path / "other.json")
+    worker = signals.CurveWorker(project, threading.Event())
+    answers = []
+    reader = threading.Thread(target=lambda: answers.append(stage_state(project, curves=worker)), daemon=True)
+    reader.start()
+    reader.join(10)
+    if reader.is_alive():
+        with open(target, "wb"):  # Let the stuck reader go.
+            pass
+        reader.join(5)
+        pytest.fail("the state request hung on the pipe")
+    assert answers[0]["signals_pending"]
+    until(lambda: not worker.threads)
+    assert stage_state(project, curves=worker)["signals"] == expected
+    assert target.is_file() and not target.is_symlink()

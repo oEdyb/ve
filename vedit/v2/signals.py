@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import math
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -77,6 +78,19 @@ def _signal_key(sha: str, kind: str, tile: int | None = None) -> str:
     return "signals-" + hashlib.sha256(f"{sha}:{kind}:{version}".encode()).hexdigest()[:16]
 
 
+def _read_cached(file: Path) -> bytes:
+    """Read a cached curve. A pipe would block the request and a link could point anywhere: both count as missing."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(file, flags)
+    except OSError as e:
+        raise FileNotFoundError(file) from e
+    with open(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise FileNotFoundError(file)
+        return f.read()
+
+
 def _identity(path: Path, sha: str) -> str:
     """The live edit trusts a stored digest without reading the file, like its preview does since a replacement can keep
     the name, size and modification time. Tie the digest to the file actually there, so a replacement decodes again."""
@@ -92,7 +106,7 @@ def cached_loud_peaks(
             continue
         try:
             file = root / ".ve/cache" / (_signal_key(_identity(root / track.media, track.sha256), "audio") + ".json")
-            values = msgspec.json.decode(file.read_bytes(), type=list[float])
+            values = msgspec.json.decode(_read_cached(file), type=list[float])
         except (OSError, msgspec.DecodeError):
             continue
         lo = max(0, math.ceil((start_s - track.offset_s) * 4))
@@ -146,7 +160,7 @@ def _curve(
         key = _signal_key(sha, kind, tile)
         file = cache.root / f"{key}.json"
         try:
-            return msgspec.json.decode(file.read_bytes(), type=list[float] | None)
+            return msgspec.json.decode(_read_cached(file), type=list[float] | None)
         except (FileNotFoundError, msgspec.DecodeError):
             if missing is not None:
                 missing[key] = src, kind, tile
