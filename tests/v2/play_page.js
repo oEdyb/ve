@@ -158,7 +158,61 @@ async function openComments() {
   return { rows, comments, run, checkSelection };
 }
 
+async function replyAcrossPanes(ok, id = "c5") {
+  const { rows, run, checkSelection } = await openComments();
+  await page.openCompare({ alt: null, rev: 2 });
+  await answer(states().at(-1), snap(2, { current: false }));
+  run("selectNote('c4')");
+  rows.children[0].children.at(-1).value = "first reply";
+  rows.children[0].children.at(-1).onkeydown({ key: "Enter", preventDefault() {} });
+  run("activate(A)");
+  page.A.notes = { comments: [{ ...page.B.notes.comments[3], id }] };
+  run("A.notes.on = snapId(A.S); drawNotes(); selectNote(A.notes.comments[0].id)");
+  const box = rows.children[0].children.at(-1);
+  document.activeElement = box;
+  box.value = "unfinished reply";
+  box.oninput();
+  await answer(sent("/api/comments/c4/reply")[0], { ok, error: "offline" }, ok);
+  await answer(sent("/api/comments").at(-1), { comments: [] });
+  assert.equal(ids["f-resolved"].classList.contains("on"), true);
+  checkSelection(id);
+  assert.equal(rows.children[0].children.at(-1), box);
+  assert.equal(box.value, "unfinished reply");
+  if (!ok) assert.equal(run("replies.get('c4')"), id === "c4" ? "unfinished reply" : "first reply");
+  if (!ok && id === "c4") {
+    let copied;
+    context.navigator.clipboard = { writeText: async (text) => { copied = text; } };
+    const copy = ids.toast.children[1];
+    assert.equal(copy.textContent, "Copy text");
+    copy.onclick({ stopPropagation() {} });
+    assert.equal(copied, "first reply");
+  }
+}
+
 const scenarios = {
+  async resolved_reply_preserves_another_revision_draft() {
+    await replyAcrossPanes(true);
+  },
+
+  async failed_reply_preserves_another_revision_draft() {
+    await replyAcrossPanes(false);
+  },
+
+  async failed_reply_does_not_overwrite_newer_text_on_the_same_note() {
+    await replyAcrossPanes(false, "c4");
+  },
+
+  async resolved_reply_still_reopens_the_selected_thread() {
+    const { rows, run, checkSelection } = await openComments();
+    run("selectNote('c4')");
+    rows.children[0].children.at(-1).value = "reopen";
+    rows.children[0].children.at(-1).onkeydown({ key: "Enter", preventDefault() {} });
+    await answer(sent("/api/comments/c4/reply")[0], { ok: true });
+    await answer(sent("/api/comments").at(-1), { comments: [{ ...page.B.notes.comments[3], status: "open" }] });
+    assert.equal(ids["f-open"].classList.contains("on"), true);
+    checkSelection("c4");
+  },
+
   async retarget_clears_comment_selection_even_if_reload_fails() {
     const { run, checkSelection } = await openComments();
     page.retarget(page.B, { alt: null, rev: null });

@@ -1291,14 +1291,18 @@ async function change(c, path, method, body) {
 }
 
 async function sendReply(c, box) {
-  const text = box.value;
+  const pane = active, text = box.value;
   replies.delete(c.id);
-  if (await change(c, "/reply", "POST", { text, by: "human", version: c.version })) {
-    if (c.status === "resolved") setFilter("open"); // a reply reopens the thread
+  const saved = await change(c, "/reply", "POST", { text, by: "human", version: c.version });
+  const stillSelected = pane === active && selected === c.id;
+  if (saved) {
+    if (stillSelected && c.status === "resolved") setFilter("open"); // a reply reopens the thread
     return;
   }
+  // The same note can be visible on both sides of Compare. Never replace a newer draft.
+  if (replies.has(c.id)) return offerText("Reply not saved", text);
   replies.set(c.id, text);
-  drawNotes();
+  if (stillSelected) drawNotes();
 }
 
 const setStatus = (c, status) => change(c, "", "PATCH", { status, by: "human", version: c.version });
