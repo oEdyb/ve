@@ -979,6 +979,71 @@ def _append_tracks(
     return replace(doc, tracks=tracks, counters={**doc.counters, prefix: num}), [op.name for op in added]
 
 
+def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:
+    # For a couple of edits, ordered lookup can stop before scanning a large lane.
+    if len(ops) < 4 or any(FIELDS.get(op.name) != "audio_fx" for op in ops):
+        return None
+
+    items = doc.tracks.audio_fx
+    if any(not item.args for item in items):
+        return None  # Ordered edits can skip unrelated malformed effects.
+
+    targets: set[tuple[str, str]] = set()
+    cuts: set[str] | None = None
+    for op in ops:
+        key = op.args[0]
+        owner = options(op.args).get("cut") if op.name == "mute" else None
+        if owner or CUT_ID.fullmatch(key):
+            if cuts is None:
+                cuts = {cut.id for cut in doc.cuts}
+            if (owner or key) not in cuts:
+                raise Refused("Unknown cut", "ve show cuts")
+        if op.name != "mute":
+            targets.add((op.name, key))
+
+    # Gains and ducks replace by target and track. Mutes accumulate, even across
+    # branches, so keep their positions and deduplicate only local arguments.
+    lane: dict[int | tuple[str, str, str], Op] = {}
+    mutes: set[tuple[str, ...]] = set()
+    for i, item in enumerate(items):
+        if item.name == "mute" and item.id.startswith(namespace):
+            mutes.add(item.args)
+        if (item.name, item.args[0]) in targets:
+            slot = (item.name, item.args[0], track(item))
+            if slot in lane:
+                return None  # Ordered application resolves ambiguous existing effects.
+            lane[slot] = item
+        else:
+            lane[i] = item
+
+    prefix = namespace + PREFIX["audio_fx"]
+    num = doc.counters.get(prefix, 1)
+    changes: list[str] = []
+    for i, op in enumerate(ops, len(items)):
+        item_id = f"{prefix}{num}"
+        if op.name == "mute":
+            if op.args in mutes:
+                continue
+            mutes.add(op.args)
+            lane[i] = replace(op, id=item_id)
+        else:
+            slot = (op.name, op.args[0], track(op))
+            old = lane.get(slot)
+            if old and old.id.startswith(namespace):
+                if old.args == op.args:
+                    continue
+                item_id = old.id
+            # Replacements move to the end and consume a counter even when reusing an ID.
+            lane.pop(slot, None)
+            lane[slot] = replace(op, id=item_id)
+        changes.append(op.name)
+        num += 1
+    if not changes:
+        return doc, []
+    tracks = replace(doc.tracks, audio_fx=tuple(lane.values()))
+    return replace(doc, tracks=tracks, counters={**doc.counters, prefix: num}), changes
+
+
 def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
     """Filter each lane once for bulk removals, including undo by author."""
     if len(ops) < 2 or not all(op.name == "remove" and op.args for op in ops):
@@ -1009,8 +1074,8 @@ def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
 def apply_batch(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
 ) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
-    if appended := _append_tracks(doc, ops, namespace):
-        current, changes = appended
+    if tracks := _append_tracks(doc, ops, namespace) or _batch_audio(doc, ops, namespace):
+        current, changes = tracks
         recorded = tuple(ops)
     elif (current := _remove_tracks(doc, ops)) is not None:
         changes, recorded = ["remove"] * len(ops), tuple(ops)
