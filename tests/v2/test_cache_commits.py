@@ -881,8 +881,9 @@ def test_legacy_alias_cannot_shift_eviction_to_a_root_file(tmp_path):
         cache.db.close()
 
 
+@pytest.mark.parametrize("key", ["old", "å" * 64])
 @pytest.mark.parametrize("error", [None, OSError, RuntimeError])
-def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path, monkeypatch, error):
+def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path, monkeypatch, error, key):
     from pathlib import Path
 
     real = tmp_path / "real"
@@ -890,7 +891,7 @@ def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path, monk
     alias = tmp_path / "alias"
     alias.symlink_to(real)
     cache = Cache(real)
-    entry = cache.soundtrack("old")
+    entry = cache.soundtrack(key)
     entry.parent.mkdir()
     entry.write_bytes(b"abc")
     legacy = alias / entry.relative_to(real)
@@ -913,5 +914,29 @@ def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path, monk
         assert failed == bool(error)
         assert cache.evict_lru(0) == []
         assert entry.read_bytes() == b"abc"
+    finally:
+        cache.db.close()
+
+
+def test_registration_skips_unrelated_pins_and_checks_the_whole_filename(tmp_path):
+    cache = Cache(tmp_path)
+    entry = cache.chunk("a" * 64)
+    entry.parent.mkdir()
+    entry.touch()
+    try:
+        # Even an unreadable alias with the same suffix must not pin a different name.
+        with cache.db:
+            cache.db.executemany(
+                "INSERT INTO artifacts VALUES(?,?,?,?,?,?)",
+                ((str(i), "cfr", str(cache.root / f"{i:064x}-30.mp4"), 1, 0, 1) for i in range(1000)),
+            )
+            cache.db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)", ("other", "chunk", str(cache.chunk("b" + entry.stem)), 1, 0, 1))
+        # Interrupt a full scan of the pins. An indexed lookup takes far fewer than 1000 VM instructions.
+        cache.db.set_progress_handler(lambda: 1, 1000)
+        try:
+            cache.register("new", "chunk", entry)
+        finally:
+            cache.db.set_progress_handler(None, 0)
+        assert cache.evict_lru(0) == ["new"]
     finally:
         cache.db.close()
