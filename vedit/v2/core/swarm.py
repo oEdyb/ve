@@ -191,6 +191,7 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
     incoming: list[Pin] = []
     fields: dict[str, list[Op]] = {}
     current = compile_timeline(head, words)
+    pins_by_id: dict[str, list[Pin]] | None = None
     cut_ids = {c.id for c in head.cuts}
     for op in ops:
         if op.name in CUTS | {"words", "promote", "merge", "accept"}:
@@ -216,7 +217,11 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
             else:
                 if target in changed:
                     raise Conflict(f"Changed item {target}", TRACKS)
-                incoming.extend(p for p in current.pins if p[0].id == target)
+                if pins_by_id is None:
+                    pins_by_id = {}
+                    for pin in current.pins:
+                        pins_by_id.setdefault(pin[0].id, []).append(pin)
+                incoming.extend(pins_by_id.get(target, ()))
         elif op.name in FIELDS:
             fields.setdefault(FIELDS[op.name], []).append(replace(op, id=op.name))
     # Compile the batch in isolation so even idempotent writes are checked.
