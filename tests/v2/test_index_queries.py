@@ -67,3 +67,34 @@ def test_short_events_do_not_scan_every_cut():
     assert all(row.status == "unused" for row in rows)
     # Bound distance and overlap work without relying on wall time.
     assert operations < 4 * n * n.bit_length()
+
+
+def test_section_only_builds_hits_for_contained_decision_events(monkeypatch):
+    from vedit.v2.core import review
+    from vedit.v2.core.schema import ReviewSpan, Section
+
+    spans = (ReviewSpan("c0", 8, 10), ReviewSpan("c0", 2, 8), ReviewSpan("c0", 3, 4))
+    doc = ProjectDoc(
+        sources={key: SourceTrack(key, "screen", key + ".mp4", duration_s=20, group="take") for key in ("c0", "cam")},
+        sections=(Section("one", sources=spans), Section("other", sources=(ReviewSpan("cam", 5, 6, ("camera",)),))),
+    )
+    events = (
+        IndexEvent(8, 10, "reaction", "last", 0.5),
+        IndexEvent(3, 5, "subtitle", "nested", 0.5),
+        IndexEvent(4, 7, "reversal", "private", roles=("screen",)),
+        IndexEvent(7, 9, "subtitle", "crosses touching spans"),
+        IndexEvent(3, 4, "motion", "wrong kind"),
+        IndexEvent(3, 4, "reversal", "first"),
+        *(IndexEvent(11, 12, "subtitle", "outside") for _ in range(100)),
+    )
+    index = SourceIndex(1, "hash", "take_seconds", "test", events)
+    processed = []
+
+    def record(t, words, indexes):
+        processed.extend((src, e.text) for src, idx in indexes.items() for e in idx.events)
+        return hits(t, words, indexes)
+
+    monkeypatch.setattr(review, "hits", record)
+    result = review.review_section(compile_timeline(doc, {}), "one", {}, {"c0": index, "cam": index}, [])
+    assert [row["text"] for row in result["decisions"]] == ["first", "nested", "last"]
+    assert sorted(processed) == [("c0", "first"), ("c0", "last"), ("c0", "nested")]
