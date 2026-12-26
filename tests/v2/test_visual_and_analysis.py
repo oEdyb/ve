@@ -657,3 +657,29 @@ def test_unusable_word_times_still_suppress_audio_analysis(tmp_path, monkeypatch
     events = read_index(Path(result.artifacts["c0"])).events
     assert [event.kind for event in events] == ["scene", "silent_motion"]
     quiet_track.assert_not_called()
+
+
+def test_acoustic_checks_restored_microphone_after_clean_dialogue(ve):
+    # A restored section of the same take follows the picture exactly, but the
+    # raw microphone has twice the speech amplitude of the cleaned dialogue.
+    for name, gain in (("mic.wav", 0.2), ("clean.wav", 0.1)):
+        signal = f"aevalsrc='sin(2*PI*400*t)*if(lt(mod(t,1),0.6),{gain},0.001)':s=48000:d=6"
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", signal, name])
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=30:d=6", "-c:v", "ffv1", "screen.mkv"])
+    handoff = dict(
+        kind="klippt-source-handoff",
+        version=4,
+        sources=[dict(assetId="x", screen=dict(file="screen.mkv"), microphone=dict(file="mic.wav"))],
+        edit=dict(clean=dict(pieces=[dict(assetId="x", sourceStartSec=0, sourceEndSec=3)])),
+        cleanDialogue=dict(file="clean.wav"),
+    )
+    Path("handoff.json").write_text(json.dumps(handoff))
+    ve("init", "handoff.json", "--clean")
+    ve("do", "keep c0@3s c0@6s")
+    result = ve("show", "joins", "--analyze", "--full")
+    assert any(f["code"] == "SOUND_JUMP" for f in result["findings"])
+    info = result["data"]["joins"][0]["acoustic"]
+    assert info["voice_step_db"] == pytest.approx(6.02, abs=0.1)
+    ve("do", info["repair"])
+    fixed = ve("show", "joins", "--analyze", "--full")
+    assert fixed["data"]["joins"][0]["acoustic"]["voice_step_db"] == pytest.approx(0, abs=0.1)
