@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import re
 import shlex
@@ -21,7 +22,7 @@ from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
 from . import comments, play_cache
 from .arguments import Help, parse
-from .cache import Cache
+from .cache import Cache, file_stamp
 from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
@@ -29,13 +30,13 @@ from .core.ops import apply_batch, apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.review import digest, review_section, visible_indexes
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
-from .core.swarm import check_merge, check_scope, integrate, items
+from .core.swarm import LANES, check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
-from .probe import grid, probe
+from .probe import Stream, grid, probe
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
-from .tools.registry import Result, ToolCtx, ToolServices, discover
+from .tools.registry import Result, ToolCtx, ToolServices, ToolSpec, discover
 from .views import camera_findings, compare_view, inspect_view, missing_files, show, span_frames
 
 
@@ -47,6 +48,7 @@ def success(
     *,
     new_pins: frozenset[str] = frozenset(),
     compiled: CompiledTimeline | None = None,
+    next_step: str | None = None,
 ) -> dict[str, object]:
     current = versioned(doc, version)
     t = compiled or compile_timeline(current, read_words(current), new_pins=new_pins)
@@ -61,7 +63,7 @@ def success(
             key=lambda f: 0 if f.code in ("MUTED_SPEECH", "BROKEN_THOUGHT", "BEAT_LOST", "PAYOFF_WITHOUT_SETUP") else 1,
         )[:5],
         findings_total=len(t.findings) + len(missing) + len(extra),
-        next="ve show findings" if t.findings or missing else "ve show status",
+        next="ve show findings" if t.findings or missing else (next_step or "ve show status"),
     )
 
 
@@ -95,7 +97,24 @@ def edit(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
     return write(root, doc, args, Result({}, ops))
 
 
-def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: tuple[Finding, ...] = ()) -> dict[str, object]:
+def check_rev(root: Path, doc: ProjectDoc, args: Namespace) -> None:
+    if args.rev is None or args.rev == doc.rev:
+        return
+    if not args.merge:
+        raise Refused("Stale revision", "ve show status")
+    if not 0 <= args.rev < doc.rev or not (root / f".ve/history/r{args.rev}.json").is_file():
+        raise Conflict(f"Unavailable revision {args.rev}", "ve show status")
+
+
+def write(
+    root: Path,
+    doc: ProjectDoc,
+    args: Namespace,
+    result: Result,
+    issues: tuple[Finding, ...] = (),
+    snapshot: ProjectDoc | None = None,
+) -> dict[str, object]:
+    """Commit a result on doc, the current head. `snapshot` is the revision a tool read, when that can be older."""
     alt: str | None = getattr(args, "alt", None)
 
     attached: dict[str, list[WordTiming]] = {}
@@ -113,6 +132,7 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
 
     ops = tuple(map(prepare, result.ops))
     data = result.data.copy()
+    merged_from: int | None = None
     if args.rev is not None and args.rev != doc.rev:
         try:
             head = versioned(doc, alt)
@@ -120,9 +140,28 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
         except Refused as e:
             raise Conflict(f"Unavailable revision {args.rev}", "ve show status") from e
         check_merge(base, head, ops, result.assets, read_words(head))
-        data["merged_from"] = args.rev
+        merged_from = args.rev
     else:
         head = versioned(doc, alt)
+    if snapshot is not None and snapshot.rev != doc.rev:
+        snap_head = versioned(snapshot, alt)
+        try:
+            if snapshot.rev != args.rev:
+                check_merge(snap_head, head, ops, result.assets, read_words(head))
+            if snap_head.sections != head.sections:
+                raise Conflict("Changed sections", "ve show sections")
+            if any(o.name in LANES["audio"] for o in ops) and (
+                snap_head.tracks.audio_fx,
+                snap_head.tracks.music,
+                snap_head.tracks.sfx,
+            ) != (head.tracks.audio_fx, head.tracks.music, head.tracks.sfx):
+                raise Conflict("Changed audio tracks", "ve show tracks")
+        except Conflict as e:
+            raise Conflict(f"Project changed while the tool ran: {e}", shlex.join(["ve", *sys.argv[1:]])) from e
+        if merged_from is None:
+            merged_from = snapshot.rev
+    if merged_from is not None:
+        data["merged_from"] = merged_from
     if any(o.name in ("merge", "promote") for o in ops):
         if args.scope:
             raise Refused("Out of scope: branch operation", "ve do --help")
@@ -188,7 +227,7 @@ def write(root: Path, doc: ProjectDoc, args: Namespace, result: Result, issues: 
                 alt=alt,
                 tool=getattr(args, "name", ""),
                 ops=summary,
-                merged_from=args.rev if args.rev != doc.rev else None,
+                merged_from=merged_from,
             ),
         )
     return response
@@ -213,20 +252,155 @@ def preview(
     return result
 
 
-def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
-    issues: list[Finding] = []
-    tool = discover(root, args.trust_project_tools, issues).get(args.name)
+def find_tool(root: Path, name: str, trust: bool, issues: list[Finding] | None = None) -> ToolSpec:
+    tool = discover(root, trust, issues).get(name)
     if not tool:
         raise Refused("Unknown tool", "ve tools")
+    return tool
+
+
+def tool_help(argv: list[str]) -> str | None:
+    """Help for `ve run NAME --help`, or None for every other command. argparse stops at --help, before it returns NAME."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("-C", "--project", type=Path, default=Path.cwd())
+    # The rest are known only so that the tool name is found wherever it stands.
+    for flag in ("--trust-project-tools", "--dry", "--merge"):
+        parser.add_argument(flag, action="store_true")
+    parser.add_argument("-h", "--help", action="store_true")
+    for flags in (("-m", "--msg"), ("--by",), ("--scope",), ("--rev",)):
+        parser.add_argument(*flags)
+    parser.add_argument("words", nargs="*")
+    try:
+        args, _ = parser.parse_known_intermixed_args(argv)
+    except argparse.ArgumentError:
+        return None
+    if len(args.words) < 2 or args.words[0] != "run":
+        return None
+    root: Path = args.project.resolve()
+    # Plugins may print while they load. Stdout carries only the JSON response.
+    with contextlib.redirect_stdout(sys.stderr):
+        tool = find_tool(root, args.words[1], args.trust_project_tools)
+    usage = [f"{key}=VALUE" if spec.required else f"[{key}=VALUE]" for key, spec in tool.params.items()]
+    effects = "unknown" if tool.effects is None else ", ".join(tool.effects) or "none (read-only)"
+    lines = [" ".join(["usage: ve run", tool.name, *usage]), "", tool.summary, "", f"kind: {tool.kind}", f"effects: {effects}", ""]
+    if tool.params:
+        width = max(map(len, tool.params)) + len("=VALUE")
+        lines.append("parameters:")
+        for key, spec in tool.params.items():
+            lines.append(f"  {key + '=VALUE':<{width}}  {spec.help}{' (required)' if spec.required else ''}")
+    else:
+        lines.append("parameters: none")
+    lines += ["", "Options shared by all tools, such as --dry and --scope: ve run --help", ""]
+    return "\n".join(lines)
+
+
+def _project_flag(root: Path, args: Namespace) -> list[str]:
+    caller_cwd = getattr(args, "_caller_cwd", None)
+    if args.trust_project_tools or (caller_cwd is not None and root != caller_cwd):
+        return ["-C", str(root)]
+    return []
+
+
+def tool_params(tool: ToolSpec, args: Namespace, root: Path) -> dict[str, str]:
+    head = ["-C", str(root)] if args.trust_project_tools else []
+    fix = shlex.join(["ve", *head, "run", tool.name, "--help", *(["--trust-project-tools"] if args.trust_project_tools else [])])
+    valid = f"Valid parameters: {', '.join(tool.params)}" if tool.params else f"{tool.name} takes no parameters"
     params: dict[str, str] = {}
     for pair in args.params:
         key, sep, value = pair.partition("=")
         if not sep or not value or key not in tool.params or key in params:
-            raise Refused(f"Invalid parameter {pair}, expected key=value", "ve tools")
+            raise Refused(f"Invalid parameter {pair}, expected key=value. {valid}", fix)
         params[key] = value
     for key, spec in tool.params.items():
         if spec.required and key not in params:
-            raise Refused(f"Missing required parameter {key}", "ve tools")
+            raise Refused(f"Missing required parameter {key}", fix)
+    return params
+
+
+def check_effects(tool: ToolSpec, result: Result) -> None:
+    if tool.kind == "check" and (result.ops or result.assets):
+        raise Refused("Checks cannot mutate projects", "ve tools")
+    if tool.effects is None:
+        return
+    promotes = any(o.name == "promote" for o in result.ops)
+    produced = dict(
+        assets=bool(result.assets) or promotes,
+        index=promotes or any(o.name == "index" for o in result.ops),
+        timeline=any(o.name != "index" for o in result.ops),
+        artifacts=bool(result.artifacts),
+    )
+    if undeclared := [effect for effect, present in produced.items() if present and effect not in tool.effects]:
+        raise Refused(f"{tool.name} returned undeclared effects: {', '.join(undeclared)}", "ve tools")
+
+
+def _preserve_run_flags(fix: str, tool_name: str, args: Namespace, root: Path) -> str:
+    prefix = f"ve run {tool_name} "
+    if not fix.startswith(prefix):
+        return fix
+    try:
+        tokens = shlex.split(fix)
+    except ValueError:
+        return fix
+    extra: list[str] = []
+    if args.dry and "--dry" not in tokens:
+        extra.append("--dry")
+    if args.by and "--by" not in tokens:
+        extra += ["--by", args.by]
+    if args.rev is not None and "--rev" not in tokens:
+        extra += ["--rev", str(args.rev)]
+    if args.merge and "--merge" not in tokens:
+        extra.append("--merge")
+    if args.scope and "--scope" not in tokens:
+        for scope in args.scope:
+            extra += ["--scope", scope]
+    if args.trust_project_tools and "--trust-project-tools" not in tokens:
+        extra.append("--trust-project-tools")
+    head_flags = _project_flag(root, args) if "-C" not in tokens and "--project" not in tokens else []
+    return shlex.join(["ve", *head_flags, *tokens[1:], *extra])
+
+
+def run_tool(root: Path, args: Namespace) -> dict[str, object]:
+    head_header(root)  # Report a missing project before anything about the tool.
+    issues: list[Finding] = []
+    tool = find_tool(root, args.name, args.trust_project_tools, issues)
+    params = tool_params(tool, args, root)
+    # A tool can run for an hour, so edits must not wait for it. Two runs of the same tool still take turns,
+    # because they may write the same files. Always take this before the edit lock.
+    # Indexing tools extract privacy-gated frames to disk, so keep the edit lock across their run.
+    with locked(root, f"run-{tool.name}.lock"):
+        if tool.effects and "index" in tool.effects:
+            with locked(root):
+                doc = load(root)
+                check_rev(root, doc, args)
+                try:
+                    return _run_tool(root, doc, args, tool, params, issues, hold_lock=True)
+                except Refused as exc:
+                    preserved = _preserve_run_flags(exc.fix, tool.name, args, root)
+                    if preserved != exc.fix:
+                        raise type(exc)(str(exc), preserved) from exc
+                    raise
+        with locked(root):
+            doc = load(root)
+            check_rev(root, doc, args)
+        try:
+            return _run_tool(root, doc, args, tool, params, issues)
+        except Refused as exc:
+            preserved = _preserve_run_flags(exc.fix, tool.name, args, root)
+            if preserved != exc.fix:
+                raise type(exc)(str(exc), preserved) from exc
+            raise
+
+
+def _run_tool(
+    root: Path,
+    doc: ProjectDoc,
+    args: Namespace,
+    tool: ToolSpec,
+    params: dict[str, str],
+    issues: list[Finding],
+    *,
+    hold_lock: bool = False,
+) -> dict[str, object]:
 
     def cache_dir() -> Path:
         folder = root / ".ve/cache" / tool.name
@@ -247,8 +421,7 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
     result = tool.run(ToolCtx(root, args.dry, doc, compiled, services), params)
     if not isinstance(result, Result):
         return preview(doc, doc, dict(result=result, created=[]), args, tuple(issues), compiled=compiled)
-    if tool.kind == "check" and (result.ops or result.assets):
-        raise Refused("Checks cannot mutate projects", "ve tools")
+    check_effects(tool, result)
     issues.extend(result.findings)
     data = result.data.copy()
     if result.artifacts or tool.kind in ("check", "analyzer"):
@@ -256,17 +429,27 @@ def run_tool(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
     if tool.kind in ("check", "analyzer") and not (result.ops or result.assets):
         return preview(doc, doc, data, args, tuple(issues), compiled=compiled)
     ops = tuple(replace(parse_op(shlex.join([o.name, *o.args])), by=o.by) for o in result.ops)
-    return write(root, doc, args, Result(data, ops, result.assets), tuple(issues))
+    result = Result(data, ops, result.assets)
+    if args.dry or not (ops or result.assets):
+        return write(root, doc, args, result, tuple(issues))
+    if hold_lock:
+        return write(root, doc, args, result, tuple(issues))
+    with locked(root):
+        head = load(root)
+        check_rev(root, head, args)
+        return write(root, head, args, result, tuple(issues), snapshot=doc)
 
 
 def dispatch(args: Namespace) -> dict[str, object]:
+    args._caller_cwd = Path.cwd().resolve()
     root = args.project.resolve()
     with contextlib.ExitStack() as stack:
         # Renders and their final check exclude each other. Always take this before the edit lock.
         if args.verb == "render" or (args.verb == "check" and args.final):
             stack.enter_context(locked(root, "render.lock"))
         editing = stack.enter_context(contextlib.ExitStack())
-        if args.verb in ("init", "do", "undo", "run", "render", "export", "check"):
+        # `ve run` takes the edit lock itself, only to load and to commit.
+        if args.verb in ("init", "do", "undo", "render", "export", "check"):
             editing.enter_context(locked(root))
         # Init inputs are caller-relative. Stored layer paths are project-relative.
         if args.verb != "init" and root.is_dir():
@@ -284,6 +467,41 @@ def _inputs_unchanged(record: dict[str, object], t: CompiledTimeline) -> bool:
     current = input_stamps(t)
     # JSON stores each stamp as a list.
     return isinstance(stored, dict) and stored == {name: stamp and list(stamp) for name, stamp in current.items()}
+
+
+def _measure_render(path: Path, streams: list[Stream], t: CompiledTimeline) -> tuple[float, float]:
+    """Loudness and peak of a render whose streams and frames match the timeline."""
+    invalid = HardCheck("Invalid rendered streams or frames", "ve render --final")
+    canvas = t.doc.canvas
+    video = next((v for v in streams if v.codec_type == "video"), None)
+    if video is None or (video.width, video.height) != (canvas.width, canvas.height) or not any(v.codec_type == "audio" for v in streams):
+        raise invalid
+    try:
+        rate = Fraction(video.r_frame_rate)
+    except (ValueError, ZeroDivisionError) as e:
+        raise invalid from e
+    if rate != Fraction(canvas.fps_num, canvas.fps_den):
+        raise invalid
+
+    def frames() -> None:
+        try:
+            found = grid(path, video)
+        except (media.ToolFailed, Refused) as e:
+            raise invalid from e
+        if found != (t.frames, False):
+            raise invalid
+
+    def levels() -> tuple[float, float]:
+        try:
+            return media.loudness(path)
+        except IndexError as e:
+            raise HardCheck("Silent render", "ve listen at 0s") from e
+
+    # Both read the whole file. The first error in this order wins, whichever finishes first.
+    jobs: tuple[Callable[[], tuple[float, float] | None], ...] = (frames, levels)
+    measured = media.parallel(lambda job: job(), jobs)[1]
+    assert measured is not None
+    return measured
 
 
 def _select_comment(root: Path, args: Namespace, cid: str) -> Comment:
@@ -355,7 +573,15 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             load(root) if (root / "ve.json").exists() else ProjectDoc(),
             dict(
                 tools=[
-                    dict(name=t.name, summary=t.summary, params=t.params, kind=t.kind, api_version=t.api_version) for t in tools.values()
+                    dict(
+                        name=t.name,
+                        summary=t.summary,
+                        params=t.params,
+                        kind=t.kind,
+                        api_version=t.api_version,
+                        effects="unknown" if t.effects is None else list(t.effects),
+                    )
+                    for t in tools.values()
                 ][:100],
                 total=len(tools),
                 truncated=len(tools) > 100,
@@ -368,13 +594,11 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         head = head_header(root)
         page = history(root, args.limit, args.before, args.by, args.alt)
         return dict(ok=True, rev=page["head_rev"], state=head.state, data=page, findings=[], findings_total=0, next="ve show status")
+    if verb == "run":
+        return run_tool(root, args)
     doc = load(root)
-    if verb in ("do", "run") and args.rev is not None and args.rev != doc.rev:
-        if not args.merge:
-            raise Refused("Stale revision", "ve show status")
-        if not 0 <= args.rev < doc.rev or not (root / f".ve/history/r{args.rev}.json").is_file():
-            raise Conflict(f"Unavailable revision {args.rev}", "ve show status")
     if verb == "do":
+        check_rev(root, doc, args)
         return edit(root, doc, args)
     if verb == "undo":
         if args.by:
@@ -389,8 +613,6 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         response = success(restored, dict(undone=doc.rev))
         save(root, restored, commit)
         return response
-    if verb == "run":
-        return run_tool(root, doc, args)
     if verb == "cache":
         cache = Cache(root)
         data: dict[str, object] = dict(cache.status())
@@ -443,7 +665,8 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         extra = comments.count_findings(None) if args.mode == "status" and data["comments_open"] is None else ()
         if args.mode == "joins":
             extra = tuple(msgspec.convert(data["sound_jumps"], type=list[Finding]))
-        return success(doc, data, args.alt, extra, compiled=t)
+        next_step = data.get("next")
+        return success(doc, data, args.alt, extra, compiled=t, next_step=next_step if isinstance(next_step, str) else None)
     if verb == "look" and args.mode == "compare":
         return success(doc, compare_view(root, doc, args, root / ".ve/inspect"), args.alt)
     if verb in ("look", "listen"):
@@ -475,28 +698,19 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             ):
                 raise HardCheck("Stale or missing render", "ve render --final")
             try:
+                before_out = file_stamp(path)
                 streams = probe(path).streams
-            except media.ToolFailed as exc:
+            except (OSError, media.ToolFailed) as exc:
                 raise HardCheck("Unreadable render", "ve render --final") from exc
-            video = next((v for v in streams if v.codec_type == "video"), None)
-            try:
-                valid = (
-                    video is not None
-                    and video.width == t.doc.canvas.width
-                    and video.height == t.doc.canvas.height
-                    and grid(path, video) == (t.frames, False)
-                    and Fraction(video.r_frame_rate) == Fraction(t.doc.canvas.fps_num, t.doc.canvas.fps_den)
-                )
-            except (media.ToolFailed, Refused):
-                valid = False
-            if not valid or not any(v.codec_type == "audio" for v in streams):
-                raise HardCheck("Invalid rendered streams or frames", "ve render --final")
-            try:
-                lufs, peak = media.loudness(path)
-            except IndexError as e:
-                raise HardCheck("Silent render", "ve listen at 0s") from e
+            lufs, peak = _measure_render(path, streams, t)
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
+            try:
+                after_out = file_stamp(path)
+            except OSError as exc:
+                raise HardCheck("Stale or missing render", "ve render --final") from exc
+            if after_out != before_out or (record.get("size"), record.get("mtime_ns")) != _stamp(path) or not _inputs_unchanged(record, t):
+                raise HardCheck("Stale or missing render", "ve render --final")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
         return success(doc, data, args.alt, (*jumps.values(), *camera_findings(t, root)), compiled=t)
     start = end = None
@@ -595,7 +809,12 @@ def main() -> int:
 def _main() -> int:
     code = 0
     try:
-        args = parse()
+        try:
+            args = parse()
+        except Help:
+            if (text := tool_help(sys.argv[1:])) is None:
+                raise
+            raise Help(text) from None
         if args.verb == "play":
             from .play import serve
 

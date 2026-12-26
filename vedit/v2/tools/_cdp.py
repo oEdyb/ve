@@ -157,6 +157,8 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
             "--enable-unsafe-swiftshader",
             # Compositor animations can show a frame from before the seek.
             "--disable-threaded-animation",
+            "--disable-gpu-vsync",
+            "--disable-frame-rate-limit",
             "--disable-background-networking",
             "--disable-extensions",
             "--no-first-run",

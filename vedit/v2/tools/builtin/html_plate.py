@@ -141,4 +141,5 @@ TOOL = ToolSpec(
         depth=ParamSpec("front or behind"),
     ),
     run,
+    effects=("assets", "timeline"),
 )

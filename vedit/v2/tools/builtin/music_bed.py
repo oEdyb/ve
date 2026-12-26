@@ -99,4 +99,5 @@ TOOL = ToolSpec(
         "voice_lufs": ParamSpec("Override measured voice LUFS"),
     },
     run,
+    effects=("timeline",),
 )

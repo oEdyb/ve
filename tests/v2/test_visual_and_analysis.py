@@ -183,8 +183,10 @@ def test_acoustic(ve, voice, room, excited, monkeypatch):
 
 def test_analyzer(project, ve):
     result = ve("run", "analyze", "max_frames=2")["data"]
-    manifest = project / ".ve/cache/index-c0.json"
-    assert load(project).sources["c0"].index_path == str(manifest)
+    index_path = load(project).sources["c0"].index_path
+    assert index_path is not None
+    manifest = Path(index_path)
+    assert manifest.parent == project / ".ve/cache" and manifest.name.startswith("index-c0-") and manifest.suffix == ".json"
     assert read_index(manifest).v == 1 and ve("show", "index")["data"]["total"]
     frame = Path(result["frames"][0])
     assert frame.stem.startswith("c0@") and len(result["frames"]) <= 2
@@ -195,7 +197,9 @@ def test_analyzer(project, ve):
     ve("run", "analyze", "source=c0", "from_json=events.json", "frames=false")
     hit = ve("show", "index", "--unused", "--kind", "subtitle")["data"]["events"][0]
     assert hit["text"] == "IS IT MORNING?" and hit["end"] == 10
-    assert len(read_index(manifest).events) > 1
+    updated_index_path = load(project).sources["c0"].index_path
+    assert updated_index_path is not None and updated_index_path != index_path
+    assert len(read_index(Path(updated_index_path)).events) > 1
 
 
 def test_private(project, ve, monkeypatch):
@@ -256,7 +260,9 @@ def test_overlapping_privacy(project, ve):
     ve("do", "section open k1 raw=c0@1s-4s", "section private k1 raw=c0@2s-3s:camera,microphone")
     result = ve("run", "analyze", "section=open")["data"]
     assert result["frames"]
-    for e in read_index(project / ".ve/cache/index-c0.json").events:
+    index_path = load(project).sources["c0"].index_path
+    assert index_path is not None
+    for e in read_index(Path(index_path)).events:
         assert 1 <= e.start < e.end <= 2 or 3 <= e.start < e.end <= 4
 
 
@@ -280,7 +286,9 @@ def test_manifest_preserved_privacy(project, ve):
     ve("run", "analyze", "from_json=old.json", "frames=false")
     ve("do", "section open k1 raw=c0@1s-4s", "section hidden k1 raw=c0@2s-3s:camera")
     ve("run", "analyze", "section=open", "frames=false")
-    events = read_index(project / ".ve/cache/index-c0.json").events
+    index_path = load(project).sources["c0"].index_path
+    assert index_path is not None
+    events = read_index(Path(index_path)).events
     assert [e.start for e in events if e.kind == "subtitle"] == [1]
 
 

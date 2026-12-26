@@ -1,6 +1,7 @@
 """Plan non-overlapping zooms from source-clock cursor samples."""
 
 import math
+import shlex
 from bisect import bisect_left
 from pathlib import Path
 from statistics import median
@@ -57,6 +58,12 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             raise ValueError
     except ValueError as e:
         raise Refused("Invalid zoom parameters", HELP) from e
+    source = params.get("source")
+    if source is not None and (source not in ctx.doc.sources or ctx.doc.sources[source].role != "screen"):
+        screens = sorted(key for key, src in ctx.doc.sources.items() if src.role == "screen")
+        if not screens:
+            raise Refused("No screen sources in this project", "ve show status")
+        raise Refused(f"Invalid screen source {source}. Valid screen sources: {', '.join(screens)}", "ve show status")
     lo, hi = 0, t.frames
     if target := params.get("target"):
         shot = next((s for s in t.shots if s.id == target), None)
@@ -66,18 +73,28 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             words = read_words(ctx.doc)
             lo = resolve(t, target, words)
             hi = resolve(t, target, words, True) if parse_pin(target).kind == "range" else t.frames
+    explicit_file = params.get("file")
+    eligible = [s for s in t.shots if (source is None or s.source == source) and max(lo, s.start_frame) < min(hi, s.end_frame)]
+    if source is not None and target and not eligible:
+        raise Refused(f"Screen source {source} does not appear in target span {target}", "ve show cuts")
+    if explicit_file and source is None:
+        screen_sources = sorted({s.source for s in eligible if ctx.doc.sources[s.source].role == "screen"})
+        if len(screen_sources) > 1:
+            retry = [
+                "ve",
+                "run",
+                "cursor-zoom",
+                *(f"{key}={value}" for key, value in params.items()),
+                f"source={screen_sources[0]}",
+                *(["--dry"] if ctx.dry else []),
+            ]
+            raise Refused(
+                f"Multiple screen sources ({', '.join(screen_sources)}) match. Specify source=<screen ID>",
+                shlex.join(retry),
+            )
     if duration > t.frames / t.fps:
         return Result(dict(zooms=0, ops=()))
     size = max(1, math.ceil(duration * t.fps))
-    explicit_file = params.get("file")
-    eligible = [s for s in t.shots if max(lo, s.start_frame) < min(hi, s.end_frame)]
-    if explicit_file:
-        screen_sources = {s.source for s in eligible if ctx.doc.sources[s.source].role == "screen"}
-        if len(screen_sources) > 1:
-            raise Refused(
-                f"Multiple screen sources ({', '.join(sorted(screen_sources))}) match; specify target cut",
-                f"ve run cursor-zoom file={explicit_file} target={eligible[0].id}",
-            )
     cache: dict[Path, list[Point]] = {}
     missing: list[str] = []
     candidates: list[tuple[int, int, float, float]] = []
@@ -134,10 +151,12 @@ TOOL = ToolSpec(
     "Zoom at clicks and stable cursor positions",
     dict(
         file=ParamSpec("cursor JSON"),
+        source=ParamSpec("Screen source ID"),
         scale=ParamSpec("1.1 to 3"),
         min_dur=ParamSpec("seconds"),
         max_zooms=ParamSpec("limit"),
         target=ParamSpec("pin or range"),
     ),
     run,
+    effects=("timeline",),
 )

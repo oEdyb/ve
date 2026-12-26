@@ -1,8 +1,11 @@
 """Offline screen evidence on the take clock."""
 
+import hashlib
 import math
+import os
 from bisect import bisect_left, bisect_right
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import msgspec
 import numpy as np
@@ -15,7 +18,6 @@ from vedit.v2.core.index import IndexEvent, Interval, SourceIndex, allowed_event
 from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.review import same_take
 from vedit.v2.core.schema import Op, Refused, SourceTrack
-from vedit.v2.store import atomic
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec
 
 
@@ -178,6 +180,38 @@ def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allow
     return [event for event in old if _contained(event, allowed) and not _overlaps(event, coverage.get(event.kind, []))]
 
 
+def _write_manifest(root: Path, src: SourceTrack, events: tuple[IndexEvent, ...]) -> Path:
+    index = SourceIndex(1, src.sha256, "take_seconds", "ve analyze", events)
+    payload = msgspec.json.encode(index, order="deterministic")
+    digest = hashlib.sha256(payload).hexdigest()
+    path = root / ".ve/cache" / f"index-{src.id}-{digest[:16]}.json"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            # Publish only complete bytes, without replacing a concurrent writer's manifest.
+            try:
+                path.hardlink_to(tmp_path)
+                return path
+            except FileExistsError:
+                pass
+            except OSError:
+                if not path.exists():
+                    tmp_path.replace(path)
+                    return path
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    if path.read_bytes() != payload:
+        raise Refused(f"Conflicting analysis manifest {path}", "Check the cached manifest against project history")
+    return path
+
+
 def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     section = params.get("section")
     if section and not any(x.name == section for x in ctx.doc.sections):
@@ -225,8 +259,7 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         old = ctx.services.indexes()[src.id].events if src.index_path and ctx.services else ()
         preserved = preserved_events(old, fresh, allowed)
         events = tuple(sorted(dict.fromkeys([*preserved, *fresh]), key=lambda e: (e.start, e.end, e.kind)))
-        manifest = ctx.root / ".ve/cache" / f"index-{src.id}.json"
-        atomic(manifest, SourceIndex(1, src.sha256, "take_seconds", "ve analyze", events))
+        manifest = _write_manifest(ctx.root, src, events)
         artifacts[src.id] = str(manifest)
         ops.append(Op("index", (src.id, str(manifest))))
     return Result(dict(frames=frames, sources=[o.args[0] for o in ops]), tuple(ops), artifacts=artifacts)
@@ -245,4 +278,5 @@ TOOL = ToolSpec(
     run,
     kind="analyzer",
     api_version=1,
+    effects=("index", "artifacts"),
 )

@@ -22,6 +22,8 @@ from .core.word_windows import word_windows
 from .ingest import read_indexes, read_words
 from .store import atomic, load
 
+MAP_BUDGET_S = 10.0
+
 
 def covers_inset(root: Path, path: Path, layout: str, w: int, h: int, cue: float) -> bool:
     from PIL import Image
@@ -260,9 +262,22 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
     shots = [s for s in t.shots if s.start_frame < last and s.end_frame > first]
     match args.mode:
         case "map":
-            from .signals import analyze_timeline
+            from .signals import measure_timeline
 
-            return timeline_map(t, limit, analyze_timeline(t, root))
+            signals, done, total, failed, pending = measure_timeline(
+                t, root, budget_s=None if args.wait else MAP_BUDGET_S, cache_only=args.quick
+            )
+            if done == total:
+                return timeline_map(t, limit, signals)
+            # Leave beats out until every curve is in. An empty list or failed curve would read as silence.
+            out = timeline_map(t, limit)
+            if failed:
+                out["signals_failed"] = list(failed)
+            if pending:
+                out["signals_pending"] = dict(done=done, total=total)
+            if pending and not args.wait:
+                out["next"] = "ve show map --wait"
+            return out
         case "schema":
             return dict(
                 layouts=LAYOUTS,
