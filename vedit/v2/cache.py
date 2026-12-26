@@ -3,6 +3,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from errno import ELOOP
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -24,6 +25,15 @@ def saved_stamp(stamp: tuple[int, ...]) -> tuple[int, ...]:
 def persistent_stamp(path: Path) -> tuple[int, ...]:
     """File identity for saved receipts and caches across reboots."""
     return saved_stamp(file_stamp(path))
+
+
+def saved_identity(path: Path) -> tuple[object, ...]:
+    """Where a file resolves and its persistent stamp. Tells files apart when no digest names their content."""
+    try:
+        resolved = path.resolve(strict=True)
+    except RuntimeError as error:  # Python 3.11 reports a symlink loop this way.
+        raise OSError(ELOOP, "Symlink loop", str(path)) from error
+    return str(resolved), *persistent_stamp(resolved)
 
 
 def _artifact_kind(kind: str, stat: stat_result) -> str:
@@ -91,11 +101,12 @@ class Cache:
 
         def identity() -> tuple[object, ...] | None:
             try:
-                s = path.stat()
+                where, size, mtime, ino, ctime = saved_identity(path)
             except OSError:
                 return None
-            # The dev column stays for the shared schema, but a reboot can renumber st_dev.
-            return 0, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
+            # A reboot can renumber st_dev, so the dev column holds the resolved path instead.
+            # Older ve stores integers there and never matches these rows.
+            return where, ino, size, mtime, ctime, rate
 
         key = identity()
         if key is None:

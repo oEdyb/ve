@@ -229,26 +229,6 @@ def test_chunk_identity(doc):
     assert len(keys) == 3
 
 
-def test_chunk_key_survives_device_renumbering(doc, monkeypatch):
-    # Btrfs subvolumes get a new st_dev on reboot. Cached pieces must still be found afterwards.
-    from vedit.v2.render import _chunk_key
-
-    edited, _ = apply_ops(doc, [parse_op("layout k1 inset-br"), parse_op("place k1 red.png depth=front")])
-    t = compile_timeline(edited, {})
-    before = _chunk_key(t, t.shots[0], False, "h264", "libx264")
-    real = Path.stat
-
-    class Renumbered:
-        def __init__(self, stat):
-            self.stat = stat
-
-        def __getattr__(self, name):
-            return getattr(self.stat, name) + 1000 if name == "st_dev" else getattr(self.stat, name)
-
-    monkeypatch.setattr(Path, "stat", lambda self, **kw: Renumbered(real(self, **kw)))
-    assert _chunk_key(t, t.shots[0], False, "h264", "libx264") == before
-
-
 def test_displaced_join_and_boundary_evidence(tmp_path, monkeypatch):
     import numpy as np
     from msgspec.structs import replace

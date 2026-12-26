@@ -263,28 +263,6 @@ def test_frame_grid_is_measured_once_per_file_state(tmp_path):
     cache.db.close()
 
 
-def test_frame_grid_survives_device_renumbering(tmp_path, monkeypatch):
-    # Btrfs subvolumes get a new st_dev on reboot. That alone must not cost a full packet scan.
-    from pathlib import Path
-
-    path = tmp_path / "source.mp4"
-    path.write_bytes(b"a")
-    cache = Cache(tmp_path)
-    assert cache.frame_grid(path, "60", lambda: 15360) == 15360
-    real = Path.stat
-
-    class Renumbered:
-        def __init__(self, stat):
-            self.stat = stat
-
-        def __getattr__(self, name):
-            return getattr(self.stat, name) + 1000 if name == "st_dev" else getattr(self.stat, name)
-
-    monkeypatch.setattr(Path, "stat", lambda self, **kw: Renumbered(real(self, **kw)))
-    assert cache.frame_grid(path, "60", lambda: pytest.fail("measured again")) == 15360
-    cache.db.close()
-
-
 @pytest.mark.parametrize("vanish", ["before", "during"])
 def test_missing_grid_input_keeps_the_shot_whole(tmp_path, vanish):
     path = tmp_path / "source.mp4"

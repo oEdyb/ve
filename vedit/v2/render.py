@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache, persistent_stamp
+from .cache import Cache, persistent_stamp, saved_identity
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -962,8 +962,17 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    # Saved keys must outlive a reboot, which can renumber st_dev.
-    return src.sha256, persistent_stamp(play_cache.opened_media(src.media)), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _saved_file(play_cache.opened_media(src.media), src.sha256), src.offset_s, src.duration_s, src.width, src.height
+
+
+def _saved_file(path: Path, digest: str) -> tuple[object, ...]:
+    """A file's part of a saved key. Omit st_dev, which a reboot can renumber, and name the file by path without a digest."""
+    return persistent_stamp(path) if digest else saved_identity(path)
+
+
+def _asset_file(t: CompiledTimeline, path: str) -> tuple[object, ...]:
+    digest = next((a.sha256 for a in t.doc.assets.values() if a.path == path and a.sha256), "")
+    return digest, _saved_file(play_cache.opened_media(path), digest)
 
 
 PIECE_S = 30
@@ -1000,7 +1009,8 @@ def _executable(name: str) -> tuple[object, ...]:
         return (name,)
     path = Path(found).resolve()
     s = path.stat()
-    return str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    # Saved keys use this, and a reboot can renumber st_dev.
+    return str(path), s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
 @lru_cache(maxsize=4)
@@ -1129,10 +1139,10 @@ def _chunk_key(
             raw = t.doc.assets[name].path if name in t.doc.assets else name
             if media.literal_protocol_path(raw):
                 stamps.append("literal")  # Older chunks could contain the URL target instead.
-            stamps.append(persistent_stamp(play_cache.opened_media(raw)))
+            stamps.append(_asset_file(t, raw))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((persistent_stamp(play_cache.opened_media(matte)), origin - start))
+            stamps.append((_asset_file(t, matte), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
