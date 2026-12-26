@@ -116,20 +116,26 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
                         rows.setdefault(f.at[:end], []).append(i)
         return rows
 
+    @cached_property
+    def companions_by_group(self) -> dict[str, list[SourceTrack]]:
+        groups: dict[str, list[SourceTrack]] = {}
+        for track in self.doc.sources.values():
+            if track.group and track.role != "screen":
+                groups.setdefault(track.group, []).append(track)
+        return groups
+
     def tracks(self, shot: Shot) -> list[SourceTrack]:
         src = self.doc.sources[shot.source]
         cut = self.cut_by_id[shot.id]
         dialogue = self.doc.sources.get("dialogue")
         clean = dialogue is not None and cut.dialogue_offset_s is not None
-        tracks = [src] + [
-            s
-            for s in self.doc.sources.values()
-            if src.group
-            and s.group == src.group
-            and s.id != src.id
-            and s.role != "screen"
-            and not (clean and s.role in ("microphone", "dialogue"))
-        ]
+        tracks = [src]
+        if src.group:
+            tracks.extend(
+                s
+                for s in self.companions_by_group.get(src.group, ())
+                if s.id != src.id and not (clean and s.role in ("microphone", "dialogue"))
+            )
         if dialogue and cut.dialogue_offset_s is not None:
             tracks.append(msgspec.structs.replace(dialogue, offset_s=dialogue.offset_s + cut.dialogue_offset_s))
         return tracks

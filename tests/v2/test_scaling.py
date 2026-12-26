@@ -286,3 +286,24 @@ def test_line_pin_uses_earliest_matching_shot_across_sources():
     words = {"c0": [WordTiming(3, 3.5)], "c1": [WordTiming(2.5, 3)]}
     assert resolve(t, "L1", words) == 45
     assert resolve(t, "L1", words, True) == 60
+
+
+def test_track_selection_scales_with_recording_groups():
+    def work(n):
+        sources = {}
+        cuts = []
+        for i in range(n):
+            key = f"c{i}"
+            for suffix, role in (("", "screen"), (".mic", "microphone"), (".cam", "camera")):
+                name = key + suffix
+                sources[name] = SourceTrack(name, role, name, duration_s=2, group=key)
+            cuts.append(CutItem(f"k{i}", key, "0s", "1s"))
+        t = compile_timeline(replace(make([]), sources=sources, cuts=tuple(cuts)), {})
+
+        def select():
+            for shot in t.shots:
+                assert [s.id for s in t.tracks(shot)] == [shot.source, shot.source + ".mic", shot.source + ".cam"]
+
+        return opcodes(select)
+
+    assert work(160) < 7 * work(40)
