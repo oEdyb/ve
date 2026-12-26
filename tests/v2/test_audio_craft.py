@@ -456,3 +456,22 @@ def test_mutes_decode_shared_room_once_per_take(tmp_path, monkeypatch):
     assert np.array_equal(x[SR : SR + 12000], x[2 * SR : 2 * SR + 12000])
     assert level(x[2 * SR : 2 * SR + 24000]) == pytest.approx(-53.5, abs=1)
     assert len(reads) == 1
+
+
+def test_late_preview_skips_discarded_ramp_packets(tmp_path, monkeypatch):
+    doc = edit(take(tmp_path), "audio-fx k1 gain=-12 ramp=4s", "audio-fx 0s gain=-6 ramp=4s")
+    master = pcm(doc, tmp_path)
+    graphs = []
+    run = media.run
+
+    def capture(args, **kwargs):
+        if "-/filter_complex" in args:
+            graphs.append(args[args.index("-/filter_complex") + 1].read_text())
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", capture)
+    preview = pcm(doc, tmp_path, 61, 72)
+    assert np.array_equal(preview, master[97600:115200])
+    assert graphs[0].count("aeval=") == 2
+    # Sample 97600 is inside packet 95. Both ramps must still process that packet.
+    assert "asetnsamples=n=1024:p=0,atrim=start_sample=97280,aeval=" in graphs[0]

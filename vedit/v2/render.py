@@ -280,7 +280,10 @@ def _video_span(
     filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=0,settb=expr=1/({rate}),setpts=N[video]")
 
 
-def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
+RAMP_PACKET = 1024
+
+
+def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot, discard: int = 0) -> str:
     opts = options(op.args)
     gain = gain_db(op)
     whole = op.args[0] == shot.id and not opts.keys() & {"dur", "to"}
@@ -296,9 +299,10 @@ def _gain_filter(op: Op, a: int, b: int, lo: int, shot: Shot) -> str:
     # sample inside aeval so a pin between packet boundaries is still exact.
     db = f"{gain}*cos(PI/2*max(0,t-({start}))/{ramp})"
     gate = "" if whole else f"gte(t,{start})*"
-    enable = "" if whole else f"gte(t,{start - 1024 / RATE})*"
+    enable = "" if whole else f"gte(t,{start - RAMP_PACKET / RATE})*"
     factor = f"if({gate}lt(t,{end}),pow(10,({db})/20),1)"
-    return f"asetnsamples=n=1024:p=0,aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
+    trim = f"atrim=start_sample={discard}," if discard else ""
+    return f"asetnsamples=n={RAMP_PACKET}:p=0,{trim}aeval='val(0)*{factor}|val(1)*{factor}':c=stereo:enable='{enable}lt(t,{end})'"
 
 
 def _pcm_stamp(stat: os.stat_result) -> tuple[int, ...]:
@@ -443,7 +447,11 @@ def _mix(
         for effect in plan.effects:
             op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
-                chain.append(_gain_filter(op, a, b, lo, shot))
+                # Once the first ramp fixes packet boundaries, drop whole packets
+                # before the preview. Keep PTS for later gains and fades.
+                discard = (left - lo - skip) // RAMP_PACKET * RAMP_PACKET if "ramp" in options(op.args) else 0
+                chain.append(_gain_filter(op, a, b, lo, shot, discard))
+                skip += discard
         for kind, size, offset, blend in (
             ("in", span.fade_in, 0, span.incoming),
             ("out", span.fade_out, hi - lo - span.fade_out, span.outgoing),
