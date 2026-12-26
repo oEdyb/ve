@@ -628,7 +628,7 @@ def test_room_splice_keeps_one_recording_and_releases_it(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("speed", [1, 1.25])
-def test_mute_preview_stages_only_visible_audio_and_complete_soft_edges(tmp_path, monkeypatch, speed):
+def test_mute_preview_stops_after_last_soft_edge(tmp_path, monkeypatch, speed):
     doc = edit(take(tmp_path), f"pace k1 speed={speed}", "mute 1.3s-1.6s soft=50ms", "mute 1.65s-2.1s soft=100ms")
     master = pcm(doc, tmp_path)
     sizes = []
@@ -643,9 +643,9 @@ def test_mute_preview_stages_only_visible_audio_and_complete_soft_edges(tmp_path
     monkeypatch.setattr(media, "run", record)
     preview = pcm(doc, tmp_path, 42, 57)
     assert np.array_equal(preview, master[42 * 1600 : 57 * 1600])
-    # Both holds extend outside the preview. Keep the entire merged patch
-    # (1.25 through 2.2 seconds) so room selection and crossfades stay intact.
-    assert sizes == [round(0.95 * SR) * 2 * 4]
+    # Preserve the packet grid from zero through the last soft edge
+    # (2.1 s + 100 ms), even though the preview ends at 1.9 s.
+    assert sizes == [round(2.2 * SR) * 2 * 4]
 
 
 def test_mute_preview_keeps_timed_gain_packet_boundaries(tmp_path):
@@ -654,3 +654,19 @@ def test_mute_preview_keeps_timed_gain_packet_boundaries(tmp_path):
     # The preview starts between packets. A gain evaluated on a new packet
     # grid would switch on or off at a different sample.
     assert np.array_equal(pcm(doc, tmp_path, 37, 61), master[37 * 1600 : 61 * 1600])
+
+
+def test_mute_preview_keeps_final_fade_packet_boundaries(tmp_path):
+    doc = take(tmp_path)
+    frames = 121
+    src = replace(doc.sources["c0"], duration_s=frames / 30)
+    data = np.full((frames * 1600, 2), 12000, dtype="<i2")
+    data[:SR] = 60
+    with wave.open(src.path, "wb") as w:
+        w.setparams((2, 2, SR, 0, "NONE", ""))
+        w.writeframes(data.tobytes())
+    doc = edit(replace(doc, sources={"c0": src}), "edge k1 end c0@4.033333s", "mute 2s-2.2s")
+    master = pcm(doc, tmp_path)
+    assert len(master) == frames * 1600
+    preview = pcm(doc, tmp_path, 51, frames)
+    assert np.array_equal(preview, master[51 * 1600 :])

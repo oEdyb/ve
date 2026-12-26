@@ -165,8 +165,7 @@ def splice(
     src = span.src
     pick = _patch_picker(envelope(src, folder, cache, native_fd=native_fd))
     path = folder / f"{uuid4()}.pcm"
-    # The filter chain trims to [lo, hi) on the original envelope clock.
-    seek = (span.envelope[0] - span.origin) * span.shot.speed / RATE
+    seek = (lo - span.origin) * span.shot.speed / RATE
     source = f"/dev/fd/{native_fd}" if native_fd is not None else src.media
     pass_fds = (native_fd,) if native_fd is not None else ()
     media.run(
