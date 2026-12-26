@@ -1401,6 +1401,8 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                     copy = folder / src.name
                     # Repeated shots share an inode and digest. Link only within this private retry, never back to the cache.
                     if previous := verified.get(identity):
+                        # This name could have been replaced since the first copy. A matching digest still permits reuse.
+                        _delivery_stable({src: identity})
                         with suppress(OSError):
                             copy.hardlink_to(previous)
                             continue

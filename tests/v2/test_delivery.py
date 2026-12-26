@@ -309,3 +309,46 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
         assert len(copied) == (2 if links else 3)
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("replacement", [b"one", b"bad"])
+def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, replacement):
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    listing, audio, out = (tmp_path / name for name in ("list.txt", "audio.m4a", "out.mp4"))
+    first, again = tmp_path / "first.mp4", tmp_path / "again.mp4"
+    first.write_bytes(b"one")
+    again.hardlink_to(first)
+    listing.write_text("file first.mp4\nduration 0.500000\nfile again.mp4\nduration 0.500000\n")
+    audio.write_bytes(b"audio")
+    shared = tmp_path / "shared.m4a"
+    shared.hardlink_to(audio)
+    out.write_bytes(b"previous")
+    copy = renderer.shutil.copyfile
+
+    def replace_repeat(src, dst):
+        result = copy(src, dst)
+        if src == first:
+            revised = tmp_path / "revised.mp4"
+            revised.write_bytes(replacement)
+            revised.replace(again)
+        return result
+
+    def join(tmp, manifest, sound, timescale):
+        if manifest == listing:
+            shared.unlink()  # Force a retry without changing the video inputs yet.
+        tmp.write_bytes((manifest.parent / first.name).read_bytes() + (manifest.parent / again.name).read_bytes())
+
+    monkeypatch.setattr(renderer.shutil, "copyfile", replace_repeat)
+    monkeypatch.setattr(renderer, "_join", join)
+    cache = renderer.Cache(tmp_path)
+    try:
+        if replacement == b"bad":
+            with pytest.raises(renderer.Refused, match="changed"):
+                renderer._mux(timeline, out, listing, audio, cache, b"build")
+            assert out.read_bytes() == b"previous"
+        else:
+            renderer._mux(timeline, out, listing, audio, cache, b"build")
+            assert out.read_bytes() == b"oneone"
+        assert not again.samefile(first)
+    finally:
+        cache.db.close()
