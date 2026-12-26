@@ -130,9 +130,11 @@ class Cache:
         # and never use a resolved legacy path as a deletion target.
         for (raw,) in self.db.execute("SELECT path FROM artifacts WHERE pinned=1"):
             if raw.endswith("/" + stored.name):
-                with suppress(OSError, RuntimeError):
-                    if Path(raw).resolve() == stored:
+                try:
+                    if Path(raw).resolve(strict=True) == stored:
                         return True
+                except (OSError, RuntimeError):
+                    return True  # An unreadable alias may still protect this file.
         return False
 
     def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:

@@ -881,7 +881,10 @@ def test_legacy_alias_cannot_shift_eviction_to_a_root_file(tmp_path):
         cache.db.close()
 
 
-def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path):
+@pytest.mark.parametrize("error", [None, OSError, RuntimeError])
+def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path, monkeypatch, error):
+    from pathlib import Path
+
     real = tmp_path / "real"
     real.mkdir()
     alias = tmp_path / "alias"
@@ -894,7 +897,20 @@ def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path):
     try:
         with cache.db:
             cache.db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)", ("old", "test", str(legacy), 3, 0, 1))
-        cache.register("new", "test", entry)
+        resolve = Path.resolve
+        failed = False
+
+        def transient(path, *args, **kwargs):
+            nonlocal failed
+            if error and path == legacy and not failed:
+                failed = True
+                raise error("Cannot resolve legacy pin")
+            return resolve(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "resolve", transient)
+            cache.register("new", "test", entry)
+        assert failed == bool(error)
         assert cache.evict_lru(0) == []
         assert entry.read_bytes() == b"abc"
     finally:
