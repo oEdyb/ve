@@ -965,3 +965,72 @@ def test_explicit_project_cache_cannot_redirect_audio(video_export, tmp_path, mo
     monkeypatch.setattr(renderer, "Cache", lambda root: cache(tmp_path / "elsewhere" if foreign else root, global_dir=root / ".ve/cache"))
     assert export([1, 2]) == good
     assert track.read_bytes() == b"keep"
+
+
+def test_redirected_cache_index_never_initializes_another_database(tmp_path):
+    folder = tmp_path / ".ve/cache"
+    folder.mkdir(parents=True)
+    other = tmp_path / "other.sqlite"
+    other.touch()
+    (folder / "index.sqlite").symlink_to(other)
+    try:
+        cache = renderer.Cache(tmp_path)
+    except renderer.RedirectedCache:
+        pass
+    else:
+        cache.db.close()
+        assert other.read_bytes() == b""
+        pytest.fail("Accepted a redirected cache database")
+    assert other.read_bytes() == b""
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("kind", ["link", "fifo", "directory"])
+def test_cache_refuses_nonregular_index_files_before_connect(tmp_path, monkeypatch, suffix, kind):
+    folder = tmp_path / ".ve/cache"
+    folder.mkdir(parents=True)
+    entry = folder / f"index.sqlite{suffix}"
+    if kind == "link":
+        entry.symlink_to(tmp_path / "missing")
+    elif kind == "fifo":
+        os.mkfifo(entry)
+    else:
+        entry.mkdir()
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: pytest.fail("Opened an unsafe database"))
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(tmp_path)
+
+
+def test_swapped_root_during_connect_cannot_receive_schema(tmp_path, monkeypatch):
+    folder = tmp_path / ".ve/cache"
+    connect = sqlite3.connect
+
+    def swap(path, **kwargs):
+        folder.rename(tmp_path / "moved")
+        folder.mkdir()
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap)
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(tmp_path)
+    assert (folder / "index.sqlite").stat().st_size == 0
+
+
+def test_retargeted_project_alias_cannot_hide_a_swap_at_sqlite_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    connect = sqlite3.connect
+
+    def swap(path, **kwargs):
+        moved = project.rename(tmp_path / "moved")
+        alias.unlink()
+        alias.symlink_to(moved, target_is_directory=True)
+        (project / ".ve/cache").mkdir(parents=True)
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap)
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(alias)
+    assert (project / ".ve/cache/index.sqlite").stat().st_size == 0

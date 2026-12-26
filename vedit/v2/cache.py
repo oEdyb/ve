@@ -57,7 +57,7 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
 
 
 class RedirectedCache(Refused):
-    """A project cache component is not a plain directory."""
+    """A cache path changed or points to an unexpected file type."""
 
 
 class Cache:
@@ -74,11 +74,9 @@ class Cache:
             found = os.fstat(fd)
             self._root_id = found.st_dev, found.st_ino
             self._root_real = self.root.resolve(strict=True)
-            if not os.path.samestat(found, self._root_real.stat()):
-                raise RedirectedCache("Project cache changed", "Try again")
+            self.db = self._connect(fd)
         finally:
             os.close(fd)
-        self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
         try:
             self.db.executescript("""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
@@ -88,6 +86,34 @@ class Cache:
     """)
         except BaseException:
             self.db.close()
+            raise
+
+    def _check_index(self, folder: int) -> None:
+        # The project alias can still name the original directory after SQLite's resolved parent was replaced.
+        if not os.path.samestat(os.fstat(folder), self._root_real.lstat()):
+            raise RedirectedCache("Project cache changed", "Try again")
+        for name in ("index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"):
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # SQLite creates the index and can remove a sidecar at any time.
+            if not S_ISREG(info.st_mode):
+                raise RedirectedCache(f"Unsafe cache file: {name}", "Use regular files for the cache database and its sidecars")
+
+    def _connect(self, folder: int) -> sqlite3.Connection:
+        # sqlite3 accepts a pathname, not a directory descriptor. These checks catch existing redirects
+        # and lasting swaps before schema writes, but cannot make SQLite's own file opens atomic.
+        self._check_index(folder)
+        db = sqlite3.connect(self._root_real / "index.sqlite", timeout=30)
+        try:
+            try:
+                os.close(self._root_fd())
+                self._check_index(folder)
+            except OSError as exc:
+                raise RedirectedCache("Cache changed while opening its database", "Try again") from exc
+            return db
+        except BaseException:
+            db.close()
             raise
 
     def file_fingerprint(self, path: Path) -> str:
