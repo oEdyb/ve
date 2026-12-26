@@ -1,9 +1,9 @@
+import errno
 import fcntl
 import sqlite3
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
-from errno import ELOOP
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -32,7 +32,7 @@ def saved_identity(path: Path) -> tuple[object, ...]:
     try:
         resolved = path.resolve(strict=True)
     except RuntimeError as error:  # Python 3.11 reports a symlink loop this way.
-        raise OSError(ELOOP, "Symlink loop", str(path)) from error
+        raise OSError(errno.ELOOP, "Symlink loop", str(path)) from error
     return str(resolved), *persistent_stamp(resolved)
 
 
