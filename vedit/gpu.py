@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
@@ -142,7 +142,7 @@ def _hold(path: Path, data: dict[str, object]) -> int:
 
 
 @contextmanager
-def lease(need: Need, timeout: float = 7200.0) -> Generator[Grant]:
+def lease(need: Need, timeout: float = 7200.0, *, check_cancelled: Callable[[], None] | None = None) -> Generator[Grant]:
     root = lease_dir()
     tag = f"{time.time():017.6f}-{os.getpid()}-{next(_COUNTER)}"
     wait = root / f"wait-0-{tag}.json"
@@ -154,6 +154,8 @@ def lease(need: Need, timeout: float = 7200.0) -> Generator[Grant]:
     path = root / f"lease-{tag}.json"
     try:
         while True:
+            if check_cancelled:
+                check_cancelled()
             with _LOCAL, open(root / "alloc.lock", "a+") as alloc:
                 fcntl.flock(alloc, fcntl.LOCK_EX)
                 grants = _grants(root)
@@ -168,6 +170,8 @@ def lease(need: Need, timeout: float = 7200.0) -> Generator[Grant]:
         os.close(wait_fd)
         wait_fd = -1
         wait.unlink(missing_ok=True)
+        if check_cancelled:
+            check_cancelled()
         yield grant
     finally:
         if wait_fd >= 0:

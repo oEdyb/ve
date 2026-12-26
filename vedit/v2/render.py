@@ -1657,7 +1657,7 @@ def _chunks(
         # Resolve once before sharing with workers. Serial cache hits can skip discovery entirely.
         if paths is None:
             paths = _input_paths(t)
-        results = media.parallel(worker, (0, 1))
+        results = media.parallel(worker, (0, 1), fail_fast=True)
         rendered = sum(count for count, _ in results)
         pending = sorted(i for _, deferred in results for i in deferred)
     else:

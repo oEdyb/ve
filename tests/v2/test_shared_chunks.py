@@ -185,3 +185,56 @@ def test_without_working_locks_renders_as_before(root, monkeypatch):
     found = []
     renderer.render(t, root / "a.mp4", proxy=True, backend="ffmpeg", project_dir=root, on_chunks=found.append)
     assert found[0]["rendered"] == SHOTS
+
+
+def test_second_encoder_failure_cancels_first_gpu_wait_and_retries_on_cpu(root, monkeypatch):
+    from threading import Event
+    from time import monotonic
+
+    from vedit import gpu
+
+    t = timeline(root / "source.mp4", SHOTS)
+    waiting = Event()
+    failed = Event()
+    span = renderer._span
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(gpu, "lease_dir", lambda: root)
+    monkeypatch.setattr(gpu, "_memory", lambda: None)
+    # Force different lock stripes so both lanes start, regardless of source timestamps.
+    key = renderer._chunk_key
+
+    def striped(t, shot, *args, **kwargs):
+        return key(t, shot, *args, **kwargs) + f"{shot.start_frame:02x}"
+
+    deadline = None
+
+    def blocked(*args):
+        nonlocal deadline
+        waiting.set()
+        assert failed.wait(3)
+        if deadline is None:
+            deadline = monotonic() + 3
+        assert monotonic() < deadline, "first lane still waiting after sibling failed"
+        return False
+
+    def encode(t, out, start, stop, proxy, encoder, *args, **kwargs):
+        if encoder == "h264_nvenc":
+            if start == 0:
+                media.run(["true"], need=gpu.Need("blocked", 1))
+                pytest.fail("cancelled worker launched a process")
+            assert waiting.wait(3)
+            failed.set()
+            raise media.ToolFailed("encoder failed")
+        return span(t, out, start, stop, proxy, encoder, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_chunk_key", striped)
+    monkeypatch.setattr(renderer, "_span", encode)
+    monkeypatch.setattr(gpu, "fits", blocked)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    counts = []
+    renderer.render(t, root / "fallback.mp4", True, backend="ffmpeg", on_chunks=counts.append)
+    assert failed.is_set() and counts == [dict(total=SHOTS, rendered=SHOTS, reused=0)]
+    assert not list(root.glob("wait-*.json")) and not list(root.glob("lease-*.json"))
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
+    renderer.render(t, root / "serial/out.mp4", True, backend="ffmpeg")
+    assert md5(root / "fallback.mp4") == md5(root / "serial/out.mp4")

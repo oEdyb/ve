@@ -309,3 +309,25 @@ def test_damage_ffmpeg_reports_is_decoded_on_the_cpu(tmp_path, monkeypatch):
     # The GPU run's pictures differ, so only the retry on the CPU gives today's chunk.
     assert attempts[1][1].read_bytes() != cpu.read_bytes()
     assert out.read_bytes() == cpu.read_bytes()
+
+
+@pytest.mark.parametrize("when", ["before", "waiting", "granted"])
+def test_cancelled_owner_never_waits_for_gpu(tmp_path, monkeypatch, when):
+    owner = media.Owner()
+    attempts = []
+
+    def blocked(*args):
+        attempts.append(True)
+        assert when != "before" and len(attempts) == 1, "cancelled worker still requesting GPU"
+        owner.cancel()
+        return when == "granted"
+
+    monkeypatch.setattr(gpu, "lease_dir", lambda: tmp_path)
+    monkeypatch.setattr(gpu, "fits", blocked)
+    monkeypatch.setattr(gpu, "_memory", lambda: None)
+    if when == "before":
+        owner.cancel()
+    monkeypatch.setattr(media.subprocess, "Popen", lambda *a, **kw: pytest.fail("started cancelled tool"))
+    with owner.owns(), pytest.raises(media.ToolStopped):
+        media.run(["true"], need=gpu.Need("blocked", 1))
+    assert not list(tmp_path.glob("*.json"))

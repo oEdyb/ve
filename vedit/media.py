@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from fractions import Fraction
@@ -143,10 +143,16 @@ def run(
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
     owner = _OWNER.get()
+
+    def check_cancelled() -> None:
+        if owner and owner.cancelled:
+            raise ToolStopped(f"{argv[0]} cancelled")
+
+    check_cancelled()
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
-        gpu.lease(wanted) if wanted else nullcontext(),
+        gpu.lease(wanted, check_cancelled=check_cancelled) if wanted else nullcontext(),
         subprocess.Popen(
             argv,
             # A file descriptor connects the tool to a pipe or file the caller holds.
@@ -164,8 +170,7 @@ def run(
                 _LIVE_PGIDS.add(proc.pid)
                 if owner:
                     owner.pgids.add(proc.pid)
-                    if owner.cancelled:
-                        raise ToolStopped(f"{argv[0]} cancelled")
+                    check_cancelled()
             output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -193,9 +198,10 @@ def _cpus() -> int:
     return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
-def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
+def parallel(work: Callable[[T], R], items: Iterable[T], *, fail_fast: bool = False) -> list[R]:
     """Run CPU tool jobs a few at a time. Results and the first error come in item order, as in a loop.
 
+    With fail_fast, propagate the first completed failure even if an earlier job is waiting for GPU room.
     GPU jobs still queue in vedit.gpu, because each one goes through run().
     """
     tools = Owner()
@@ -206,7 +212,11 @@ def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
 
     with ThreadPoolExecutor(min(MAX_WORKERS, _cpus())) as pool:
         try:
-            return [future.result() for future in [pool.submit(job, item) for item in items]]
+            futures = [pool.submit(job, item) for item in items]
+            if fail_fast:
+                for future in as_completed(futures):
+                    future.result()
+            return [future.result() for future in futures]
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             tools.cancel()
