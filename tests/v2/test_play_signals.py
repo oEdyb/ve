@@ -15,6 +15,7 @@ import msgspec
 import pytest
 
 from vedit import media
+from vedit.v2 import cache as cache_module
 from vedit.v2 import play, signals
 from vedit.v2.cli import main
 from vedit.v2.play import create_server, stage_state
@@ -555,3 +556,20 @@ def test_unsupported_open_is_a_cache_miss_only_for_a_socket(tmp_path, monkeypatc
             with pytest.raises(OSError) as exc:
                 signals._read_cached(entry)
             assert exc.value.errno == error
+
+
+def test_cached_curves_survive_a_new_device_number(project, monkeypatch):
+    """Btrfs gives a filesystem a new device number on reboot. The file is the same, so its curves are too."""
+    stage_state(project)
+    real = cache_module.file_stamp
+
+    def rebooted(path):
+        size, mtime_ns, dev, ino, ctime_ns = real(path)
+        return size, mtime_ns, dev + 1, ino, ctime_ns
+
+    monkeypatch.setattr(cache_module, "file_stamp", rebooted)
+    monkeypatch.setattr(signals, "file_stamp", rebooted, raising=False)
+    decoded = []
+    monkeypatch.setattr(signals, "_decode", lambda *a: decoded.append(a) or [0.0])
+    state = stage_state(project, curves=signals.CurveWorker(project, threading.Event()))
+    assert "signals_pending" not in state and decoded == []

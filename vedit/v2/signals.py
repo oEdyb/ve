@@ -18,7 +18,7 @@ import numpy as np
 
 from vedit import media
 
-from .cache import Cache, file_stamp
+from .cache import Cache, file_stamp, persistent_stamp
 from .core.map import Signals
 from .core.schema import SourceTrack
 from .core.timeline import CompiledTimeline, Shot, audio_sources, audio_window
@@ -103,7 +103,7 @@ def _read_cached(file: Path) -> bytes:
 def _identity(path: Path, sha: str) -> str:
     """The live edit trusts a stored digest without reading the file, like its preview does since a replacement can keep
     the name, size and modification time. Tie the digest to the file actually there, so a replacement decodes again."""
-    return sha + ":" + ",".join(map(str, file_stamp(path)))
+    return sha + ":" + ",".join(map(str, persistent_stamp(path)))  # Without st_dev, which Btrfs changes on reboot.
 
 
 def cached_loud_peaks(
