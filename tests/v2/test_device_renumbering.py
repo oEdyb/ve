@@ -35,7 +35,7 @@ def stats(monkeypatch):
     shift = [0]
 
     def stat(path, *args, **kwargs):
-        if not isinstance(path, int) and (other := twins.get(os.path.abspath(path))):
+        if not isinstance(path, int) and (other := twins.get(os.path.abspath(os.fsdecode(path)))):
             return _Stat(REAL_STAT(other, *args, **kwargs), shift[0] + 1)
         return _Stat(REAL_STAT(path, *args, **kwargs), shift[0])
 
@@ -214,3 +214,34 @@ def test_hashless_plates_ignore_digests_of_unused_aliases(tmp_path, stats):
         )
 
     assert _key(doc("a.png")) != _key(doc("b.png"))
+
+
+@pytest.mark.parametrize("inventory", [True, False])
+def test_caption_key_follows_retargeted_font_link(tmp_path, stats, monkeypatch, inventory):
+    from types import SimpleNamespace
+
+    first, second, link = (tmp_path / name for name in ("a.ttf", "b.ttf", "face.ttf"))
+    first.write_bytes(b"one")
+    second.write_bytes(b"two")
+    link.symlink_to(first)
+    monkeypatch.setattr(font_rules, "caption_rules", lambda: ("rules", False))
+    listing = os.fsencode(link) + b"\n" if inventory else b""
+    monkeypatch.setattr(media, "run", lambda *a, **kw: SimpleNamespace(stdout=listing))
+    monkeypatch.setattr(font_rules, "font_path", lambda text: str(link))
+    doc = replace(_doc(tmp_path), tracks=Tracks(texts=(parse_op("text 0s example dur=1s"),)))
+
+    def restart():
+        font_rules._inventory.cache_clear()
+        font_rules._faces.cache_clear()
+
+    try:
+        restart()
+        before = _key(doc)
+        link.unlink()
+        link.symlink_to(second)
+        stats.twin(link, first)
+        stats.twin(second, first)
+        restart()
+        assert _key(doc) != before
+    finally:
+        restart()
