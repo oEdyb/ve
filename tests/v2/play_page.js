@@ -388,7 +388,12 @@ const scenarios = {
     const count = states().length;
     announce(3);
     assert.equal(states().length, count + 1);
-    await answer(states().at(-1), snap(3));
+    states().at(-1).reply(snap(3));
+    await tick(); // State accepted, but loadeddata has not fired yet.
+    assert.equal(page.B.S.rev, 3);
+    assert.ok(!page.B.loading && !page.B.video);
+    announce(3);
+    assert.equal(states().length, count + 1);
     await answer(diffs().at(-1), comparison(1, 3));
     assert.ok(page.B.video && !page.B.failed);
     assert.equal(page.A.S.rev, 1);
@@ -396,6 +401,18 @@ const scenarios = {
     announce(3);
     assert.equal(states().length, count + 1);
     assert.equal(renders().length, 1);
+  },
+
+  async failed_video_mount_can_still_retry_the_same_fingerprint() {
+    mediaFails = true;
+    await open(3);
+    assert.ok(page.B.failed && !page.B.video);
+    mediaFails = false;
+    announce(3);
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(3));
+    assert.ok(page.B.video && !page.B.failed);
+    assert.equal(renders().length, 0);
   },
 
   async restored_project_retries_once_per_announcement_after_failure() {
