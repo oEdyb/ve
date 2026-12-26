@@ -19,7 +19,7 @@ from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS, OP_USAGE, duration, options, versioned
 from .core.review import visible_hits
 from .core.schema import Finding, ProjectDoc, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, compile_timeline, screen_plate, segments
+from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, compile_timeline, screen_plate, segments, source_mix
 from .core.unused import filter_duration, phrase_tokens, search_unused, source_range, target_gaps, unused_gaps
 from .core.word_windows import word_windows
 from .ingest import read_indexes, read_words
@@ -304,7 +304,16 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 section='section intro k1-k3 title="Opening" promise="Why?" raw=c0@0s-60s:camera,microphone (repeat raw= for more spans)',
                 beat='beat c0@1s-c0@3s "Answer" role=payoff after=b1',
                 index="index c0 events.json attaches a v1 take_seconds manifest",
+                tools=["ve tools [--search TEXT]", "ve run NAME --help", "ve run NAME key=value [--dry] [--alt NAME]"],
                 review=[
+                    "ve show cuts",
+                    "ve show tracks",
+                    "ve show comments",
+                    "ve comment resolve n1",
+                    "ve show unused j1 --min 0s",
+                    "ve look source j1",
+                    "ve listen join j1 --variants",
+                    "ve listen at 0s-2s [--track microphone|system]",
                     "ve show joins --full",
                     "ve show joins --analyze",
                     "ve check --audio",
@@ -320,6 +329,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 place="place PIN FILE [fade=IN[,OUT]] [depth=screen|front|behind] [cue=DURATION]",
                 framing="layout PIN NAME zoom=2 fx=0.5 fy=0.5 mirror=on|off frames the webcam (mirror defaults on for insets). The zoom op frames the screen.",
                 operations=list(dict.fromkeys((*ARITY, *FIELDS))),
+                syntax=OP_USAGE,
                 air="air CUT DURATION [soft=12ms] extends picture and system with microphone room tone.",
                 mute="mute SPAN [dur=DURATION | to=PIN] [soft=12ms] [track=microphone|system|all] replaces audio with room tone.",
                 audio_fx="audio-fx PIN_OR_CUT gain=XdB [track=all|microphone|system] [ramp=DURATION] [dur=DURATION | to=PIN] eases gain back to unity.",
@@ -328,7 +338,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 duck=OP_USAGE["duck"] + " lowers system or music under voice. Defaults to system when present, otherwise music. Threshold defaults to -35dB for system and -45dB for music.",
                 cam="cam PIN fullscreen [dur=DURATION] enlarges the screen recording. Use layout PIN camera for the webcam.",
                 versions='ve do "version NAME", then ve do or ve run with --alt NAME. Finish with a separate ve do "promote NAME".',
-                keep=OP_USAGE["keep"] + " appends by default. To trim an existing cut use edge k1 end c0@4s.",
+                keep=OP_USAGE["keep"] + " appends by default. Also accepts keep c0@2s-4s. To trim an existing cut use edge k1 end c0@4s.",
                 text=OP_USAGE["text"],
                 edge=OP_USAGE["edge"],
                 skip="skip CUT LAST_KEPT NEXT_KEPT retains both endpoint words and removes the middle.",
@@ -587,8 +597,17 @@ def inspect_view(t: CompiledTimeline, args: Namespace, folder: Path, comment: Co
         return inspect.listen_joins(t, folder / "joins", args.target)
     target = args.target
     if not target:
-        raise Refused("Missing target", "ve look at 1s")
+        raise Refused("Missing target", "ve listen at 0s-1s" if args.verb == "listen" else "ve look at 1s")
     if args.verb == "listen":
+        if args.track:
+            from .core.audio import RATE, audio_plan
+
+            solo = source_mix(t, args.track)
+            start, end = span(t, target)
+            if not any(s.window(round(start * RATE), round(end * RATE)) for s in audio_plan(solo)):
+                raise Refused(f"No {args.track} track in {target}", "ve show status --full")
+            result = inspect.listen_at(solo, start, end, folder / args.track)
+            return dict(result, track=args.track, pre_duck=True)
         return inspect.listen_at(t, *span(t, target), folder)
     if args.mode == "at":
         if comment is not None:

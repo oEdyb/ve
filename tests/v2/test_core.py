@@ -292,3 +292,35 @@ def test_map_bins_pins_once_in_document_order():
         ([str(i) for i in range(100)], [], ["bed"]),
     ]
     assert pins.scans == 1
+
+
+@pytest.mark.parametrize("span,expanded", [
+    ("c0@2s-4s", "c0@2s c0@4s"),
+    ("take-1@f30-f60", "take-1@f30 take-1@f60"),
+    ("c0@0.25s-f60", "c0@0.25s c0@f60"),
+])
+def test_keep_unused_source_range(span, expanded):
+    assert parse_op(f"keep {span} after=k1") == parse_op(f"keep {expanded} after=k1")
+
+
+@pytest.mark.parametrize("span", ["c0@2s-c1@4s", "2s-4s", "c0.2-4s", "c0@2s 4s"])
+def test_keep_does_not_infer_a_clock_for_ambiguous_ranges(span):
+    with pytest.raises(Refused):
+        parse_op(f"keep {span}")
+
+
+def test_leveling_preserves_manual_gains_in_batch_and_replay():
+    from vedit.v2.core.ops import replay, versioned
+    from vedit.v2.core.schema import VersionPatch
+
+    cuts = [f"keep c0@{i}s c0@{i + 1}s" for i in range(4)]
+    manual = [f"audio-fx k{i} gain=-12 track=microphone dur=0.25s" for i in range(1, 5)]
+    doc = project(*cuts, *manual)
+    gains = tuple(parse_op(f"audio-fx k{i} gain=3 track=microphone layer=match") for i in range(1, 5))
+
+    branch = replace(doc, versions={"polish": VersionPatch(gains)})
+    for current in (apply_ops(doc, gains)[0], versioned(branch, "polish"), replay(branch, "polish", doc, {})):
+        assert current.tracks.audio_fx[:4] == doc.tracks.audio_fx
+        assert [op.args for op in current.tracks.audio_fx[4:]] == [op.args for op in gains]
+        again = apply_ops(current, gains)[0]
+        assert len(again.tracks.audio_fx) == 8

@@ -177,6 +177,7 @@ def options(args: tuple[str, ...]) -> dict[str, str]:
                 "release=",
                 "threshold=",
                 "ramp=",
+                "layer=",
             )
         )
         or a.startswith("gain=")
@@ -232,6 +233,12 @@ def track(op: Op) -> str:
     return options(op.args).get("track", "microphone" if op.name == "mute" else "all")
 
 
+def effect_slot(op: Op, pin: str | None = None) -> tuple[str, str, str]:
+    """Automatic leveling must not replace a manual gain at the same pin."""
+    lane = "match-voice" if op.name == "audio-fx" and "layer=match" in op.args else op.name
+    return lane, pin or op.args[0], track(op)
+
+
 def matches_track(src: SourceTrack, target: str) -> bool:
     return target == "all" or target == ("system" if src.role == "system" else "microphone")
 
@@ -263,7 +270,7 @@ def parse_op(line: str) -> Op:
     if name == "mute":
         flags += ("cut=",)
     if name == "audio-fx":
-        flags += ("ramp=",)
+        flags += ("ramp=", "layer=")
     if name == "duck":
         flags += ("attack=", "release=", "threshold=", "depth=")
     if name == "keep":
@@ -351,6 +358,9 @@ def parse_op(line: str) -> Op:
                 source_name(args[0])
                 raise Refused("Expected range", HELP)
             args = list(split_range(args[0]))
+            # Accept the source ranges returned by show unused, e.g. c0@2s-4s.
+            if parse_pin(args[0]).kind == "source" and parse_pin(args[1]).kind in ("time", "frame"):
+                args[1] = f"{source_name(args[0])}@{args[1]}"
         if source_name(args[0]) != source_name(args[1]):
             raise Refused("Mixed source clocks", HELP)
     if name == "skip":
@@ -411,6 +421,10 @@ def parse_op(line: str) -> Op:
                 continue
             if k == "fade":
                 fades(opts)
+                continue
+            if k == "layer":
+                if v != "match" or opts.keys() & {"dur", "to", "ramp"} or not CUT_ID.fullmatch(args[0]):
+                    raise ValueError
                 continue
             if k == "gain":
                 if not math.isfinite(float(v.removesuffix("dB"))):
@@ -791,7 +805,7 @@ def _apply(
                 item_id = same[0].id
             items = tuple(i for i in items if i not in same)
         if name in ("audio-fx", "duck"):
-            old = next((i for i in items if i.name == name and i.args[0] == key and track(i) == track(op)), None)
+            old = next((i for i in items if i.name == name and i.args[0] == key and effect_slot(i) == effect_slot(op)), None)
             if old and old.id.startswith(ns):
                 item_id = old.id
             items = tuple(i for i in items if i != old)
@@ -1066,7 +1080,7 @@ def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[Pr
         if item.name == "mute" and item.id.startswith(namespace):
             mutes.add(item.args)
         if (item.name, item.args[0]) in targets:
-            slot = (item.name, item.args[0], track(item))
+            slot = effect_slot(item)
             if slot in lane:
                 return None  # Ordered application resolves ambiguous existing effects.
             lane[slot] = item
@@ -1084,7 +1098,7 @@ def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[Pr
             mutes.add(op.args)
             lane[i] = replace(op, id=item_id)
         else:
-            slot = (op.name, op.args[0], track(op))
+            slot = effect_slot(op)
             old = lane.get(slot)
             if old and old.id.startswith(namespace):
                 if old.args == op.args:
@@ -1251,7 +1265,7 @@ def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[W
                         ids[fx.id] = next(
                             item.id
                             for item in main.tracks.audio_fx
-                            if item.args[0] == ids[right] and item.name == fx.name and track(item) == track(fx)
+                            if effect_slot(item) == effect_slot(fx, ids[right])
                         )
         elif op.name == "beat":
             ids[branch.beats[-1].id] = main.beats[-1].id

@@ -46,10 +46,14 @@ def _check_target(args: argparse.Namespace) -> None:
     raise Refused(f"ve show {mode} takes no target, got {args.target}", fix)
 
 
-def parse() -> argparse.Namespace:
-    parser = Parser(prog="ve", description="Start with ve init. Inspect edits with ve show schema. Render with ve render --final, then ve check --final.")
+def build_parser() -> Parser:
+    parser = Parser(
+        prog="ve",
+        description="Start with ve init. Discover edits with ve show schema and plugins with ve tools. "
+        "Render with ve render --final, then ve check --final.",
+    )
     verbs = parser.add_subparsers(dest="verb", required=True)
-    init = verbs.add_parser("init")
+    init = verbs.add_parser("init", help="Import takes or pair screen + webcam with --preset split")
     init.add_argument(
         "sources",
         nargs="+",
@@ -60,7 +64,7 @@ def parse() -> argparse.Namespace:
     parser.add_argument("-C", "--project", type=Path, default=Path.cwd())
     init.add_argument("--script", type=Path)
     init.add_argument("--clean", action="store_true")
-    show = verbs.add_parser("show")
+    show = verbs.add_parser("show", help="Inspect cuts, tracks, words, comments, joins and unused footage")
     show.add_argument(
         "mode",
         nargs="?",
@@ -83,12 +87,13 @@ def parse() -> argparse.Namespace:
             "schema",
         ],
     )
-    review = verbs.add_parser("review")
+    review = verbs.add_parser("review", help="Summarize the edit or package a section with --full --pack")
     review.add_argument("mode", nargs="?", choices=["section"])
     review.add_argument("name", nargs="?")
     review.add_argument("--full", action="store_true")
     review.add_argument("--pack", action="store_true")
     review.add_argument("--limit", type=int)
+    show.description = "Use ve show cuts for timing and ve show tracks for transitions, layouts, audio effects and other edits."
     show.add_argument("--unused", action="store_true")
     show.add_argument("--kind")
     show.add_argument("--source")
@@ -103,7 +108,7 @@ def parse() -> argparse.Namespace:
     pace = show.add_mutually_exclusive_group()
     pace.add_argument("--quick", action="store_true", help="Map from cached signals only, without decoding footage")
     pace.add_argument("--wait", action="store_true", help="Map after decoding all footage, however long it takes")
-    comment = verbs.add_parser("comment")
+    comment = verbs.add_parser("comment", help="Add, reply to, resolve or reopen a review note")
     modes = comment.add_subparsers(dest="mode", required=True)
     for mode in ("add", "reply", "resolve", "reopen"):
         subcommand = modes.add_parser(mode)
@@ -122,23 +127,26 @@ def parse() -> argparse.Namespace:
             subcommand.add_argument("text", nargs="?", default="", help="Optional resolution note")
     edit = verbs.add_parser(
         "do",
+        help="Apply quoted edits in a batch or preview with --dry",
         description='Batch edits, e.g. ve do "edge k1 end c0@4s" "text 0s Hello dur=1s". '
         "keep appends a cut. Use edge to trim one. Run promote and merge separately.",
     )
     edit.add_argument("ops", nargs="*", help="Quoted operations, one per argument (see ve show schema)")
-    log = verbs.add_parser("log")
+    log = verbs.add_parser("log", help="Inspect revision history by author or version")
     log.add_argument("--limit", type=int, default=20, help="Entries per page (1–200, default 20)")
     log.add_argument("--before", type=int, help="Only revisions older than N")
     log.add_argument("--by", help="Filter by author")
     log.add_argument("--alt", help="Filter by branch, including main")
-    revert = verbs.add_parser("undo")
+    revert = verbs.add_parser("undo", help="Restore a revision or remove one author's track edits")
     undo = revert.add_mutually_exclusive_group()
     undo.add_argument("--to", type=int)
     undo.add_argument("--by")
-    tools = verbs.add_parser("tools")
-    run = verbs.add_parser("run")
-    run.add_argument("name")
-    run.add_argument("params", nargs="*")
+    tools = verbs.add_parser("tools", help="Find plugins by name or purpose with --search")
+    tools.add_argument("--search", help="Match text in plugin names, summaries, kinds and parameters")
+    tools.add_argument("--offset", type=int, default=0, help="Skip this many matches (100 tools per page)")
+    run = verbs.add_parser("run", help="Run a plugin. See ve run NAME --help for parameters")
+    run.add_argument("name", help="Find plugins with ve tools. Inspect one with ve run NAME --help")
+    run.add_argument("params", nargs="*", help="Pass each parameter as key=value")
     for p in (edit, run, revert):
         p.add_argument("-m", "--msg", default="")
     for p in (tools, run):
@@ -149,41 +157,46 @@ def parse() -> argparse.Namespace:
         p.add_argument("--scope", action="append", default=[])
         p.add_argument("--rev", type=int)
         p.add_argument("--merge", action="store_true")
-    look = verbs.add_parser("look")
+    look = verbs.add_parser("look", help="Inspect frames, source footage or compare versions")
     look.add_argument("mode", choices=["source", "storyboard", "join", "at", "strip", "span", "clip", "wave", "compare"])
-    listen = verbs.add_parser("listen")
+    listen = verbs.add_parser("listen", help="Hear joins, audition repairs or solo a source track")
     listen.add_argument("mode", choices=["join", "joins", "at"])
     listen.add_argument("--variants", action="store_true")
+    listen.add_argument("--track", choices=["microphone", "system"], help="Solo edited source audio before ducking, music and SFX (at only)")
     look.add_argument("target", nargs="?")
     look.add_argument("other", nargs="?")
     look.add_argument("--at", help="Comma-separated timestamps, frames or pins to compare")
     look.add_argument("--span", help="Timeline span to compare, e.g. 0s-30s or k1-k5")
     look.add_argument("--count", type=int, help="Number of sampled timestamp pairs (1–12, default 6)")
     listen.add_argument("target", nargs="?", help="joins accepts jN or N, omit for all joins. at takes a timeline span")
-    check = verbs.add_parser("check")
+    check = verbs.add_parser("check", help="Verify the timeline, audio or final render")
     check.add_argument("--final", action="store_true")
     check.add_argument("--audio", action="store_true")
-    play = verbs.add_parser("play")
+    play = verbs.add_parser("play", help="Open the live editor and review player")
     play.add_argument("--port", type=int, default=0)
-    render = verbs.add_parser("render")
+    render = verbs.add_parser("render", help="Render a proxy, a preview span or a final video")
     group = render.add_mutually_exclusive_group()
     group.add_argument("--proxy", action="store_true")
     group.add_argument("--final", action="store_true")
     render.add_argument("--span", help="Proxy range, e.g. k1-k5, k2 or 0s-60s")
     render.add_argument("--codec", choices=["h264", "hevc", "av1"], default="h264")
     render.add_argument("--backend", choices=["auto", "ffmpeg", "klippt"], default="auto")
-    export = verbs.add_parser("export")
+    export = verbs.add_parser("export", help="Export an OpenTimelineIO timeline")
     export.add_argument("mode", choices=["otio"])
     for p in (render, export):
         p.add_argument("--out", type=Path)
     for p in (edit, run, review, show, look, listen, play, render, export, check):
         p.add_argument("--alt")
-    cache = verbs.add_parser("cache")
+    cache = verbs.add_parser("cache", help="Inspect, verify or prune cached media")
     cache.add_argument("mode", nargs="?", default="status", choices=["status", "gc", "verify"])
     cache.add_argument("--max-gb", type=float, default=10)
     for sub in verbs.choices.values():
         sub.add_argument("-C", "--project", type=Path, default=argparse.SUPPRESS)
-    args = parser.parse_args()
+    return parser
+
+
+def parse() -> argparse.Namespace:
+    args = build_parser().parse_args()
     args.alt_explicit = getattr(args, "alt", None) is not None
     if args.alt_explicit and args.alt == "main" and args.verb != "log":
         args.alt = None
@@ -216,6 +229,10 @@ def parse() -> argparse.Namespace:
             raise Refused("--rev is only supported with ve show comments", "ve show comments --rev N")
         if args.span is not None and args.mode == "comments":
             raise Refused("--span is unsupported with ve show comments", "ve show comments --help")
+    if args.verb == "tools" and args.offset < 0:
+        raise Refused("Expected nonnegative offset", "ve tools --help")
+    if args.verb == "listen" and args.track and args.mode != "at":
+        raise Refused("--track requires listen at", f"ve listen at 0s-1s --track {args.track}")
     if args.verb == "look":
         if args.mode != "compare" and (args.other is not None or args.at is not None or args.span is not None or args.count is not None):
             raise Refused("Option is only supported with ve look compare", "ve look compare --help")

@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from msgspec.structs import replace
 
 from .index import Interval, merge
-from .ops import FIELDS, HELP, options, replay, track, versioned
+from .ops import FIELDS, HELP, effect_slot, options, replay, track, versioned
 from .review import section_frames
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
 from .timeline import CompiledTimeline, WordTiming, compile_timeline, resolve
@@ -249,7 +249,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
                     removed.add(key)
                     branch_removed.add(key)
                 elif item.name in ("audio-fx", "duck"):
-                    branch_afx.add((item.name, item.args[0], track(item)))
+                    branch_afx.add(effect_slot(item))
             try:
                 branch = versioned(doc, name)
             except Refused as e:
@@ -257,7 +257,7 @@ def integrate(doc: ProjectDoc, op: Op, words: Words) -> tuple[ProjectDoc, list[s
             added = [p for p in compile_timeline(branch, words).pins if p[0].id.startswith(name + ":")]
             if len(added) != sum(k.startswith(name + ":") for k in items(branch)):
                 raise Conflict(f"Unresolved track in {name}", TRACKS)
-            remaining = [p for p in existing if p[0].id not in branch_removed and (p[0].name, p[0].args[0], track(p[0])) not in branch_afx]
+            remaining = [p for p in existing if p[0].id not in branch_removed and effect_slot(p[0]) not in branch_afx]
             collide(added, remaining)
             collide(added, previous)
             previous.extend(added)

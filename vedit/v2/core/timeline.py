@@ -67,6 +67,7 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     findings: tuple[Finding, ...]
     pins: tuple[tuple[Op, int, int], ...]
     voice_only: bool = False
+    system_only: bool = False
 
     @property
     def frames(self) -> int:
@@ -585,7 +586,21 @@ def audio_sources(t: CompiledTimeline, shot: Shot) -> list[SourceTrack]:
             separate.append(msgspec.structs.replace(screen, role="system"))
     selected = separate or [s for s in tracks if s.audio][:1]
     # Filter after routing so omitting a stem never reactivates an embedded fallback.
+    if t.system_only:
+        return [s for s in selected if s.role == "system"]
     return [s for s in selected if s.role != "system"] if t.voice_only else selected
+
+
+def source_mix(t: CompiledTimeline, track: str) -> CompiledTimeline:
+    """Edited source sound before ducking, music and SFX. Preserve the take routing."""
+    if track not in ("microphone", "system", "all"):
+        raise Refused("Expected microphone, system or all", "ve listen --help")
+    return msgspec.structs.replace(
+        t,
+        pins=tuple(pin for pin in t.pins if pin[0].name in ("audio-fx", "mute")),
+        voice_only=track == "microphone",
+        system_only=track == "system",
+    )
 
 
 def span_fingerprint(t: CompiledTimeline, lo: int, hi: int) -> str:

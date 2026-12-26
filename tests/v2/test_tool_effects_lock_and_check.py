@@ -1,6 +1,8 @@
 """Declared tool effects, `ve run NAME --help`, edits landing while a tool runs, and the parallel final check."""
 
+import argparse
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -10,6 +12,7 @@ import pytest
 
 from vedit import media
 from vedit.v2 import cli
+from vedit.v2.arguments import build_parser
 from vedit.v2.core.ops import apply_ops, parse_op
 from vedit.v2.core.schema import CommitInfo, ProjectDoc, Refused, SourceTrack
 from vedit.v2.store import load, save
@@ -559,3 +562,76 @@ def test_help_reads_project_state(invoke, root):
         assert result["state"] == status["state"] != "empty"
         assert result["rev"] == status["rev"]
         assert result["next"] == "ve show schema"
+
+
+def test_discovery_without_project(invoke, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    help_text = " ".join(invoke("--help")["data"]["help"].split())
+    assert "ve show schema" in help_text and "ve tools" in help_text and "ve run NAME --help" in help_text
+    # Public capability floor. Additional commands, flags, modes and tools are welcome.
+    surface = {
+        "init": "--preset --script --clean",
+        "show": "sections beats digest index joins unused comments map status words cuts tracks findings at schema --unused --kind --source --min --search --analyze --full --span --limit --rev --quick --wait --alt",
+        "review": "section --full --pack --limit --alt",
+        "comment": "add reply resolve reopen",
+        "comment add": "--by --xy --alt --rev",
+        "comment reply": "--by --if-version",
+        "comment resolve": "--by --if-version",
+        "comment reopen": "--by --if-version",
+        "do": "--msg --dry --by --scope --rev --merge --alt",
+        "log": "--limit --before --by --alt",
+        "undo": "--to --by --msg",
+        "tools": "--trust-project-tools --search --offset",
+        "run": "--msg --dry --by --scope --rev --merge --alt --trust-project-tools",
+        "look": "source storyboard join at strip span clip wave compare --at --span --count --alt",
+        "listen": "join joins at --variants --alt --track",
+        "check": "--final --audio --alt",
+        "play": "--port --alt",
+        "render": "--proxy --final --span --codec --backend --out --alt",
+        "export": "otio --out --alt",
+        "cache": "status gc verify --max-gb",
+    }
+    parser = build_parser()
+    for command, capabilities in surface.items():
+        assert command.split()[0] in help_text
+        sub = parser
+        for word in command.split():
+            sub = next(a for a in sub._actions if isinstance(a, argparse._SubParsersAction)).choices[word]
+        tokens = {flag for action in sub._actions for flag in action.option_strings}
+        for action in sub._actions:
+            tokens.update(action.choices or ())
+        usage = invoke(*command.split(), "--help")["data"]["help"]
+        assert all(token in usage for token in capabilities.split())
+        assert not (set(capabilities.split()) | {"-C", "--project"}) - tokens, command
+    schema = invoke("show", "schema")
+    assert not schema["findings"] and not (tmp_path / "ve.json").exists()
+    ops = "index section beat words keep skip air mute duck drop edge pace move remove accept version promote merge transition place layout zoom cam text hook sfx music audio-fx"
+    assert set(ops.split()) <= set(schema["data"]["operations"])
+    assert "ve tools" in str(schema["data"]["tools"])
+    assert set(schema["data"]["operations"]) <= schema["data"]["syntax"].keys()
+    assert invoke("tools", "--search", "mute")["next"] == "ve show schema"
+    assert invoke("tools", "--search", "speech match")["next"] == "ve run match-voice --help"
+    plugins = invoke("tools")
+    assert not plugins["findings"]
+    assert set(BUILTIN) <= {row["name"] for row in plugins["data"]["tools"]}
+    for name in BUILTIN:
+        assert f"ve run {name}" in invoke("run", name, "--help")["data"]["help"]
+
+
+def test_search_and_paging_preserve_trust_and_project(invoke, root):
+    for i in range(101):
+        plugin(root, f"extra{i:03}")
+    # "extra" also matches the built-in analyzer's "Extract timecoded frames".
+    assert [t["name"] for t in invoke("-C", root, "tools", "--search", "extra")["data"]["tools"]] == ["analyze"]
+    assert invoke("-C", root, "tools", "--search", "extra100")["data"]["total"] == 0
+    page = invoke("-C", root, "tools", "--search", "How BIG", TRUST)
+    assert page["data"]["total"] == 101 and page["data"]["truncated"]
+    assert len(page["data"]["tools"]) == 100
+    last = invoke(*shlex.split(page["next"])[1:])
+    assert not last["data"]["truncated"] and [t["name"] for t in last["data"]["tools"]] == ["extra100"]
+    hit = invoke("-C", root, "tools", TRUST, "--search", "EXTRA100")["data"]
+    assert hit == last["data"] | {"total": 1}
+    assert "ve run extra100" in invoke(*shlex.split(last["next"])[1:])["data"]["help"]
+    assert invoke("tools", "--offset", "-1", code=2)["fix"] == "ve tools --help"
+    assert invoke("listen", "joins", "--track", "system", code=2)["fix"] == "ve listen at 0s-1s --track system"

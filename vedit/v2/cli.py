@@ -269,6 +269,51 @@ def find_tool(root: Path, name: str, trust: bool, issues: list[Finding] | None =
     return tool
 
 
+def tool_catalog(root: Path, args: Namespace) -> dict[str, object]:
+    issues: list[Finding] = []
+    tools = discover(root, args.trust_project_tools, issues)
+    query = (args.search or "").casefold().split()
+
+    def matches(tool: ToolSpec) -> bool:
+        fields = [tool.name, tool.summary, tool.kind, *tool.params, *(p.help for p in tool.params.values())]
+        text = " ".join(fields).casefold()
+        return all(word in text for word in query)
+
+    found = [t for t in tools.values() if not query or matches(t)]
+    end = args.offset + 100
+    data = dict(
+        tools=[
+            dict(
+                name=t.name,
+                summary=t.summary,
+                params=t.params,
+                kind=t.kind,
+                api_version=t.api_version,
+                effects="unknown" if t.effects is None else list(t.effects),
+            )
+            for t in found[args.offset:end]
+        ],
+        total=len(found),
+        truncated=len(found) > end,
+    )
+    prefix = ["ve", *_project_flag(root, args)]
+    trust = ["--trust-project-tools"] if args.trust_project_tools else []
+    if len(found) > end:
+        search = [f"--search={args.search}"] if query else []
+        step = shlex.join([*prefix, "tools", *search, "--offset", str(end), *trust])
+    elif len(found) - args.offset == 1:
+        step = shlex.join([*prefix, "run", found[-1].name, "--help", *trust])
+    elif not found and query:
+        step = shlex.join([*prefix, "show", "schema"])
+    elif args.offset >= len(found):
+        step = shlex.join([*prefix, "tools", *trust])
+    else:
+        step = shlex.join([*prefix, "run", "--help"])
+    if not (root / "ve.json").exists():
+        return dict(ok=True, rev=0, state="empty", data=data, findings=issues[:5], findings_total=len(issues), next=step)
+    return success(load(root), data, extra=tuple(issues), next_step=step)
+
+
 def help_context(argv: list[str]) -> tuple[Path, str | None]:
     """Recover project and tool name when argparse stops at --help."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
@@ -610,27 +655,11 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
     if verb == "init":
         return initialize(args)
     if verb == "tools":
-        issues: list[Finding] = []
-        tools = discover(root, args.trust_project_tools, issues)
-        return success(
-            load(root) if (root / "ve.json").exists() else ProjectDoc(),
-            dict(
-                tools=[
-                    dict(
-                        name=t.name,
-                        summary=t.summary,
-                        params=t.params,
-                        kind=t.kind,
-                        api_version=t.api_version,
-                        effects="unknown" if t.effects is None else list(t.effects),
-                    )
-                    for t in tools.values()
-                ][:100],
-                total=len(tools),
-                truncated=len(tools) > 100,
-            ),
-            extra=tuple(issues),
-        )
+        return tool_catalog(root, args)
+    if verb == "show" and args.mode == "schema" and not (root / "ve.json").exists() and not args.alt and not args.span:
+        doc = ProjectDoc()
+        data = show(compile_timeline(doc, {}), args, {}, root)
+        return dict(ok=True, rev=0, state="empty", data=data, findings=[], findings_total=0, next="ve init --help")
     if verb == "comment" or (verb == "show" and args.mode == "comments"):
         return _comments(root, args)
     if verb == "log":
