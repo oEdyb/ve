@@ -254,17 +254,10 @@ def picture(
         return f"between(n,{max(0, lo - start)},{hi - start - 1})"
 
     ordered = sorted(visible, key=lambda item: options(item[1].args).get("depth") != "behind")
-    cursor = 0
-    while cursor < len(ordered):
-        i, op, lo, hi = ordered[cursor]
-        cursor += 1
+
+    def draw(label: str, i: int, op: Op, lo: int, hi: int, output: str) -> None:
+        nonlocal index
         enable = f"enable='{window(lo, hi)}'"
-        opts = options(op.args)
-        behind = opts.get("depth") == "behind"
-        output = f"[mid{i}]" if behind else f"[layer{i}]"
-        if behind:
-            filters.append(f"{label}split[bg{i}][fg{i}]")
-            label = f"[bg{i}]"
         if op.name in ("text", "hook"):
             filters.append(f"{label}{_drawtext(text_content(op), folder, f'text{i}', width, height, enable)}{output}")
         else:
@@ -273,21 +266,32 @@ def picture(
             filters.append(f"[{index}:v]{chain}[plate{i}]")
             filters.append(f"{label}[plate{i}]overlay=0:(H-h)/2:{enable}{output}")
             index += 1
+
+    cursor = 0
+    while cursor < len(ordered):
+        i, op, lo, hi = ordered[cursor]
+        cursor += 1
+        opts = options(op.args)
+        behind = opts.get("depth") == "behind"
+        output = f"[mid{i}]" if behind else f"[layer{i}]"
+        if behind:
+            filters.append(f"{label}split[bg{i}][fg{i}]")
+            label = f"[bg{i}]"
+        draw(label, i, op, lo, hi, output)
         if behind:
             matte, a = matte_for(t, opts.get("matte", ""), lo, hi)
-            # At most one caption in a run changes the background on any frame.
+            # At most one layer in a run changes the background on any frame.
             # Restore the subject once for the run, preserving gaps and layer order.
             windows = [window(lo, hi)]
-            while op.name in ("text", "hook") and cursor < len(ordered):
+            while cursor < len(ordered):
                 j, other, left, right = ordered[cursor]
-                if left < hi or other.name not in ("text", "hook"):
+                if left < hi:
                     break
                 other_opts = options(other.args)
                 if other_opts.get("depth") != "behind" or matte_for(t, other_opts.get("matte", ""), left, right) != (matte, a):
                     break
                 windows.append(window(left, right))
-                draw = _drawtext(text_content(other), folder, f"text{j}", width, height, f"enable='{windows[-1]}'")
-                filters.append(f"{output}{draw}[mid{j}]")
+                draw(output, j, other, left, right, f"[mid{j}]")
                 output = f"[mid{j}]"
                 hi = right
                 cursor += 1

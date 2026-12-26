@@ -231,25 +231,35 @@ def test_broken_plate_fails_as_before(doc, tmp_path, monkeypatch):
     assert str(new.value).splitlines()[-1] == str(old.value).splitlines()[-1]
 
 
-def test_disjoint_captions_share_moving_matte_without_changing_frames(doc, tmp_path, commands):
+@pytest.mark.parametrize("plates", [False, True])
+def test_disjoint_layers_share_moving_matte_without_changing_frames(doc, tmp_path, commands, plates):
     matte = clip(tmp_path / "moving.mkv", "-vf", "format=gray", "-c:v", "ffv1", seconds=2)
     assets = {"subject": AssetItem(str(matte), "alpha", "", "0-60")}
+    if plates:
+        plate = clip(tmp_path / "plate.mp4", "-vf", "negate", "-c:v", "libx264", seconds=2)
+        assets["p"] = AssetItem(str(plate), "mp4", "")
     spans = [(0, 9), (9, 15), (19, 30), (26, 36)]
-    texts = tuple(parse_op(f"text f{lo} Word{i} depth=behind matte=subject to=f{hi}") for i, (lo, hi) in enumerate(spans))
-    layered = replace(doc, assets=assets, tracks=Tracks(texts=texts))
-    grouped = frames(layered, tmp_path, 3, 34)
-    # The last caption overlaps its predecessor and needs a separate composite.
+
+    def layered(keys):
+        ops = []
+        for i, ((lo, hi), key) in enumerate(zip(spans, keys, strict=True)):
+            layer = f"place f{lo} p fade=0.1s cue=0.2s" if plates else f"text f{lo} Word{i}"
+            ops.append(parse_op(f"{layer} depth=behind matte={key} to=f{hi}"))
+        tracks = Tracks(overlays=tuple(ops)) if plates else Tracks(texts=tuple(ops))
+        return replace(doc, assets=assets, tracks=tracks)
+
+    grouped = frames(layered(["subject"] * len(spans)), tmp_path, 3, 34)
+    # The last layer overlaps its predecessor and needs a separate composite.
     cmd = next(cmd for cmd in commands if "-/filter_complex" in cmd and str(matte) in cmd)
     assert cmd.count(str(matte)) == 2
 
-    # Distinct paths force the original per-caption graph with identical pixels.
-    separate = []
-    for i, (lo, hi) in enumerate(spans):
-        path = tmp_path / f"copy{i}.mkv"
+    # Distinct paths force the original per-layer graph with identical pixels.
+    keys = [f"m{i}" for i in range(len(spans))]
+    for key in keys:
+        path = tmp_path / f"{key}.mkv"
         path.hardlink_to(matte)
-        assets[f"m{i}"] = replace(assets["subject"], path=str(path))
-        separate.append(parse_op(f"text f{lo} Word{i} depth=behind matte=m{i} to=f{hi}"))
-    assert grouped == frames(replace(layered, tracks=Tracks(texts=tuple(separate))), tmp_path, 3, 34)
+        assets[key] = replace(assets["subject"], path=str(path))
+    assert grouped == frames(layered(keys), tmp_path, 3, 34)
 
 
 def test_long_caption_run_with_gaps_renders_one_matte(doc, tmp_path, commands):
