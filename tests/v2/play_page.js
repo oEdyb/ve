@@ -128,6 +128,7 @@ async function openComments() {
   rows.contains = () => false;
   rows.querySelector = (selector) => {
     const row = rows.children.find((r) => selector.includes(`[data-id="${r.dataset.id}"]`));
+    if (row && selector.startsWith("textarea")) return row.children.find((child) => child.tag === "textarea");
     if (row) {
       row.replaceWith = (next) => { rows.children[rows.children.indexOf(row)] = next; };
       row.scrollIntoView = () => {};
@@ -158,7 +159,7 @@ async function openComments() {
   return { rows, comments, run, checkSelection };
 }
 
-async function replyAcrossPanes(ok, id = "c5") {
+async function replyAcrossPanes(ok, id = "c5", empty = false) {
   const { rows, run, checkSelection } = await openComments();
   await page.openCompare({ alt: null, rev: 2 });
   await answer(states().at(-1), snap(2, { current: false }));
@@ -170,16 +171,31 @@ async function replyAcrossPanes(ok, id = "c5") {
   run("A.notes.on = snapId(A.S); drawNotes(); selectNote(A.notes.comments[0].id)");
   const box = rows.children[0].children.at(-1);
   document.activeElement = box;
-  box.value = "unfinished reply";
-  box.oninput();
+  if (!empty) {
+    box.value = "unfinished reply";
+    box.oninput();
+  }
   await answer(sent("/api/comments/c4/reply")[0], { ok, error: "offline" }, ok);
   await answer(sent("/api/comments").at(-1), { comments: [] });
   assert.equal(ids["f-resolved"].classList.contains("on"), true);
   checkSelection(id);
   assert.equal(rows.children[0].children.at(-1), box);
+  if (empty) {
+    assert.equal(box.value, "first reply");
+    box.value += "!";
+    box.oninput();
+    assert.equal(run("replies.get('c4')"), "first reply!");
+    return;
+  }
   assert.equal(box.value, "unfinished reply");
   if (!ok) assert.equal(run("replies.get('c4')"), id === "c4" ? "unfinished reply" : "first reply");
   if (!ok && id === "c4") {
+    assert.match(ids.toast.children[0], /offline/);
+    context.navigator.clipboard = { writeText: async () => { throw new Error("blocked"); } };
+    ids.toast.children[1].onclick({ stopPropagation() {} });
+    await settle();
+    assert.equal(ids.toast.children[2].value, "first reply");
+    assert.equal(box.value, "unfinished reply");
     let copied;
     context.navigator.clipboard = { writeText: async (text) => { copied = text; } };
     const copy = ids.toast.children[1];
@@ -196,6 +212,10 @@ const scenarios = {
 
   async failed_reply_preserves_another_revision_draft() {
     await replyAcrossPanes(false);
+  },
+
+  async failed_reply_restores_visible_text_in_an_empty_box_on_the_other_revision() {
+    await replyAcrossPanes(false, "c4", true);
   },
 
   async failed_reply_does_not_overwrite_newer_text_on_the_same_note() {

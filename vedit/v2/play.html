@@ -170,7 +170,9 @@ textarea:focus { border-color: var(--cyan); }
 #toast { position: fixed; left: 50%; top: 56px; transform: translateX(-50%); background: #1a1d23; border: 1px solid var(--line2); padding: 5px 10px; font-family: var(--mono); font-size: 11px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 40; border-radius: 3px; }
 #toast.show { opacity: 1; }
 #toast button { height: 20px; margin-left: 10px; color: var(--cyan); }
-#toast.show button { pointer-events: auto; }
+#toast.show button, #toast.show textarea { pointer-events: auto; }
+#toast textarea { display: block; width: 100%; margin-top: 6px; }
+#toast:not(.show) textarea { display: none; }
 </style>
 </head>
 <body>
@@ -339,7 +341,23 @@ function toast(msg, action) {
   toast.t = setTimeout(() => box.classList.remove("show"), action ? 6000 : 1800);
 }
 
-const offerText = (msg, text) => toast(msg, { label: "Copy text", run: () => navigator.clipboard.writeText(text).catch(() => toast("copy failed")) });
+function offerText(msg, text) {
+  const action = { label: "Copy text", run: copy };
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Keep the text selectable even when clipboard access is unavailable.
+      toast(msg + " · copy manually", action);
+      clearTimeout(toast.t);
+      const field = el("textarea");
+      field.readOnly = true;
+      field.value = text;
+      $("toast").append(field, button("Dismiss", () => $("toast").classList.remove("show")));
+    }
+  }
+  toast(msg, action);
+}
 
 /* ---------- pane: one target, one player ---------- */
 class Pane {
@@ -1287,28 +1305,35 @@ async function change(c, path, method, body) {
   const res = await api(`/api/comments/${c.id}${path}`, method, body);
   if (!res.ok) toast(res.error);
   await loadNotes(pane);
-  return res.ok;
+  return res;
 }
 
 async function sendReply(c, box) {
   const pane = active, text = box.value;
   replies.delete(c.id);
-  const saved = await change(c, "/reply", "POST", { text, by: "human", version: c.version });
+  const res = await change(c, "/reply", "POST", { text, by: "human", version: c.version });
   const stillSelected = pane === active && selected === c.id;
-  if (saved) {
+  if (res.ok) {
     if (stillSelected && c.status === "resolved") setFilter("open"); // a reply reopens the thread
     return;
   }
   // The same note can be visible on both sides of Compare. Never replace a newer draft.
-  if (replies.has(c.id)) return offerText("Reply not saved", text);
-  replies.set(c.id, text);
-  if (stillSelected) drawNotes();
+  if (!replies.has(c.id)) {
+    replies.set(c.id, text);
+    const visible = $("rows").querySelector(`textarea[data-id="${CSS.escape(c.id)}"]`);
+    if (visible && (visible === box || !visible.value)) {
+      visible.value = text;
+      visible.readOnly = false;
+      if (stillSelected) return;
+    }
+  }
+  offerText(`Reply not saved · ${res.error || "unknown error"}`, text);
 }
 
 const setStatus = (c, status) => change(c, "", "PATCH", { status, by: "human", version: c.version });
 
 async function deleteNote(c) {
-  if (!(await change(c, "", "DELETE", { version: c.version }))) return;
+  if (!(await change(c, "", "DELETE", { version: c.version })).ok) return;
   toast(`deleted ${c.id}`, { label: "Undo", run: () => setStatus({ ...c, version: c.version + 1 }, "restore") });
 }
 
