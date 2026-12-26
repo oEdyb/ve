@@ -98,3 +98,64 @@ def test_section_only_builds_hits_for_contained_decision_events(monkeypatch):
     result = review.review_section(compile_timeline(doc, {}), "one", {}, {"c0": index, "cam": index}, [])
     assert [row["text"] for row in result["decisions"]] == ["first", "nested", "last"]
     assert sorted(processed) == [("c0", "first"), ("c0", "last"), ("c0", "nested")]
+
+
+def test_restricted_transcript_and_events_do_not_scan_every_span():
+    from vedit.v2.core.index import visible_words
+    from vedit.v2.core.review import visible_indexes
+    from vedit.v2.core.schema import ReviewSpan, Section
+    from vedit.v2.core.timeline import WordTiming
+
+    comparisons = 0
+
+    class End(float):
+        def __gt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    n = 256
+    spans = tuple(ReviewSpan("cam", i, End(i + 0.5), ("screen",)) for i in reversed(range(n)))
+    doc = ProjectDoc(
+        sources={key: SourceTrack(key, "screen", key + ".mp4", duration_s=n, group="take") for key in ("c0", "cam")},
+        sections=(Section("restricted", sources=spans),),
+    )
+    timeline = compile_timeline(doc, {})
+    words = [WordTiming(i + 0.5, i + 0.75) for i in range(n)]
+    assert visible_words(timeline, "c0", words) == words
+    assert comparisons < n * n.bit_length() * 2
+
+    comparisons = 0
+    events = tuple(IndexEvent(w.start_s, w.end_s, "subtitle", roles=("microphone",)) for w in words)
+    index = SourceIndex(1, "hash", "take_seconds", "test", events)
+    assert visible_indexes(timeline, {"c0": index}) == {"c0": index}
+    assert comparisons < n * n.bit_length() * 2
+
+
+def test_restrictions_keep_distinct_word_and_event_boundaries():
+    from vedit.v2.core.index import visible_words
+    from vedit.v2.core.review import visible_indexes
+    from vedit.v2.core.schema import ReviewSpan, Section
+    from vedit.v2.core.timeline import WordTiming
+
+    spans = (
+        ReviewSpan("c0", 3, 4, ("microphone",)),
+        ReviewSpan("c0", 2, 6, ("screen",)),
+        ReviewSpan("c0", 3, 5, ("screen",)),
+        ReviewSpan("c0", 8, 7, ("screen",)),
+    )
+    doc = ProjectDoc(sources={"c0": SourceTrack("c0", "screen", "video.mp4", duration_s=10)}, sections=(Section("one", sources=spans),))
+    timeline = compile_timeline(doc, {})
+    words = [WordTiming(a, b) for a in range(10) for b in range(a, 10)]
+    nan = float("nan")
+    words.extend([WordTiming(nan, 5), WordTiming(3, nan), WordTiming(nan, nan)])
+    assert visible_words(timeline, "c0", words) == [
+        w for w in words if not any(w.start_s < r.end_s and w.end_s >= r.start_s for r in spans if "microphone" not in r.roles)
+    ]
+    events = tuple(
+        IndexEvent(a, b, "subtitle", roles=roles) for a, b in combinations(range(10), 2) for roles in [(), ("screen",), ("microphone",)]
+    )
+    index = SourceIndex(1, "hash", "take_seconds", "test", events)
+    assert visible_indexes(timeline, {"c0": index})["c0"].events == tuple(
+        e for e in events if all(e.roles and set(e.roles) <= set(r.roles) for r in spans if e.start < r.end_s and e.end > r.start_s)
+    )

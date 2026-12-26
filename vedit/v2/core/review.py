@@ -1,13 +1,27 @@
 """Read-only section projections. Never serialize complete tracks or comment attachments."""
 
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 
 import msgspec
 
 from .comments import Comment, position
 from .flow import Words, midpoint
-from .index import Hit, Interval, SourceIndex, allowed_event, fraction, hits, kept, omitted, raw_pin, visible_words
+from .index import (
+    Hit,
+    IndexEvent,
+    Interval,
+    SourceIndex,
+    allowed_event,
+    fraction,
+    hits,
+    kept,
+    omitted,
+    overlap_index,
+    overlaps,
+    raw_pin,
+    visible_words,
+)
 from .ops import CUT_ID, CUT_RANGE, split_range
 from .schema import Beat, Refused, ReviewSpan, Section
 from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
@@ -53,24 +67,23 @@ def same_take(t: CompiledTimeline, left: str, right: str) -> bool:
     return a.id == b.id or bool(a.group and a.group == b.group) or a.id.startswith(b.id + ".") or b.id.startswith(a.id + ".")
 
 
+def permitted_events(events: Iterable[IndexEvent], restrictions: Iterable[ReviewSpan]) -> Iterator[IndexEvent]:
+    groups: dict[tuple[str, ...], list[Interval]] = {}
+    for r in restrictions:
+        groups.setdefault(r.roles, []).append((r.start_s, r.end_s))
+    indexes = [(roles, overlap_index(spans)) for roles, spans in groups.items()]
+    for e in events:
+        if all(allowed_event(e, roles) for roles, spans in indexes if overlaps(e.start, e.end, spans)):
+            yield e
+
+
 def visible_indexes(t: CompiledTimeline, indexes: dict[str, SourceIndex]) -> dict[str, SourceIndex]:
     restrictions = [r for x in t.doc.sections for r in x.sources if r.roles]
-    # Enforce every overlapping restriction, including events straddling a boundary.
-    return {
-        src: msgspec.structs.replace(
-            idx,
-            events=tuple(
-                e
-                for e in idx.events
-                if all(
-                    allowed_event(e, r.roles)
-                    for r in restrictions
-                    if same_take(t, r.source, src) and e.start < r.end_s and e.end > r.start_s
-                )
-            ),
-        )
-        for src, idx in indexes.items()
-    }
+    result: dict[str, SourceIndex] = {}
+    for src, idx in indexes.items():
+        relevant = [r for r in restrictions if same_take(t, r.source, src)] if idx.events else []
+        result[src] = msgspec.structs.replace(idx, events=tuple(permitted_events(idx.events, relevant))) if relevant else idx
+    return result
 
 
 def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex]) -> list[Hit]:
