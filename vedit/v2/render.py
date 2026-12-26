@@ -1354,24 +1354,39 @@ def _delivery_stable(inputs: DeliveryInputs) -> bool:
     return stable
 
 
-def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path) -> None:
-    # Serialize the rename and registration. Skip caching if locking fails or another writer is publishing.
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+def _remove_owned(directory: int, name: str, original: os.stat_result) -> None:
+    with suppress(FileNotFoundError):
+        if os.path.samestat(original, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+            os.unlink(name, dir_fd=directory)
+
+
+def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path) -> None:
+    # Pin both directories so a redirected cache cannot move publication or rollback to another folder.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as handles:
+        directory = os.open(path.parent, flags)
+        handles.callback(os.close, directory)
+        staging = os.open(entry.parent, flags)
+        handles.callback(os.close, staging)
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original = entry.stat()
-        entry.replace(path)
+        with ExitStack() as cleanup:
+            fd = os.open(entry.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=staging)
+            with os.fdopen(fd, "wb") as target:
+                original = os.fstat(fd)
+                cleanup.callback(_remove_owned, staging, entry.name, original)
+                kind = f"delivery:{_write_delivery_input(tmp, target)}"
+            if not os.path.samestat(original, os.stat(entry.name, dir_fd=staging, follow_symlinks=False)):
+                return
+            os.replace(entry.name, path.name, src_dir_fd=staging, dst_dir_fd=directory)
+            cleanup.pop_all()  # The old name can already belong to another writer.
         try:
+            if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+                raise OSError("Delivery directory changed")
             cache.register(key, kind, path)
         except (OSError, sqlite3.Error):
-            # GC may already have removed it. Leave any replacement alone.
-            with suppress(FileNotFoundError):
-                if os.path.samestat(original, path.stat()):
-                    path.unlink()
+            _remove_owned(directory, path.name, original)
             raise
         cache.keep_recent("delivery:", 1)
-    finally:
-        os.close(directory)
 
 
 def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
@@ -1466,13 +1481,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             with suppress(OSError, sqlite3.Error):
                 entry = listing.parent / f"delivery-{uuid4()}.mp4"
                 path.parent.mkdir(exist_ok=True)
-                target = entry.open("xb")
-                try:
-                    with target:
-                        kind = f"delivery:{_write_delivery_input(tmp, target)}"
-                    _publish_delivery(cache, key, kind, entry, path)
-                finally:
-                    entry.unlink(missing_ok=True)
+                _publish_delivery(cache, key, tmp, entry, path)
         tmp.replace(out)
 
 

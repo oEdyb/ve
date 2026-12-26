@@ -581,3 +581,56 @@ def test_cache_staging_collision_preserves_unowned_file(delivery, monkeypatch):
     export()
     assert unrelated.read_bytes() == b"keep"
     assert out.read_bytes() == b"finished"
+
+
+def test_cache_publication_rejects_redirected_directory(delivery):
+    cache, export, out, _ = delivery
+    other = out.parent / "other"
+    other.mkdir()
+    unrelated = other / "test.mp4"
+    unrelated.write_bytes(b"keep")
+    (cache.root / "delivery").symlink_to(other, target_is_directory=True)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert unrelated.read_bytes() == b"keep"
+    assert cache.status()["count"] == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_renamed_cache_stage_is_no_longer_owned(delivery, monkeypatch, fail):
+    cache, export, out, _ = delivery
+    monkeypatch.setattr(renderer, "uuid4", lambda: "stage")
+    stage = out.parent / "delivery-stage.mp4"
+    register = cache.register
+
+    def reuse_name(key, kind, path):
+        assert not stage.exists()
+        stage.write_bytes(b"other writer")
+        if fail:
+            raise sqlite3.OperationalError("disk full")
+        register(key, kind, path)
+
+    monkeypatch.setattr(cache, "register", reuse_name)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert stage.read_bytes() == b"other writer"
+    assert (cache.root / "delivery/test.mp4").exists() == (not fail)
+
+
+def test_cache_rollback_stays_in_open_directory(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    moved = cache.root / "moved"
+    other = out.parent / "other"
+    other.mkdir()
+
+    def redirect_and_fail(key, kind, path):
+        path.parent.rename(moved)
+        (other / path.name).hardlink_to(moved / path.name)
+        path.parent.symlink_to(other, target_is_directory=True)
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(cache, "register", redirect_and_fail)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert (other / "test.mp4").read_bytes() == b"finished"
+    assert not (moved / "test.mp4").exists()
