@@ -10,10 +10,11 @@ import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from errno import ELOOP, EMFILE, ENFILE
+from errno import EISDIR, ELOOP, EMFILE, ENFILE, ENOENT, ENOTDIR, ENXIO, EOPNOTSUPP
 from fractions import Fraction
 from functools import lru_cache, partial
 from importlib.metadata import version
+from io import BufferedReader
 from itertools import pairwise
 from pathlib import Path
 from stat import S_ISLNK, S_ISREG
@@ -1263,33 +1264,50 @@ DELIVERY_LIMIT = 128 << 20
 
 DeliveryIdentity = tuple[tuple[int, ...], str]  # File stamp and content digest.
 DeliveryInputs = dict[Path, DeliveryIdentity]
+_CHANGED_INPUT_ERRORS = (ELOOP, ENOENT, ENOTDIR, EISDIR, ENXIO, EOPNOTSUPP)
 
 
-def _delivery_digest(path: Path) -> str:
-    # A replacement may be a pipe or symlink. Check and hash the same open file without waiting for a writer.
-    def open_input(name: str, flags: int) -> int:
-        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+def _delivery_stamp(info: os.stat_result) -> tuple[int, ...]:
+    if not S_ISREG(info.st_mode):
+        raise Refused("A mux input changed while rendering", "Render again")
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns
 
+
+@contextmanager
+def _delivery_file(path: Path) -> Generator[tuple[BufferedReader, tuple[int, ...]]]:
+    # Check the open descriptor, since the path can change between a stat and an open.
     try:
-        with open(path, "rb", opener=open_input) as stream:
-            if not S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise Refused("A mux input changed while rendering", "Render again")
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as exc:
-        if exc.errno == ELOOP:
+        if exc.errno in _CHANGED_INPUT_ERRORS:
             raise Refused("A mux input changed while rendering", "Render again") from exc
         raise
+    try:
+        stamp = _delivery_stamp(os.fstat(fd))
+        with open(fd, "rb", closefd=False) as stream:
+            yield stream, stamp
+    finally:
+        os.close(fd)
+
+
+def _delivery_digest(path: Path) -> DeliveryIdentity:
+    with _delivery_file(path) as (stream, stamp):
+        return stamp, hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _copy_delivery_input(src: Path, dst: Path) -> None:
+    with _delivery_file(src) as (stream, _), dst.open("xb") as target:
+        shutil.copyfileobj(stream, target, 1 << 20)
 
 
 def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], DeliveryInputs]:
-    listing_stamp = play_cache.file_stamp(listing)
-    manifest = listing.read_bytes()
+    with _delivery_file(listing) as (stream, listing_stamp):
+        manifest = stream.read()
     chunks = [listing.parent / line[5:].decode() for line in manifest.splitlines() if line.startswith(b"file ")]
-    stamps = {path: play_cache.file_stamp(path) for path in (audio, *chunks)}
     # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
     inputs: DeliveryInputs = {listing: (listing_stamp, hashlib.sha256(manifest).hexdigest())}
-    for path, stamp in stamps.items():
-        inputs[path] = stamp, _delivery_digest(path)
+    for path in (audio, *chunks):
+        inputs[path] = _delivery_digest(path)
     return manifest, chunks, inputs
 
 
@@ -1317,9 +1335,15 @@ def _delivery_stable(inputs: DeliveryInputs) -> bool:
     """Linking and gc change ctime too. Only a change in bytes invalidates the current export."""
     stable = True
     for path, (stamp, digest) in inputs.items():
-        if play_cache.file_stamp(path) != stamp:
+        try:
+            current = _delivery_stamp(path.lstat())
+        except OSError as exc:
+            if exc.errno in _CHANGED_INPUT_ERRORS:
+                raise Refused("A mux input changed while rendering", "Render again") from exc
+            raise
+        if current != stamp:
             stable = False
-            if _delivery_digest(path) != digest:
+            if _delivery_digest(path)[1] != digest:
                 raise Refused("A mux input changed while rendering", "Render again")
     return stable
 
@@ -1422,7 +1446,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                         with suppress(OSError):
                             copy.hardlink_to(previous)
                             continue
-                    shutil.copyfile(src, copy)
+                    _copy_delivery_input(src, copy)
                     if media.sha256(copy) != identity[1]:
                         raise Refused("A mux input changed while rendering", "Render again")
                     verified[identity] = copy

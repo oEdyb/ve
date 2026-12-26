@@ -2,6 +2,7 @@
 
 import os
 import signal
+import socket
 import sqlite3
 
 import pytest
@@ -277,7 +278,7 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
     listing.write_text("".join(f"file {name}.mp4\nduration 0.500000\n" for name in ("first", "other", "again")))
     shared = tmp_path / "shared.mp4"
     shared.hardlink_to(first)
-    copy = renderer.shutil.copyfile
+    copy = renderer._copy_delivery_input
     copied = []
 
     def limited_copy(src, dst):
@@ -301,7 +302,7 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
 
     if not links:
         monkeypatch.setattr(os, "link", unsupported)
-    monkeypatch.setattr(renderer.shutil, "copyfile", limited_copy)
+    monkeypatch.setattr(renderer, "_copy_delivery_input", limited_copy)
     monkeypatch.setattr(renderer, "_join", join)
     cache = renderer.Cache(tmp_path)
     try:
@@ -312,19 +313,23 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
         cache.db.close()
 
 
-@pytest.mark.parametrize("replacement", [b"one", b"bad", "fifo", "symlink"])
-def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, replacement):
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("replacement", [b"one", b"bad", "fifo", "symlink", "dangling", "directory", "socket", "missing"])
+def test_retry_rechecks_input_replaced_after_first_copy(tmp_path, monkeypatch, replacement, repeat):
     timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
     listing, audio, out = (tmp_path / name for name in ("list.txt", "audio.m4a", "out.mp4"))
     first, again = tmp_path / "first.mp4", tmp_path / "again.mp4"
     first.write_bytes(b"one")
-    again.hardlink_to(first)
+    if repeat:
+        again.hardlink_to(first)
+    else:
+        again.write_bytes(b"one")
     listing.write_text("file first.mp4\nduration 0.500000\nfile again.mp4\nduration 0.500000\n")
     audio.write_bytes(b"audio")
     shared = tmp_path / "shared.m4a"
     shared.hardlink_to(audio)
     out.write_bytes(b"previous")
-    copy = renderer.shutil.copyfile
+    copy = renderer._copy_delivery_input
 
     def replace_repeat(src, dst):
         result = copy(src, dst)
@@ -334,6 +339,19 @@ def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, 
                 os.mkfifo(revised)
             elif replacement == "symlink":
                 revised.symlink_to(first)
+            elif replacement == "dangling":
+                revised.symlink_to(tmp_path / "missing")
+            elif replacement == "missing":
+                again.unlink()
+                return result
+            elif replacement == "directory":
+                again.unlink()
+                again.mkdir()
+                return result
+            elif replacement == "socket":
+                with socket.socket(socket.AF_UNIX) as sock:
+                    monkeypatch.chdir(tmp_path)
+                    sock.bind(revised.name)
             else:
                 revised.write_bytes(replacement)
             revised.replace(again)
@@ -344,7 +362,7 @@ def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, 
             shared.unlink()  # Force a retry without changing the video inputs yet.
         tmp.write_bytes((manifest.parent / first.name).read_bytes() + (manifest.parent / again.name).read_bytes())
 
-    monkeypatch.setattr(renderer.shutil, "copyfile", replace_repeat)
+    monkeypatch.setattr(renderer, "_copy_delivery_input", replace_repeat)
     monkeypatch.setattr(renderer, "_join", join)
     cache = renderer.Cache(tmp_path)
 
@@ -363,7 +381,7 @@ def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, 
         else:
             renderer._mux(timeline, out, listing, audio, cache, b"build")
             assert out.read_bytes() == b"oneone"
-        assert again.is_symlink() or not again.samefile(first)
+        assert not again.exists() or again.is_symlink() or not again.samefile(first)
     finally:
         if replacement == "fifo":
             signal.alarm(0)
@@ -379,3 +397,35 @@ def test_delivery_wont_hash_a_redirected_clip(tmp_path):
     (tmp_path / "clip.mp4").symlink_to(audio)
     with pytest.raises(renderer.Refused, match="changed"):
         renderer._delivery_inputs(listing, audio)
+
+
+def test_delivery_rejects_symlink_even_when_target_stamp_matches(tmp_path):
+    target = tmp_path / "first.mp4"
+    target.write_bytes(b"one")
+    alias = tmp_path / "again.mp4"
+    alias.symlink_to(target)
+    # Simulate the original hardlink stamp matching the target on a coarse clock.
+    identity = renderer.play_cache.file_stamp(target), media.sha256(target)
+    with pytest.raises(renderer.Refused, match="changed"):
+        renderer._delivery_stable({alias: identity})
+
+
+def test_delivery_stamp_describes_the_file_actually_hashed(tmp_path, monkeypatch):
+    listing = tmp_path / "list.txt"
+    listing.write_text("file clip.mp4\nduration 0.500000\n")
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"one")
+    revised = tmp_path / "new.mp4"
+    revised.write_bytes(b"two")
+    digest = renderer._delivery_digest
+
+    def replace_before_open(path):
+        if path == clip:
+            revised.replace(clip)
+        return digest(path)
+
+    monkeypatch.setattr(renderer, "_delivery_digest", replace_before_open)
+    _, _, inputs = renderer._delivery_inputs(listing, audio)
+    assert inputs[clip] == (renderer.play_cache.file_stamp(clip), media.sha256(clip))
