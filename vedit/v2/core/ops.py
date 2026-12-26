@@ -1,7 +1,7 @@
 import math
 import re
 import shlex
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
 from functools import cached_property
 from itertools import groupby, pairwise
@@ -1000,12 +1000,15 @@ def apply_ops(
     return updated, changes
 
 
+_APPEND_FIELDS = ("texts", "overlays", "zooms", "sfx", "music")
+
+
 def _append_tracks(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str, *, promote_to: ProjectDoc | None = None
 ) -> tuple[ProjectDoc, list[str]] | None:
     if len(ops) < 2:
         return None
-    if any(FIELDS.get(op.name) not in ("texts", "overlays", "zooms", "sfx", "music") or not op.args for op in ops):
+    if any(FIELDS.get(op.name) not in _APPEND_FIELDS or not op.args for op in ops):
         return None
     # Ordered replay remaps branch-local references and checks both cut lists.
     if promote_to is not None and (
@@ -1142,18 +1145,39 @@ def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
     return replace(doc, tracks=replace(doc.tracks, **lanes))
 
 
+def _track_batch(op: Op) -> Callable[[ProjectDoc, Sequence[Op], str], tuple[ProjectDoc, list[str]] | None] | None:
+    field = FIELDS.get(op.name)
+    if field in _APPEND_FIELDS:
+        return _append_tracks
+    if field == "audio_fx":
+        return _batch_audio
+    return None
+
+
 def apply_batch(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
 ) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
-    if tracks := _append_tracks(doc, ops, namespace) or _batch_audio(doc, ops, namespace):
-        current, changes = tracks
-        recorded = tuple(ops)
-    elif (current := _remove_tracks(doc, ops)) is not None:
+    changes: list[str]
+    if (current := _remove_tracks(doc, ops)) is not None:
         changes, recorded = ["remove"] * len(ops), tuple(ops)
     elif not namespace and (current := _batch_skips(doc, ops, words)) is not None:
         changes, recorded = ["skip"] * len(ops), tuple(ops)
     else:
-        current, changes, recorded = _apply_ordered(doc, ops, namespace, words)
+        # A layout after a voice match must not force every gain through
+        # individual replay. Batch only consecutive edits on compatible lanes.
+        current = doc
+        changes = []
+        log: list[Op] = []
+        for batch, group in groupby(ops, _track_batch):
+            run = list(group)
+            if batch and (tracks := batch(current, run, namespace)):
+                current, applied = tracks
+                log.extend(run)
+            else:
+                current, applied, ordered = _apply_ordered(current, run, namespace, words)
+                log.extend(ordered)
+            changes.extend(applied)
+        recorded = tuple(log)
     if current == doc:
         return doc, [], recorded
     return replace(current, rev=doc.rev + 1, parent_rev=None, state=transition(doc.state, "edit")), changes, recorded
