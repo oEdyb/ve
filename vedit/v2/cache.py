@@ -8,6 +8,7 @@ from contextlib import contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
+from typing import TextIO
 
 from vedit import media
 
@@ -52,6 +53,11 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
     if not sep and not require_stamp:
         return True
     return kind == _artifact_kind(family, stat)
+
+
+def _open_stripe(path: Path) -> TextIO:
+    # A replaced stripe must not wait for a pipe reader before we can even try flock.
+    return open(path, "a", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY))
 
 
 class Cache:
@@ -172,20 +178,25 @@ class Cache:
         Yields False when another process still holds it after wait seconds. A dead process holds nothing.
         Without working locks it yields True unlocked, as if no other process ran. Keys sharing a stripe only wait for each other.
         """
+        media.check_cancelled("chunk claim")
         try:
             folder = self.root / "locks"
             folder.mkdir(exist_ok=True)
-            handle = (folder / f"{key[-2:]}.lock").open("a")
+            handle = _open_stripe(folder / f"{key[-2:]}.lock")
         except OSError:
             yield True
             return
         with handle:
+            if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+                yield True
+                return
             deadline = time.monotonic() + wait
             while True:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     claimed = True
                 except BlockingIOError:
+                    media.check_cancelled("chunk claim")
                     claimed = False
                 except OSError:
                     claimed = True  # No working locks here.
