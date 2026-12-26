@@ -34,6 +34,10 @@ def section_frames(t: CompiledTimeline, name: str, words: Words) -> list[tuple[i
     section = next((x for x in t.doc.sections if x.name == name), None)
     if not section:
         raise Refused("Unknown section", "ve show sections")
+    return _frames(t, section, words)
+
+
+def _frames(t: CompiledTimeline, section: Section, words: Words) -> list[tuple[int, int]]:
     frames = [span for token in section.spans if (span := section_span(t, token, words))]
     merged: list[tuple[int, int]] = []
     for lo, hi in sorted(frames):
@@ -132,6 +136,7 @@ def _comment_frames(t: CompiledTimeline, comments: Sequence[Comment]) -> list[tu
 def _review(
     t: CompiledTimeline,
     x: Section,
+    frames: list[tuple[int, int]],
     words: Words,
     events: list[Hit],
     comments: Sequence[tuple[Comment, int]],
@@ -141,10 +146,20 @@ def _review(
     places: list[BeatPlace],
     summary: bool = False,
 ) -> dict[str, object]:
-    frames = section_frames(t, x.name, words)
-    cuts = [s for s in t.shots if any(s.start_frame < b and s.end_frame > a for a, b in frames)]
-    ids = {s.id for s in cuts}
-    joins = {f"j{i}" for i, s in enumerate(t.shots[1:], 1) if any(a < s.start_frame < b for a, b in frames)}
+    cuts: list[str] = []
+    last = -1
+    joins: set[str] = set()
+    for a, b in frames:
+        first = bisect_right(t.shots, a, key=lambda shot: shot.end_frame)
+        for i in range(max(first, last + 1), len(t.shots)):
+            start = t.shots[i].start_frame
+            if start >= b:
+                break
+            cuts.append(t.shots[i].id)
+            last = i
+            if i and a < start:
+                joins.add(f"j{i}")
+    ids = set(cuts)
     notes: list[dict[str, object]] = []
     for c, frame in comments:
         if any(a <= frame < b for a, b in frames):
@@ -209,7 +224,7 @@ def _review(
         decisions.append(dict(code="UNUSED_INDEX", kind=e.kind, text=e.text, pin=e.pin, op=f've do "keep {e.pin}"'))
     result.update(
         rev=t.doc.rev,
-        cuts=[s.id for s in cuts],
+        cuts=cuts,
         comments=notes,
         join_issues=[f for f in findings if f.at in joins],
         sources=sources,
@@ -259,6 +274,7 @@ def review_section(
             return _review(
                 t,
                 x,
+                _frames(t, x, words),
                 words,
                 ranked(visible_hits(t, words, _section_indexes(x, indexes))),
                 _comment_frames(t, open_comments),
@@ -275,11 +291,15 @@ def digest(
 ) -> dict[str, object]:
     status, places = beat_status(t, words), beat_places(t, words)
     comments = _comment_frames(t, open_comments) if t.doc.sections else []
+    first_by_name = {x.name: x for x in reversed(t.doc.sections)}
     return dict(
         rev=t.doc.rev,
         duration_s=t.frames / t.fps,
         cuts=len(t.shots),
-        sections=[_review(t, x, words, [], comments, False, limit, status, places, True) for x in t.doc.sections],
+        sections=[
+            _review(t, x, _frames(t, first_by_name[x.name], words), words, [], comments, False, limit, status, places, True)
+            for x in t.doc.sections
+        ],
         findings=[
             f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "CAM_DROPPED", "BROKEN_THOUGHT", "MUTED_SPEECH")
         ][:limit],
