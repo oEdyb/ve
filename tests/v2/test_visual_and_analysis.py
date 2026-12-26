@@ -436,7 +436,7 @@ def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monke
     from types import SimpleNamespace
 
     from vedit.v2.core.ops import WordTiming
-    from vedit.v2.tools.builtin.analyze import candidates
+    from vedit.v2.tools.builtin.analyze import _overlap_index, candidates
 
     src = load(project).sources["c0"]
     decode = media.run
@@ -452,7 +452,8 @@ def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monke
     monkeypatch.setattr(media, "run", track)
 
     def motion(words):
-        (_, scene), (score, event) = candidates(project, src, 0, 0.5, words, None, 0)
+        speech = _overlap_index([(w.start_s, w.end_s) for w in words])
+        (_, scene), (score, event) = candidates(project, src, 0, 0.5, speech, None, 0)
         assert scene.kind == "scene" and score == 10 and event.start == 0.25
         return event.kind
 
@@ -491,10 +492,10 @@ def test_motion_does_not_cache_a_temporary_symlink_target(tmp_path, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(media, "run", swap)
-        candidates(tmp_path, src, 0, 2, [], None, 0)
-    assert [score for score, _ in candidates(tmp_path, src, 0, 2, [], None, 0)] == [0]
+        candidates(tmp_path, src, 0, 2, None, None, 0)
+    assert [score for score, _ in candidates(tmp_path, src, 0, 2, None, None, 0)] == [0]
     other.replace(first)
-    assert len(candidates(tmp_path, src, 0, 2, [], None, 0)) > 1
+    assert len(candidates(tmp_path, src, 0, 2, None, None, 0)) > 1
 
 
 @requires_motion_cache
@@ -578,3 +579,71 @@ def test_motion_probe_does_not_block_when_a_fifo_replaces_the_recording(tmp_path
     monkeypatch.setattr(media, "run", decode)
     assert _scores(tmp_path, str(source), 0, 0.5).tolist() == [10]
     assert not list(tmp_path.glob(".ve/cache/motion-*.json"))
+
+
+def test_motion_checks_unsorted_speech_once_per_recording(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vedit.v2.core.ops import WordTiming
+    from vedit.v2.tools.builtin import analyze
+    from vedit.v2.tools.registry import ToolCtx
+
+    scans = 0
+
+    class Words(list):
+        def __iter__(self):
+            nonlocal scans
+            scans += 1
+            return super().__iter__()
+
+    # The long word covers three tiles despite a nested word. A point inside
+    # a tile counts, but a point exactly on a boundary touches neither side.
+    words = Words([WordTiming(1.625, 1.625), WordTiming(1.25, 1.25), WordTiming(0.5, 0.6), WordTiming(0.25, 1)])
+    src = SourceTrack("c0", "screen", "unused", sha256="abc", width=640, height=360, duration_s=4)
+    doc = ProjectDoc(sources={"c0": src})
+    services = SimpleNamespace(words=lambda: {"c0": words})
+    ctx = ToolCtx(tmp_path, False, doc, compile_timeline(doc, {}), services)
+    monkeypatch.setattr(analyze, "windows", lambda *_: [(0, 2), (3, 4)])
+    monkeypatch.setattr(analyze, "_scores", lambda _, __, a, b: np.full(int((b - a) * 4) - 1, 10.0))
+    result = analyze.run(ctx, {"frames": "false"})
+    events = read_index(Path(result.artifacts["c0"])).events
+    assert [(e.start, e.kind) for e in events] == [
+        (0, "scene"),
+        (0.25, "motion"),
+        (0.5, "motion"),
+        (0.75, "motion"),
+        (1, "silent_motion"),
+        (1.25, "silent_motion"),
+        (1.5, "motion"),
+        (1.75, "silent_motion"),
+        (3, "scene"),
+        (3.25, "silent_motion"),
+        (3.5, "silent_motion"),
+        (3.75, "silent_motion"),
+    ]
+    assert scans <= 1
+
+
+def test_unusable_word_times_still_suppress_audio_analysis(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from vedit.v2.core.ops import WordTiming
+    from vedit.v2.tools.builtin import analyze
+    from vedit.v2.tools.registry import ToolCtx
+
+    src = SourceTrack("c0", "screen", "unused", sha256="abc", width=640, height=360, duration_s=0.5, audio=True)
+    doc = ProjectDoc(sources={"c0": src})
+    services = SimpleNamespace(words=lambda: {"c0": [WordTiming(float("nan"), float("nan"))]})
+    ctx = ToolCtx(tmp_path, False, doc, compile_timeline(doc, {}), services)
+    quiet_track = Mock(return_value=(None, 0.0))
+    monkeypatch.setattr(analyze, "quiet_track", quiet_track)
+    monkeypatch.setattr(analyze, "_scores", lambda *_: np.array([10.0]))
+    result = analyze.run(ctx, {"frames": "false"})
+    events = read_index(Path(result.artifacts["c0"])).events
+    assert [event.kind for event in events] == ["scene", "silent_motion"]
+    quiet_track.assert_not_called()

@@ -17,7 +17,6 @@ from vedit import media
 from vedit.v2.audio_craft import FloatArray, envelope
 from vedit.v2.cache import Cache
 from vedit.v2.core.index import IndexEvent, Interval, SourceIndex, allowed_event, merge, omitted
-from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.review import same_take
 from vedit.v2.core.schema import Op, Refused, SourceTrack
 from vedit.v2.tools._measurements import measurements
@@ -131,7 +130,7 @@ def _scores(root: Path, source: str, a: float, b: float) -> npt.NDArray[np.float
 
 
 def candidates(
-    root: Path, src: SourceTrack, a: float, b: float, words: list[WordTiming], levels: FloatArray | None, offset: float
+    root: Path, src: SourceTrack, a: float, b: float, speech: list[Interval] | None, levels: FloatArray | None, offset: float
 ) -> list[tuple[float, IndexEvent]]:
     # Cache only adjacent-frame differences for this exact permitted interval.
     # Reclassify them against current words and audio on every run.
@@ -147,7 +146,7 @@ def candidates(
         if levels is not None:
             block = levels[max(0, round((start - offset) * 100)) : max(0, round((end - offset) * 100))]
             quiet = bool(block.size and np.max(block) < -45)
-        if kind == "motion" and (words or quiet) and not any(w.start_s < end and w.end_s > start for w in words):
+        if kind == "motion" and (quiet if speech is None else not _overlaps(start, end, speech)):
             kind = "silent_motion"
         ranked.append((score, IndexEvent(start, end, kind, roles=("screen",))))
     return ranked
@@ -193,8 +192,8 @@ def _contained(event: IndexEvent, windows: list[Interval]) -> bool:
     return bool(pos and event.end <= windows[pos - 1][1])
 
 
-def _restriction_index(spans: list[Interval]) -> list[Interval]:
-    # Saved restrictions may be empty or reversed. Keep the original strict
+def _overlap_index(spans: list[Interval]) -> list[Interval]:
+    # Words may be points and saved restrictions may be reversed. Keep strict
     # comparisons: among starts before the event ends, only the greatest end matters.
     index: list[Interval] = []
     for start, end in sorted((a, b) for a, b in spans if not math.isnan(a) and not math.isnan(b)):
@@ -203,10 +202,10 @@ def _restriction_index(spans: list[Interval]) -> list[Interval]:
     return index
 
 
-def _overlaps(event: IndexEvent, spans: list[Interval]) -> bool:
+def _overlaps(start: float, end: float, spans: list[Interval]) -> bool:
     # Both starts and ends are ordered. Touching edges do not overlap.
-    pos = bisect_left(spans, (event.end,))
-    return bool(pos and spans[pos - 1][1] > event.start)
+    pos = bisect_left(spans, (end,))
+    return bool(pos and spans[pos - 1][1] > start)
 
 
 def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allowed: list[Interval]) -> list[IndexEvent]:
@@ -217,7 +216,7 @@ def preserved_events(old: tuple[IndexEvent, ...], fresh: list[IndexEvent], allow
         by_kind.setdefault(event.kind, []).append((event.start, event.end))
     coverage = {kind: merge(spans) for kind, spans in by_kind.items()}
 
-    return [event for event in old if _contained(event, allowed) and not _overlaps(event, coverage.get(event.kind, []))]
+    return [event for event in old if _contained(event, allowed) and not _overlaps(event.start, event.end, coverage.get(event.kind, []))]
 
 
 def _write_manifest(root: Path, src: SourceTrack, events: tuple[IndexEvent, ...]) -> Path:
@@ -280,15 +279,18 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             groups: dict[tuple[str, ...], list[Interval]] = {}
             for r in restricted:
                 groups.setdefault(r.roles, []).append((r.start_s, r.end_s))
-            restrictions = [(roles, _restriction_index(spans)) for roles, spans in groups.items()]
+            restrictions = [(roles, _overlap_index(spans)) for roles, spans in groups.items()]
             fresh = [
                 e
                 for e in imported(ctx.root / external, src)
-                if _contained(e, allowed) and all(allowed_event(e, roles) for roles, spans in restrictions if _overlaps(e, spans))
+                if _contained(e, allowed)
+                and all(allowed_event(e, roles) for roles, spans in restrictions if _overlaps(e.start, e.end, spans))
             ]
         else:
-            speech = words.get(src.id, []) if all("microphone" in r.roles for r in restricted) else []
-            levels, offset = quiet_track(ctx, src) if not (section or restricted or speech) else (None, 0.0)
+            spoken = words.get(src.id, []) if all("microphone" in r.roles for r in restricted) else []
+            # Only absent words allow an audio fallback. NaN timings cannot overlap any window.
+            speech = _overlap_index([(w.start_s, w.end_s) for w in spoken]) if spoken else None
+            levels, offset = quiet_track(ctx, src) if not (section or restricted or spoken) else (None, 0.0)
             ranked = [item for a, b in allowed for item in candidates(ctx.root, src, a, b, speech, levels, offset)]
             fresh = [e for _, e in sorted(ranked, key=lambda x: -x[0])]
         for e in fresh[:limit]:
