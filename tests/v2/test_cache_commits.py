@@ -857,3 +857,45 @@ def test_register_replaces_legacy_alias_row_and_preserves_pin(tmp_path):
         assert cache.evict_lru(0) == []
     finally:
         cache.db.close()
+
+
+def test_legacy_alias_cannot_shift_eviction_to_a_root_file(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    cache = Cache(tmp_path, global_dir=alias)
+    entry, _ = _linked_back(cache)
+    with cache.db:
+        cache.db.execute("UPDATE artifacts SET path=? WHERE key='old'", (str(entry),))
+    cache.db.close()
+    alias.unlink()
+    alias.mkdir()
+    (alias / "audio").symlink_to(real)
+    cache = Cache(tmp_path, global_dir=alias / "audio")
+    try:
+        assert cache.evict_lru(0) == []
+        assert (real / entry.name).read_bytes() == b"keep me"
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
+
+
+def test_legacy_alias_pin_survives_registration_under_another_key(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    cache = Cache(real)
+    entry = cache.soundtrack("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"abc")
+    legacy = alias / entry.relative_to(real)
+    try:
+        with cache.db:
+            cache.db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)", ("old", "test", str(legacy), 3, 0, 1))
+        cache.register("new", "test", entry)
+        assert cache.evict_lru(0) == []
+        assert entry.read_bytes() == b"abc"
+    finally:
+        cache.db.close()

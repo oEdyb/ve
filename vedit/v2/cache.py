@@ -67,6 +67,7 @@ class Cache:
             self.db.executescript("""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
     CREATE TABLE IF NOT EXISTS artifacts(key TEXT PRIMARY KEY,kind,path TEXT UNIQUE,size_bytes,last_used_at,pinned);
+    CREATE INDEX IF NOT EXISTS pinned_artifact_paths ON artifacts(path) WHERE pinned=1;
     CREATE TABLE IF NOT EXISTS grids(dev,ino,size,mtime_ns,ctime_ns,rate,ticks,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns,rate));
     """)
         except BaseException:
@@ -124,12 +125,26 @@ class Cache:
         stored = self._root_real / absolute.relative_to(root) if absolute.is_relative_to(root) else absolute
         return str(stored), str(absolute)
 
+    def _legacy_pin(self, stored: Path) -> bool:
+        # Old rows may use another project alias. Only resolve possible matches,
+        # and never use a resolved legacy path as a deletion target.
+        for (raw,) in self.db.execute("SELECT path FROM artifacts WHERE pinned=1"):
+            if raw.endswith("/" + stored.name):
+                with suppress(OSError, RuntimeError):
+                    if Path(raw).resolve() == stored:
+                        return True
+        return False
+
     def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             stored, legacy = self._artifact_paths(path)
-            pinned = pinned or bool(
-                self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path IN (?,?)) AND pinned=1", (key, stored, legacy)).fetchone()
+            pinned = (
+                pinned
+                or bool(
+                    self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path IN (?,?)) AND pinned=1", (key, stored, legacy)).fetchone()
+                )
+                or self._legacy_pin(Path(stored))
             )
             stat = path.stat(follow_symlinks=False)
             if legacy != stored:
@@ -221,9 +236,9 @@ class Cache:
         Match both location and identity. The original directory may have moved inside
         a replacement cache. Never treat a link inside the cache as its root.
         """
-        for anchor in (self._root_real, self.root.absolute()):
-            if path.is_relative_to(anchor):
-                return self._pinned_root(anchor), anchor
+        # Legacy alias rows lack a trustworthy root boundary. Leave them listed.
+        if path.is_relative_to(self._root_real):
+            return self._pinned_root(self._root_real), self._root_real
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
 
     def _unlink_inside(self, path: Path) -> None:
