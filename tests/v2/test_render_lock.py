@@ -425,6 +425,28 @@ def test_receipt_without_inputs_still_passes(ve, project):
     assert ve("check", "--final")["data"]["render_verified"]
 
 
+@pytest.mark.parametrize("restore_during_scan", [False, True])
+def test_final_rejects_source_change_even_with_legacy_receipt(ve, project, monkeypatch, restore_during_scan):
+    ve(*RENDER)
+    receipt = project / ".ve/last_render.json"
+    legacy = json.loads(receipt.read_bytes())
+    del legacy["inputs"]
+    if not restore_during_scan:
+        cli.atomic(receipt, legacy)
+    measure = cli._measure_render
+
+    def replace_source(*args):
+        levels = measure(*args)
+        if restore_during_scan:
+            cli.atomic(receipt, legacy)
+        source = project / "a.mp4"
+        source.write_bytes(source.read_bytes() + b"changed")
+        return levels
+
+    monkeypatch.setattr(cli, "_measure_render", replace_source)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
 @pytest.mark.parametrize("kind", ["fifo", "directory"])
 def test_final_check_refuses_a_receipt_that_is_not_a_file(project, kind):
     receipt = project / ".ve/last_render.json"

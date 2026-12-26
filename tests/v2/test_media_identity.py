@@ -160,7 +160,7 @@ def test_saved_identities_survive_device_number_change(tmp_path, monkeypatch):
         assert cache.reusable("chunk-1", chunk)
         assert cache.reusable("cfr-1", cfr)
         assert cache.verify() == []
-        checked_path, checked_stamp = cli._checked_output(receipt, 1, None, timeline)
+        checked_path, checked_stamp, _ = cli._checked_output(receipt, 1, None, timeline)
         assert checked_path == out
         assert checked_stamp[2] == stamp_before[2] + 17
     finally:
