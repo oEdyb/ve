@@ -17,6 +17,10 @@ def to_otio(compiled: CompiledTimeline, findings: Sequence[Finding] = ()) -> dic
     def node(schema: str, name: str = "", **kwargs: object) -> dict[str, object]:
         return {"OTIO_SCHEMA": schema + ".1", "name": name, "effects": [], "markers": [], "metadata": {}, "source_range": None, **kwargs}
 
+    by_cut: dict[str, list[Finding]] = {}
+    for finding in findings:
+        by_cut.setdefault(finding.at, []).append(finding)
+
     tracks: list[dict[str, object]] = []
     for role in ("screen", "camera", "dialogue", "microphone", "system", "audio"):
         video = role in ("screen", "camera")
@@ -54,8 +58,7 @@ def to_otio(compiled: CompiledTimeline, findings: Sequence[Finding] = ()) -> dic
                     marked_range=span(start, 1),
                     metadata={"Resolve_OTIO": {"Keywords": [], "Note": f.msg}},
                 )
-                for f in findings
-                if role == "screen" and f.at == shot.id
+                for f in (by_cut.get(shot.id, ()) if role == "screen" else ())
             ]
             url = "file://" + quote(src.media) if src.media.startswith("/") else src.media
             ref = dict(OTIO_SCHEMA="ExternalReference.1", target_url=url, available_range=span(0, total), metadata={})
