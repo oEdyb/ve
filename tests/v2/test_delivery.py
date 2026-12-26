@@ -771,3 +771,24 @@ def test_soundtrack_eviction_skips_symlink_loop(tmp_path):
         assert cache.status()["count"] == 1
     finally:
         cache.db.close()
+
+
+def test_cache_gc_continues_past_a_soundtrack_loop(tmp_path):
+    cache = renderer.Cache(tmp_path)
+    try:
+        tracks = [cache.soundtrack(key) for key in ("first", "loop", "last")]
+        tracks[0].parent.mkdir()
+        for track in tracks:
+            track.write_bytes(b"abc")
+            cache.register(track.stem, "audio:test", track)
+        first, loop, last = tracks
+        loop.unlink()
+        loop.symlink_to(loop.name)
+
+        assert cache.evict_lru(0) == ["first", "last"]
+        assert not first.exists() and not last.exists()
+        assert loop.is_symlink()
+        assert cache.status() == {"count": 1, "size_bytes": 3}
+        assert cache.verify() == ["loop"]
+    finally:
+        cache.db.close()

@@ -2,7 +2,7 @@ import fcntl
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -169,18 +169,24 @@ class Cache:
         row = self.db.execute("SELECT size_bytes,kind FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
         return row is not None and _matches(path, row[0], row[1])
 
+    def _evict(self, key: str, path: Path) -> bool:
+        # A symlink loop can raise RuntimeError during resolution. Keep unreadable entries visible to verify.
+        try:
+            if not path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
+                return False
+            path.unlink(missing_ok=True)
+        except (OSError, RuntimeError):
+            return False
+        self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
+        return True
+
     def keep_recent(self, kind: str, count: int) -> None:
         """Remove all but the count most recently used unpinned artifacts whose kind starts with kind."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             query = "SELECT key,path FROM artifacts WHERE substr(kind,1,?)=? AND pinned=0 ORDER BY last_used_at DESC LIMIT -1 OFFSET ?"
             for k, p in self.db.execute(query, (len(kind), kind, count)).fetchall():
-                path = Path(p)
-                # A symlink loop can raise RuntimeError during resolution. Leave unreadable entries for gc.
-                with suppress(OSError, RuntimeError):
-                    if path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
-                        path.unlink(missing_ok=True)
-                        self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
+                self._evict(k, Path(p))
 
     def status(self) -> dict[str, int]:
         count, size = self.db.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM artifacts").fetchone()
@@ -203,11 +209,7 @@ class Cache:
             for k, p, n in self.db.execute("SELECT key,path,size_bytes FROM artifacts WHERE pinned=0 ORDER BY last_used_at").fetchall():
                 if size <= max_bytes:
                     break
-                path = Path(p)
-                if not path.resolve().is_relative_to(self.root.resolve()):
-                    continue
-                path.unlink(missing_ok=True)
-                self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
-                removed.append(k)
-                size -= n
+                if self._evict(k, Path(p)):
+                    removed.append(k)
+                    size -= n
         return removed
