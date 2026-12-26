@@ -395,7 +395,15 @@ def test_motion_reuse_requires_the_same_permitted_window(project, ve, monkeypatc
     assert ve("run", "analyze", "frames=false")["data"]["artifacts"] == first
     assert windows == [(0, 10)]
     ve("do", "section hidden k1 raw=c0@2s-3s:camera")
-    ve("run", "analyze", "frames=false")
+    restricted = ve("run", "analyze", "frames=false")["data"]["artifacts"]
+    assert windows == [(0, 10), (0, 2), (3, 7)]
+    ve("do", "remove section:hidden")
+    expanded = ve("run", "analyze", "frames=false")["data"]["artifacts"]
+    # Fresh full-window events return alongside nonoverlapping prior events.
+    restored = set(read_index(Path(expanded["c0"])).events)
+    assert set(read_index(Path(first["c0"])).events) <= restored
+    assert any(e.start == 3 and e.kind == "scene" for e in restored)
+    assert all(e.end <= 2 or e.start >= 3 for e in read_index(Path(restricted["c0"])).events)
     assert windows == [(0, 10), (0, 2), (3, 7)]
 
 
@@ -432,3 +440,73 @@ def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monke
     assert motion([WordTiming(0, 0.25)]) == "silent_motion"
     assert motion([WordTiming(0.25, 0.5)]) == "motion"
     assert len(calls) == 2
+
+
+def test_motion_does_not_cache_a_temporary_symlink_target(tmp_path, monkeypatch):
+    from vedit.v2.tools.builtin.analyze import candidates
+
+    first, other = tmp_path / "still.mp4", tmp_path / "moving.mp4"
+    for path, pattern in [(first, "color=black:"), (other, "testsrc2=")]:
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"{pattern}s=160x90:r=30:d=2", "-c:v", "libx264", path])
+    link = tmp_path / "screen.mp4"
+    link.symlink_to(first)
+    src = SourceTrack("c0", "screen", str(link))
+    decode = media.run
+
+    def swap(args, **kwargs):
+        if "rawvideo" not in args:
+            return decode(args, **kwargs)
+        link.unlink()
+        link.symlink_to(other)
+        try:
+            return decode(args, **kwargs)
+        finally:
+            link.unlink()
+            link.symlink_to(first)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "run", swap)
+        candidates(tmp_path, src, 0, 2, [], None, 0)
+    assert [score for score, _ in candidates(tmp_path, src, 0, 2, [], None, 0)] == [0]
+    other.replace(first)
+    assert len(candidates(tmp_path, src, 0, 2, [], None, 0)) > 1
+
+
+def test_motion_preserves_fractional_scores_and_rejects_bad_payloads(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import struct
+    from types import SimpleNamespace
+
+    from vedit.v2.tools.builtin.analyze import _scores
+
+    recording = tmp_path / "short.mp4"
+    recording.write_bytes(b"\0\0\0\x10ftypisom0000")
+    decode = media.run
+    calls = []
+
+    def track(args, **kwargs):
+        if "rawvideo" not in args:
+            return decode(args, **kwargs)
+        calls.append(args)
+        return SimpleNamespace(stdout=bytes(64 * 36 * 2 - 1) + b"\x01")
+
+    monkeypatch.setattr(media, "run", track)
+
+    def check():
+        assert _scores(tmp_path, str(recording), 0, 10).tolist() == [1 / (64 * 36)]
+
+    check()
+    check()
+    assert len(calls) == 1
+    cached = next(tmp_path.glob(".ve/cache/motion-*.json"))
+    for count, value in [(1, float("nan")), (1, float("inf")), (1, -1), (1, 256), (2, 1)]:
+        raw = struct.pack("<Qd", count, value)
+        digest = hashlib.sha256(cached.stem.encode() + raw).hexdigest()
+        payload = json.dumps([digest, base64.b64encode(raw).decode()], separators=(",", ":"))
+        assert len(payload) == cached.stat().st_size
+        cached.write_text(payload)
+        before = len(calls)
+        check()
+        check()
+        assert len(calls) == before + 1

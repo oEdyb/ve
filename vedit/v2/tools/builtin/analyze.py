@@ -73,7 +73,7 @@ def quiet_track(ctx: ToolCtx, src: SourceTrack) -> tuple[FloatArray | None, floa
     return envelope(mic, cache.root, cache), mic.offset_s
 
 
-def _motion(src: SourceTrack, a: float, b: float) -> npt.NDArray[np.float64]:
+def _motion(source: str, a: float, b: float, pass_fds: tuple[int, ...] = ()) -> npt.NDArray[np.float64]:
     # Decode only permitted intervals. Never use a tile that crosses a privacy boundary.
     raw = media.run(
         [
@@ -85,7 +85,7 @@ def _motion(src: SourceTrack, a: float, b: float) -> npt.NDArray[np.float64]:
             "-t",
             str(b - a),
             "-i",
-            src.media,
+            source,
             "-vf",
             "fps=4,scale=64:36,format=gray",
             "-f",
@@ -93,9 +93,38 @@ def _motion(src: SourceTrack, a: float, b: float) -> npt.NDArray[np.float64]:
             "-",
         ],
         nice=True,
+        pass_fds=pass_fds,
     ).stdout
     frames = np.frombuffer(raw, np.uint8).reshape(-1, 64 * 36).astype(np.int16)
     return np.abs(np.diff(frames, axis=0)).mean(axis=1)
+
+
+def _scores(root: Path, source: str, a: float, b: float) -> npt.NDArray[np.float64]:
+    # Pin the local ISO recording across identification and FFmpeg startup, even
+    # when a parent symlink is retargeted and restored during the decode.
+    path = Path(source)
+    if ":" in source.partition("/")[0] or not Path("/proc/self/fd").is_dir():
+        return _motion(source, a, b)
+    try:
+        stream = path.open("rb") if path.is_file() else None
+    except OSError:
+        stream = None
+    if stream is None:
+        return _motion(source, a, b)
+    with stream:
+        if stream.read(8)[4:] != b"ftyp":
+            return _motion(source, a, b)
+        fd = stream.fileno()
+        pinned = Path(f"/proc/self/fd/{fd}")
+        return measurements(
+            path,
+            root,
+            "motion",
+            ("gray-64x36-4fps-v2", a, b),
+            np.dtype("<f8"),
+            lambda: _motion(str(pinned), a, b, (fd,)),
+            pinned=pinned,
+        )
 
 
 def candidates(
@@ -103,9 +132,7 @@ def candidates(
 ) -> list[tuple[float, IndexEvent]]:
     # Cache only adjacent-frame differences for this exact permitted interval.
     # Reclassify them against current words and audio on every run.
-    motion: list[float] = measurements(
-        Path(src.media), root, "motion", ("gray-64x36-4fps-v1", a, b), np.dtype("<f8"), lambda: _motion(src, a, b)
-    ).tolist()
+    motion: list[float] = _scores(root, src.media, a, b).tolist()
     ranked: list[tuple[float, IndexEvent]] = []
     for i, score in enumerate([0.0, *motion]):
         start = a + i / 4

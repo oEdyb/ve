@@ -45,11 +45,19 @@ Scalar = TypeVar("Scalar", np.float32, np.float64)
 
 
 def measurements(
-    path: Path, root: Path, kind: str, spec: object, dtype: np.dtype[Scalar], measure: Callable[[], npt.NDArray[Scalar]]
+    path: Path,
+    root: Path,
+    kind: str,
+    spec: object,
+    dtype: np.dtype[Scalar],
+    measure: Callable[[], npt.NDArray[Scalar]],
+    *,
+    pinned: Path | None = None,
 ) -> npt.NDArray[Scalar]:
     """Reuse exact measurements only while both the local recording and decoder are unchanged."""
+    recording = pinned or path
     try:
-        stamp = _recording(path)
+        stamp = _recording(recording)
     except OSError:
         stamp = None
     if stamp is None:
@@ -66,22 +74,34 @@ def measurements(
 
     with closing(cache.db):
         dest = cache.root / f"{key}.json"
-        with suppress(OSError, sqlite3.Error, msgspec.DecodeError):
+        with suppress(OSError, sqlite3.Error, msgspec.DecodeError, ValueError):
             if cache.reusable(key, dest):
                 digest, raw = msgspec.json.decode(dest.read_bytes(), type=tuple[str, bytes])
                 if (
-                    len(raw) % dtype.itemsize == 0
+                    (kind != "motion" or len(raw) >= 8)
+                    and len(raw) % dtype.itemsize == 0
                     and hashlib.sha256(key.encode() + raw).hexdigest() == digest
-                    and file_stamp(path) == stamp
+                    and file_stamp(recording) == stamp
                     and _decoder() == decoder
                 ):
+                    if kind == "motion":
+                        count = int.from_bytes(raw[:8], "little")
+                        raw = raw[8:]
+                        values = np.frombuffer(raw, dtype=dtype)
+                        if count != values.size or not np.all((values >= 0) & (values <= 255)):
+                            raise ValueError("Invalid cached motion")
+                    else:
+                        values = np.frombuffer(raw, dtype=dtype)
                     cache.touch([key])
-                    return np.frombuffer(raw, dtype=dtype)
+                    return values
 
         values = measure()
         with suppress(OSError, sqlite3.Error):
-            if file_stamp(path) == stamp and _decoder() == decoder:
+            if file_stamp(recording) == stamp and _decoder() == decoder:
                 raw = values.astype(dtype, copy=False).tobytes()
+                if kind == "motion":
+                    # Store the actual count, since short recordings can end before the requested interval.
+                    raw = values.size.to_bytes(8, "little") + raw
                 atomic(dest, (hashlib.sha256(key.encode() + raw).hexdigest(), raw))
                 cache.register(key, kind, dest)
         return values
