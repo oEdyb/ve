@@ -121,7 +121,7 @@ def check_scope(
                 (lo, hi)
                 for pins_src in (before.pins, after.pins)
                 for o, lo, hi in pins_src
-                if (o.name == "place" and o.args[1] == key) or options(o.args).get("matte") == key
+                if (o.name in ("place", "music", "sfx") and o.args[1] == key) or options(o.args).get("matte") == key
             ]
             for span in users:
                 check(key, span)
@@ -171,7 +171,7 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
     current = compile_timeline(head, words)
     cut_ids = {c.id for c in head.cuts}
     for op in ops:
-        if op.name in CUTS | {"words", "promote", "merge"}:
+        if op.name in CUTS | {"words", "promote", "merge", "accept"}:
             raise Conflict(f"Cannot rebase {op.name}", HELP)
         if op.name == "section":
             if old_sections.get(op.args[0]) != new_sections.get(op.args[0]):
@@ -182,9 +182,6 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
         elif op.name == "beat":
             if base.beats != head.beats:
                 raise Conflict("Changed beats", "ve show beats")
-        elif op.name == "accept":
-            if base.accepted != head.accepted:
-                raise Conflict("Changed accepted findings", "ve show findings")
         elif op.name == "remove":
             target = op.args[0]
             if target.startswith("section:"):

@@ -219,6 +219,12 @@ def test_failed_decode_reports_failure_instead_of_false_silence(cli: Run, projec
         assert data["signals_failed"] == ["c0"]
         assert "beats" not in data and "signals_pending" not in data and "next" not in data
 
+    # Empty decoded audio [] must also count as failed, never false silence.
+    cold(project)
+    monkeypatch.setattr(signals, "_decode", lambda path, tile, duration: [] if tile is None else real(path, tile, duration))
+    empty = cli("show", "map", "--wait")
+    assert empty["signals_failed"] == ["c0"] and "beats" not in empty and "signals_pending" not in empty
+
 
 def test_map_flags_only_fit_map(monkeypatch: pytest.MonkeyPatch) -> None:
     assert refusal(monkeypatch, "show", "cuts", "--quick") == ("--quick requires map", "ve show map --quick")

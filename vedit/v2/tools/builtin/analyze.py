@@ -187,12 +187,13 @@ def _write_manifest(root: Path, src: SourceTrack, events: tuple[IndexEvent, ...]
     path = root / ".ve/cache" / f"index-{src.id}-{digest[:16]}.json"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(payload)
-            tmp.flush()
-            os.fsync(tmp.fileno())
+        tmp_path: Path | None = None
         try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
             # Publish only complete bytes, without replacing a concurrent writer's manifest.
             try:
                 path.hardlink_to(tmp_path)
@@ -204,7 +205,8 @@ def _write_manifest(root: Path, src: SourceTrack, events: tuple[IndexEvent, ...]
                     tmp_path.replace(path)
                     return path
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     if path.read_bytes() != payload:
         raise Refused(f"Conflicting analysis manifest {path}", "Check the cached manifest against project history")
     return path

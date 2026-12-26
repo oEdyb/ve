@@ -143,10 +143,11 @@ def write(
         merged_from = args.rev
     else:
         head = versioned(doc, alt)
-    if snapshot is not None and snapshot.rev not in (doc.rev, args.rev):
+    if snapshot is not None and snapshot.rev != doc.rev:
         snap_head = versioned(snapshot, alt)
         try:
-            check_merge(snap_head, head, ops, result.assets, read_words(head))
+            if snapshot.rev != args.rev:
+                check_merge(snap_head, head, ops, result.assets, read_words(head))
             if snap_head.sections != head.sections:
                 raise Conflict("Changed sections", "ve show sections")
             if any(o.name in LANES["audio"] for o in ops) and (
@@ -365,7 +366,19 @@ def run_tool(root: Path, args: Namespace) -> dict[str, object]:
     params = tool_params(tool, args, root)
     # A tool can run for an hour, so edits must not wait for it. Two runs of the same tool still take turns,
     # because they may write the same files. Always take this before the edit lock.
+    # Indexing tools extract privacy-gated frames to disk, so keep the edit lock across their run.
     with locked(root, f"run-{tool.name}.lock"):
+        if tool.effects and "index" in tool.effects:
+            with locked(root):
+                doc = load(root)
+                check_rev(root, doc, args)
+                try:
+                    return _run_tool(root, doc, args, tool, params, issues, hold_lock=True)
+                except Refused as exc:
+                    preserved = _preserve_run_flags(exc.fix, tool.name, args, root)
+                    if preserved != exc.fix:
+                        raise type(exc)(str(exc), preserved) from exc
+                    raise
         with locked(root):
             doc = load(root)
             check_rev(root, doc, args)
@@ -379,7 +392,14 @@ def run_tool(root: Path, args: Namespace) -> dict[str, object]:
 
 
 def _run_tool(
-    root: Path, doc: ProjectDoc, args: Namespace, tool: ToolSpec, params: dict[str, str], issues: list[Finding]
+    root: Path,
+    doc: ProjectDoc,
+    args: Namespace,
+    tool: ToolSpec,
+    params: dict[str, str],
+    issues: list[Finding],
+    *,
+    hold_lock: bool = False,
 ) -> dict[str, object]:
 
     def cache_dir() -> Path:
@@ -411,6 +431,8 @@ def _run_tool(
     ops = tuple(replace(parse_op(shlex.join([o.name, *o.args])), by=o.by) for o in result.ops)
     result = Result(data, ops, result.assets)
     if args.dry or not (ops or result.assets):
+        return write(root, doc, args, result, tuple(issues))
+    if hold_lock:
         return write(root, doc, args, result, tuple(issues))
     with locked(root):
         head = load(root)

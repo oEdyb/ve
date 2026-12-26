@@ -266,7 +266,7 @@ def _scan(t: CompiledTimeline, root: Path, max_buckets: int) -> tuple[Measured, 
         total += 1
         if jobs or files:
             pending += 1
-        elif values is not None:
+        elif values:
             done += 1
         else:
             failed.append(src.id)

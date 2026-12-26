@@ -468,3 +468,46 @@ def test_unlocked_tool_conflicts_on_concurrent_section_or_audio_edits(ve, root):
     t2.join(15)
     assert holder and holder[0].returncode == 2
     assert json.loads(holder[0].stdout)["code"] == "CONFLICT"
+
+    # Explicit --rev <snapshot> --merge must still run section and audio-track guards.
+    for tool_name, concurrent_op in (
+        ("sec_tool", 'section intro k1-k2 title="Human2"'),
+        ("bed_tool", "audio-fx k1 gain=-6dB track=microphone"),
+    ):
+        started.unlink()
+        resume.unlink()
+        snap_rev = load(root).rev
+        holder.clear()
+        proc_thread = threading.Thread(
+            target=lambda n=tool_name, r=snap_rev: holder.append(
+                subprocess.run(
+                    [sys.executable, "-m", "vedit.v2.cli", "-C", str(root), "run", n, "size=1", "--rev", str(r), "--merge", TRUST],
+                    capture_output=True,
+                    text=True,
+                )
+            )
+        )
+        proc_thread.start()
+        deadline = time.monotonic() + 15
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert started.exists()
+        ve("do", concurrent_op)
+        resume.write_text("1")
+        proc_thread.join(15)
+        assert holder and holder[0].returncode == 2
+        assert json.loads(holder[0].stdout)["code"] == "CONFLICT"
+
+
+def test_accept_cannot_rebase_and_music_asset_scope_is_checked(ve, root):
+    rev = load(root).rev
+    ve("do", "text k1 Changed")
+    res = ve("do", "accept CAM_DROPPED k1", "--rev", str(rev), "--merge", code=2)
+    assert res["code"] == "CONFLICT"
+
+    song = root / "song.wav"
+    song.write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+    ve("do", "music k2 song.wav gain=-20dB")
+    plugin(root, "swap_song", 'Result({}, assets={"song.wav": AssetItem("song.wav", "audio", "newsha")})', ', effects=("assets",)')
+    scoped = ve("run", "swap_song", "size=1", "--scope", "k1", TRUST, code=2)
+    assert "Out of scope: song.wav" in scoped["error"]
