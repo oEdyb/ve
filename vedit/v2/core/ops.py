@@ -389,7 +389,12 @@ class WordTiming(msgspec.Struct, frozen=True):
     line: int = 1
 
 
-def seconds(pin: str, source: str, words: dict[str, list[WordTiming]], fps: float, end: bool = False) -> float:
+LineIndex = dict[str, dict[int, tuple[float, float]]]
+
+
+def seconds(
+    pin: str, source: str, words: dict[str, list[WordTiming]], fps: float, end: bool = False, *, lines: LineIndex | None = None
+) -> float:
     kind = parse_pin(pin).kind
     if kind == "frame":
         return int(pin[1:]) / fps
@@ -399,12 +404,24 @@ def seconds(pin: str, source: str, words: dict[str, list[WordTiming]], fps: floa
         name, t = pin.split("@")
         if name not in (source, "screen"):
             raise KeyError(name)
-        return seconds(t, source, words, fps, end)
+        return seconds(t, source, words, fps, end, lines=lines)
     if kind == "range":
-        return seconds(split_range(pin)[int(end)], source, words, fps, end)
+        return seconds(split_range(pin)[int(end)], source, words, fps, end, lines=lines)
     if kind == "line":
-        line = [w for w in words[source] if w.line == int(pin[1:])]
-        return line[-1].end_s if end else line[0].start_s
+        number = int(pin[1:])
+        if lines is None:
+            rows = reversed(words[source]) if end else iter(words[source])
+            for word in rows:
+                if word.line == number:
+                    return word.end_s if end else word.start_s
+            raise IndexError
+        if source not in lines:
+            bounds: dict[int, tuple[float, float]] = {}
+            for word in words[source]:
+                start = bounds[word.line][0] if word.line in bounds else word.start_s
+                bounds[word.line] = start, word.end_s
+            lines[source] = bounds
+        return lines[source][number][int(end)]
     name, num = pin.rstrip("<>").split(".")
     if name != source:
         raise KeyError(name)

@@ -9,6 +9,7 @@ from itertools import pairwise
 
 import msgspec
 
+from . import ops as edit_ops
 from .index import Interval, fraction, kept
 from .ops import CUT_ID, FIELDS, duration, fades, join_target, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
@@ -124,14 +125,16 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
         return tracks
 
 
-def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], end: bool = False) -> int:
+def resolve(
+    t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], end: bool = False, *, lines: edit_ops.LineIndex | None = None
+) -> int:
     if hit := t.shot_by_id.get(pin):
         return hit.end_frame if end else hit.start_frame
     kind = parse_pin(pin).kind
     if kind in ("time", "frame"):
         return round(seconds(pin, "", words, t.fps) * t.fps)
     if kind == "range":
-        return resolve(t, split_range(pin)[int(end)], words, end)
+        return resolve(t, split_range(pin)[int(end)], words, end, lines=lines)
     if pin.startswith("screen@"):
         screens = [s.id for s in t.doc.sources.values() if s.role == "screen"]
         if len(screens) != 1:
@@ -147,7 +150,7 @@ def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], e
             break
         src = t.doc.sources[source]
         try:
-            point = seconds(pin, source, words, src.fps_num / src.fps_den or t.fps, end)
+            point = seconds(pin, source, words, src.fps_num / src.fps_den or t.fps, end, lines=lines)
         except (IndexError, KeyError):
             continue
         hit_frame = index.locate(point, t.fps, end)
@@ -191,7 +194,9 @@ def beat_interval(t: CompiledTimeline, target: str, words: dict[str, list[WordTi
         return None
 
 
-def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]]) -> dict[str, bool]:
+def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]], *, lines: edit_ops.LineIndex | None = None) -> dict[str, bool]:
+    if lines is None:
+        lines = {}
     result: dict[str, bool] = {}
     intervals: dict[str, list[Interval]] = {}
     for beat in t.doc.beats:
@@ -202,7 +207,7 @@ def beat_status(t: CompiledTimeline, words: dict[str, list[WordTiming]]) -> dict
             result[beat.id] = b >= a and fraction(intervals[src], a, b) >= 0.5 - 1e-9
         else:
             try:
-                result[beat.id] = 0 <= resolve(t, beat.target, words) < t.frames
+                result[beat.id] = 0 <= resolve(t, beat.target, words, lines=lines) < t.frames
             except (ValueError, KeyError, IndexError):
                 result[beat.id] = False
     return result
@@ -318,6 +323,7 @@ def compile_timeline(
     doc: ProjectDoc, words: dict[str, list[WordTiming]], version: str | None = None, *, new_pins: frozenset[str] = frozenset()
 ) -> CompiledTimeline:
     doc = versioned(doc, version)
+    lines: edit_ops.LineIndex = {}
     shots: list[Shot] = []
     findings: list[Finding] = []
     pins: list[tuple[Op, int, int]] = []
@@ -330,7 +336,9 @@ def compile_timeline(
             continue
         try:
             native = Fraction(src.fps_num, src.fps_den) or rate
-            first, last = (round(seconds(p, src.id, words, float(native), i == 1) * native) for i, p in enumerate((cut.start, cut.end)))
+            first, last = (
+                round(seconds(p, src.id, words, float(native), i == 1, lines=lines) * native) for i, p in enumerate((cut.start, cut.end))
+            )
             a, b = float(first / native), float(last / native)
             n = round((last - first) * rate / native / Fraction(str(cut.speed)))
             if n <= 0 or a < src.offset_s - 0.00001 or b > src.duration_s + src.offset_s + 0.5 / float(rate):
@@ -419,9 +427,9 @@ def compile_timeline(
                     if lo == hi and not opts.keys() & {"dur", "to"}:
                         continue
                 else:
-                    lo = resolve(t, target, words)
+                    lo = resolve(t, target, words, lines=lines)
                     if span_pin(target):
-                        hi = resolve(t, target, words, True)
+                        hi = resolve(t, target, words, True, lines=lines)
                     elif op.name == "audio-fx" and "ramp" in opts:
                         hi = min(at, lo + max(1, math.ceil(min(duration(opts["ramp"]), at / t.fps) * t.fps)))
                     else:
@@ -431,7 +439,7 @@ def compile_timeline(
                             else min(at, lo + round((2.5 if op.name == "hook" else 2) * t.fps))
                         )
                 if "to" in opts:
-                    hi = resolve(t, opts["to"], words, True)
+                    hi = resolve(t, opts["to"], words, True, lines=lines)
                 if "dur" in opts:
                     hi = min(at, lo + round(min(duration(opts["dur"]), at / t.fps) * t.fps))
                 if not 0 <= lo < hi <= at:
@@ -487,7 +495,7 @@ def compile_timeline(
     findings.extend(camera_findings(t))
     plans = planned_audio(t) if words else ()  # Speech findings, the only users, need a transcript.
     findings.extend(flow_findings(t, words, plans))
-    retained = beat_status(t, words)
+    retained = beat_status(t, words, lines=lines)
     for beat in doc.beats:
         if not retained[beat.id]:
             findings.append(
