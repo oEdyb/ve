@@ -241,8 +241,16 @@ def picture(
         for i, (op, lo, hi) in enumerate(t.pins)
         if hi > start and lo < stop and op.name in ("hook", "text", "place") and not screen_plate(op)
     )
-    for i, op, lo, hi in sorted(visible, key=lambda item: options(item[1].args).get("depth") != "behind"):
-        enable = f"enable='between(n,{max(0, lo - start)},{hi - start - 1})'"
+
+    def window(lo: int, hi: int) -> str:
+        return f"between(n,{max(0, lo - start)},{hi - start - 1})"
+
+    ordered = sorted(visible, key=lambda item: options(item[1].args).get("depth") != "behind")
+    cursor = 0
+    while cursor < len(ordered):
+        i, op, lo, hi = ordered[cursor]
+        cursor += 1
+        enable = f"enable='{window(lo, hi)}'"
         opts = options(op.args)
         behind = opts.get("depth") == "behind"
         output = f"[mid{i}]" if behind else f"[layer{i}]"
@@ -259,6 +267,23 @@ def picture(
             index += 1
         if behind:
             matte, a = matte_for(t, opts.get("matte", ""), lo, hi)
+            # At most one caption in a run changes the background on any frame.
+            # Restore the subject once for the run, preserving gaps and layer order.
+            windows = [window(lo, hi)]
+            while op.name in ("text", "hook") and cursor < len(ordered):
+                j, other, left, right = ordered[cursor]
+                if left < hi or other.name not in ("text", "hook"):
+                    break
+                other_opts = options(other.args)
+                if other_opts.get("depth") != "behind" or matte_for(t, other_opts.get("matte", ""), left, right) != (matte, a):
+                    break
+                windows.append(window(left, right))
+                draw = _drawtext(text_content(other), folder, f"text{j}", width, height, f"enable='{windows[-1]}'")
+                filters.append(f"{output}{draw}[mid{j}]")
+                output = f"[mid{j}]"
+                hi = right
+                cursor += 1
+            enable = f"enable='{'+'.join(windows)}'"
             seek, chain = _frames(t, Path(matte), round(max(0, start - a)), round(min(stop, hi) - a), rate)
             args.extend([*(["-ss", str(seek)] if seek else []), "-i", matte])
             filters.append(

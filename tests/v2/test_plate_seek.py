@@ -228,3 +228,24 @@ def test_broken_plate_fails_as_before(doc, tmp_path, monkeypatch):
     with pytest.raises(media.ToolFailed) as old:
         unseeked(doc, tmp_path, monkeypatch)
     assert str(new.value).splitlines()[-1] == str(old.value).splitlines()[-1]
+
+
+def test_disjoint_captions_share_moving_matte_without_changing_frames(doc, tmp_path, commands):
+    matte = clip(tmp_path / "moving.mkv", "-vf", "format=gray", "-c:v", "ffv1", seconds=2)
+    assets = {"subject": AssetItem(str(matte), "alpha", "", "0-60")}
+    spans = [(0, 9), (9, 15), (19, 30), (26, 36)]
+    texts = tuple(parse_op(f"text f{lo} Word{i} depth=behind matte=subject to=f{hi}") for i, (lo, hi) in enumerate(spans))
+    layered = replace(doc, assets=assets, tracks=Tracks(texts=texts))
+    grouped = frames(layered, tmp_path, 3, 34)
+    # The last caption overlaps its predecessor and needs a separate composite.
+    cmd = next(cmd for cmd in commands if "-/filter_complex" in cmd and str(matte) in cmd)
+    assert cmd.count(str(matte)) == 2
+
+    # Distinct paths force the original per-caption graph with identical pixels.
+    separate = []
+    for i, (lo, hi) in enumerate(spans):
+        path = tmp_path / f"copy{i}.mkv"
+        path.hardlink_to(matte)
+        assets[f"m{i}"] = replace(assets["subject"], path=str(path))
+        separate.append(parse_op(f"text f{lo} Word{i} depth=behind matte=m{i} to=f{hi}"))
+    assert grouped == frames(replace(layered, tracks=Tracks(texts=tuple(separate))), tmp_path, 3, 34)
