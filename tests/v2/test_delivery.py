@@ -99,14 +99,14 @@ def aac_mixes(monkeypatch):
 
 
 def test_repeat_export_reuses_audio_through_project_symlink(video_export, tmp_path, aac_mixes):
-    export, _ = video_export
+    export, calls = video_export
     project = tmp_path / "project"
     project.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(project, target_is_directory=True)
     good = export([1, 2], project_dir=alias)
     assert export([1, 2], project_dir=alias) == good
-    assert len(aac_mixes) == 1
+    assert len(aac_mixes) == len(calls) == 1
 
 
 def test_custom_cache_does_not_replace_project_audio(video_export, tmp_path, monkeypatch):
@@ -745,6 +745,35 @@ def test_cache_staging_collision_preserves_unowned_file(delivery, monkeypatch):
     export()
     assert unrelated.read_bytes() == b"keep"
     assert out.read_bytes() == b"finished"
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+@pytest.mark.parametrize("intact", [True, False])
+def test_repeat_export_does_not_follow_redirected_delivery_ancestors(video_export, tmp_path, redirect, intact):
+    export, calls = video_export
+    good = export([1, 2])
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    [entry] = (tmp_path / ".ve/cache/delivery").glob("*.mp4")
+    if not intact:
+        entry.write_bytes(b"other project")
+    before = entry.read_bytes()
+    assert export([1, 2]) == good
+    assert entry.read_bytes() == before
+    assert len(calls) == 2
+
+
+def test_delivery_does_not_publish_into_a_replaced_cache_root(delivery):
+    cache, export, out, _ = delivery
+    cache.root.rename(out.parent / "original")
+    folder = cache.root / "delivery"
+    folder.mkdir(parents=True)
+    unrelated = folder / "test.mp4"
+    unrelated.write_bytes(b"other project")
+    export()
+    assert out.read_bytes() == b"finished"
+    assert unrelated.read_bytes() == b"other project"
 
 
 def test_cache_publication_rejects_redirected_directory(delivery):

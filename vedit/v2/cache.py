@@ -4,10 +4,11 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
+from typing import Literal
 
 from vedit import media
 
@@ -56,6 +57,7 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
 
 class Cache:
     def __init__(self, project_dir: Path, global_dir: Path | None = None):
+        self._project_dir = project_dir if global_dir is None else None
         self.root = global_dir or project_dir / ".ve/cache"
         self.root.mkdir(parents=True, exist_ok=True)
         # The folder this cache opened, through any symlinked project or global root. Eviction removes only inside it.
@@ -220,17 +222,38 @@ class Cache:
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
 
+    def _check_root(self, fd: int) -> None:
+        found = os.fstat(fd)
+        if (found.st_dev, found.st_ino) != self._root_id:
+            raise OSError(errno.ESTALE, "Not this cache's folder", str(self.root))
+
     def _pinned_root(self, folder: Path) -> int:
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            found = os.fstat(fd)
+            self._check_root(fd)
+            return fd
         except BaseException:
             os.close(fd)
             raise
-        if (found.st_dev, found.st_ino) == self._root_id:
-            return fd
-        os.close(fd)
-        raise OSError(errno.ESTALE, "Not this cache's folder", str(folder))
+
+    @contextmanager
+    def delivery_directory(self, name: Literal["audio", "delivery"], *, create: bool = False) -> Generator[int]:
+        """Follow the caller's project or global root, never links below it. Pin the cache we opened."""
+        with ExitStack() as stack:
+            flags = os.O_RDONLY | os.O_DIRECTORY
+            folder = os.open(self._project_dir or self.root, flags)
+            stack.callback(os.close, folder)
+            if self._project_dir is not None:
+                for part in (".ve", "cache"):
+                    folder = os.open(part, flags | os.O_NOFOLLOW, dir_fd=folder)
+                    stack.callback(os.close, folder)
+            self._check_root(folder)
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=folder)
+            directory = os.open(name, flags | os.O_NOFOLLOW, dir_fd=folder)
+            stack.callback(os.close, directory)
+            yield directory
 
     def _open_root(self, path: Path) -> tuple[int, Path]:
         """Pin the original cache directory even when the project was opened through an alias.
