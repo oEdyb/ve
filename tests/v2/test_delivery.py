@@ -84,14 +84,16 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
         assert track.read_bytes() == original.read_bytes()
 
 
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache", ".ve/cache/audio"])
 @pytest.mark.parametrize("intact", [True, False])
-def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, monkeypatch, intact):
+def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, monkeypatch, redirect, intact):
     export, _ = video_export
     good = export([1, 2])
-    directory = tmp_path / ".ve/cache/audio"
+    directory = tmp_path / redirect
     moved = directory.rename(tmp_path / "other")
     directory.symlink_to(moved, target_is_directory=True)
-    [track] = moved.glob("*.m4a")
+    audio = moved / (tmp_path / ".ve/cache/audio").relative_to(directory)
+    [track] = audio.glob("*.m4a")
     if not intact:
         track.write_bytes(b"other project")
     before = track.read_bytes()
@@ -107,6 +109,19 @@ def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp
     assert export([1, 2]) == good
     assert track.read_bytes() == before
     assert len(mixes) == 1
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+def test_repeat_export_does_not_create_audio_through_a_redirect(video_export, tmp_path, redirect):
+    export, _ = video_export
+    good = export([1, 2])
+    audio = tmp_path / ".ve/cache/audio"
+    audio.rename(tmp_path / "saved")
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    assert export([1, 2]) == good
+    assert not audio.exists()
 
 
 @pytest.mark.parametrize("failure", ["link", "register"])

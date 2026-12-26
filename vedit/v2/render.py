@@ -1279,13 +1279,26 @@ def _tools() -> bytes:
 
 
 @contextmanager
-def _cache_directory(folder: Path) -> Generator[int]:
+def _cache_directory(folder: Path | str, *, parent: int | None = None) -> Generator[int]:
     # O_NOFOLLOW on a file alone would still follow a redirected cache directory.
-    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         yield directory
     finally:
         os.close(directory)
+
+
+@contextmanager
+def _audio_directory(root: Path, *, create: bool = False) -> Generator[int]:
+    # Pin each component. Opening the full path with O_NOFOLLOW protects only the final name.
+    with ExitStack() as stack:
+        directory = stack.enter_context(_cache_directory(root))
+        for name in (".ve", "cache"):
+            directory = stack.enter_context(_cache_directory(name, parent=directory))
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir("audio", dir_fd=directory)
+        yield stack.enter_context(_cache_directory("audio", parent=directory))
 
 
 def _soundtrack(
@@ -1299,7 +1312,7 @@ def _soundtrack(
     with suppress(OSError, sqlite3.Error):
         if key and cache.reusable(key, path):
             cached = folder / "cached.m4a"
-            with _cache_directory(path.parent) as directory:
+            with _audio_directory(root) as directory:
                 os.link(path.name, cached, src_dir_fd=directory, follow_symlinks=False)
             with suppress(OSError, sqlite3.Error, Refused):
                 # Stream copy would carry damaged audio into the export. The kind column holds the hash.
@@ -1314,10 +1327,9 @@ def _soundtrack(
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
         with suppress(OSError, sqlite3.Error):
-            path.parent.mkdir(exist_ok=True)
-            entry = folder / "entry.m4a"
-            entry.hardlink_to(encoded)
-            with _cache_directory(path.parent) as directory:
+            with _audio_directory(root, create=True) as directory:
+                entry = folder / "entry.m4a"
+                entry.hardlink_to(encoded)
                 os.replace(entry, path.name, dst_dir_fd=directory)
                 if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
                     return encoded
