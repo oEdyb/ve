@@ -160,3 +160,40 @@ def test_track_runs_validate_against_cuts_at_that_step():
     gains = (ops.parse_op("audio-fx k1 gain=2"),) * 8
     with pytest.raises(Refused, match="Unknown cut"):
         ops.apply_batch(DOC, (*gains, ops.parse_op("drop k1"), *gains))
+
+
+def test_framing_batch_shares_precedence_and_moves_reused_ids(track_writes):
+    layout = Op("layout", ("k1", "camera"), by="A")
+    screen = Op("layout", ("f10", "screen"))
+    cam = Op("cam", ("k1", "full"))
+    main = replace(layout, id="l1", framing_order=5)
+    doc = replace(DOC, tracks=Tracks(layouts=(main,)))
+    batch = (layout, screen, cam, replace(layout, by="B"), layout, cam)
+    result, changes, recorded = ops.apply_batch(doc, batch, "alt:")
+    assert result.tracks.layouts == (
+        main,
+        replace(screen, id="alt:l2", framing_order=7),
+        replace(layout, id="alt:l1", by="B", framing_order=9),
+    )
+    assert result.tracks.cam_modes == (replace(cam, id="alt:cam1", framing_order=10),)
+    assert result.counters == {"alt:l": 4, "alt:cam": 3}
+    assert changes == ["layout", "layout", "cam", "layout", "cam"]
+    assert recorded == batch
+    assert track_writes() == 1
+    with pytest.raises(Refused, match="Unknown cut"):
+        ops.apply_batch(doc, (*batch, Op("cam", ("k99", "screen"))))
+
+
+def test_framing_batch_preserves_legacy_ties_and_first_duplicate():
+    layout = Op("layout", ("k1", "screen"))
+    first = replace(layout, id="l1")
+    second = replace(layout, id="l2")
+    for existing in ((first,), (first, second)):
+        doc = replace(DOC, tracks=Tracks(layouts=existing), counters={"l": 3})
+        result, changes, _ = ops.apply_batch(doc, (layout,) * 3)
+        expected = (replace(first, framing_order=1),)
+        if len(existing) == 2:
+            # Each match moves behind the other copy, so all three edits apply.
+            expected = (replace(second, framing_order=2), replace(first, framing_order=3))
+        assert result.tracks.layouts == expected
+        assert changes == ["layout"] * (3 if len(existing) == 2 else 1)

@@ -1053,6 +1053,51 @@ def _append_tracks(
     return replace(target, tracks=replace(target.tracks, **lanes), counters=counters), changes
 
 
+def _batch_framing(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:
+    if len(ops) < 3 or any(not op.args for op in ops):
+        return None
+
+    # Both lanes share precedence. Reapplying an older choice moves it to
+    # the end of its lane with its original ID, but still consumes a number.
+    lanes = {"layouts": dict(enumerate(doc.tracks.layouts)), "cam_modes": dict(enumerate(doc.tracks.cam_modes))}
+    latest = max((item.framing_order for lane in lanes.values() for item in lane.values()), default=0)
+    positions: dict[tuple[str, tuple[str, ...]], int] = {}
+    for field, lane in lanes.items():
+        for i, item in lane.items():
+            if item.id.startswith(namespace):
+                identity = item.name, item.args
+                if identity in positions or FIELDS.get(item.name) != field:
+                    return None  # Ordered edits select the first of ambiguous legacy matches.
+                positions[identity] = i
+
+    cuts = {cut.id for cut in doc.cuts}
+    counters = doc.counters.copy()
+    changes: list[str] = []
+    offset = max(map(len, lanes.values()))
+    for i, op in enumerate(ops, offset):
+        key = op.args[0]
+        if CUT_ID.fullmatch(key) and key not in cuts:
+            raise Refused("Unknown cut", "ve show cuts")
+        field = FIELDS[op.name]
+        lane = lanes[field]
+        identity = op.name, op.args
+        prefix = namespace + PREFIX[field]
+        num = counters.get(prefix, 1)
+        item_id = f"{prefix}{num}"
+        if identity in positions:
+            previous = lane[positions[identity]]
+            if latest and previous.framing_order == latest:
+                continue
+            item_id = lane.pop(positions[identity]).id
+        latest += 1
+        positions[identity] = i
+        lane[i] = replace(op, id=item_id, framing_order=latest)
+        counters[prefix] = num + 1
+        changes.append(op.name)
+    tracks = replace(doc.tracks, layouts=tuple(lanes["layouts"].values()), cam_modes=tuple(lanes["cam_modes"].values()))
+    return replace(doc, tracks=tracks, counters=counters), changes
+
+
 def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:
     # For a couple of edits, ordered lookup can stop before scanning a large lane.
     if len(ops) < 4 or any(FIELDS.get(op.name) != "audio_fx" for op in ops):
@@ -1149,6 +1194,8 @@ def _track_batch(op: Op) -> Callable[[ProjectDoc, Sequence[Op], str], tuple[Proj
     field = FIELDS.get(op.name)
     if field in _APPEND_FIELDS:
         return _append_tracks
+    if field in ("layouts", "cam_modes"):
+        return _batch_framing
     if field == "audio_fx":
         return _batch_audio
     return None
