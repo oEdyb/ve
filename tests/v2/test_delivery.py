@@ -190,3 +190,49 @@ def test_rewrite_during_mux_cannot_poison_later_exports(tmp_path, monkeypatch):
         assert out.read_bytes() == b"one"
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("change", ["rewrite", "gc"])
+def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, change):
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    listing, chunk, audio, out = (tmp_path / name for name in ("list.txt", "a.mp4", "audio.m4a", "out.mp4"))
+    listing.write_text("file a.mp4\nduration 0.500000\n")
+    chunk.write_bytes(b"one")
+    audio.write_bytes(b"audio")
+    shared = tmp_path / "shared.mp4"
+    shared.hardlink_to(chunk)
+    cache = renderer.Cache(tmp_path)
+
+    def export():
+        renderer._mux(timeline, out, listing, audio, cache, b"build")
+
+    def mux(args, **kwargs):
+        args[-1].write_bytes(chunk.read_bytes())
+
+    monkeypatch.setattr(media, "run", mux)
+    try:
+        if warm:
+            export()
+        out.write_bytes(b"previous")
+        digest = media.sha256
+
+        def change_after_read(path):
+            result = digest(path)
+            if path == chunk and shared.exists():
+                if change == "gc":
+                    shared.unlink()
+                else:
+                    shared.write_bytes(b"two")
+            return result
+
+        monkeypatch.setattr(media, "sha256", change_after_read)
+        if change == "gc":
+            export()
+            assert out.read_bytes() == b"one"
+        else:
+            with pytest.raises(renderer.Refused, match="changed"):
+                export()
+            assert out.read_bytes() == b"previous"
+    finally:
+        cache.db.close()

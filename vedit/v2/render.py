@@ -1248,17 +1248,21 @@ def _soundtrack(
 DELIVERY_LIMIT = 128 << 20
 
 
-def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes, stamps: dict[Path, tuple[int, ...]]) -> str | None:
-    stamps[listing] = play_cache.file_stamp(listing)
+DeliveryInputs = dict[Path, tuple[tuple[int, ...], str]]
+
+
+def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes, inputs: DeliveryInputs) -> str | None:
+    listing_stamp = play_cache.file_stamp(listing)
     manifest = listing.read_bytes()
     chunks = [listing.parent / line[5:].decode() for line in manifest.splitlines() if line.startswith(b"file ")]
-    stamps[audio] = play_cache.file_stamp(audio)
-    for path in chunks:
-        stamps[path] = play_cache.file_stamp(path)
+    stamps = {path: play_cache.file_stamp(path) for path in (audio, *chunks)}
     size = stamps[audio][0] + sum(stamps[path][0] for path in chunks)
     if size > min(DELIVERY_LIMIT, len(chunks) * 512 * 1024):
         return None
     # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
+    inputs[listing] = listing_stamp, hashlib.sha256(manifest).hexdigest()
+    for path, stamp in stamps.items():
+        inputs[path] = stamp, media.sha256(path)
     payload = (
         "delivery",
         CODE,
@@ -1267,10 +1271,21 @@ def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes,
         t.doc.canvas.fps_num,
         AAC_RATE,
         manifest,
-        media.sha256(audio),
-        [media.sha256(path) for path in chunks],
+        inputs[audio][1],
+        [inputs[path][1] for path in chunks],
     )
     return hashlib.sha256(msgspec.json.encode(payload)).hexdigest()
+
+
+def _delivery_stable(inputs: DeliveryInputs) -> bool:
+    """Linking and gc change ctime too. Only a change in bytes invalidates the current export."""
+    stable = True
+    for path, (stamp, digest) in inputs.items():
+        if play_cache.file_stamp(path) != stamp:
+            stable = False
+            if media.sha256(path) != digest:
+                raise Refused("A mux input changed while rendering", "Render again")
+    return stable
 
 
 def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path) -> None:
@@ -1296,11 +1311,11 @@ def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
-        stamps: dict[Path, tuple[int, ...]] = {}
+        inputs: DeliveryInputs = {}
         key = None
         if cache and out.suffix == ".mp4":
             with suppress(OSError):
-                key = _delivery_key(t, listing, audio, tools, stamps)
+                key = _delivery_key(t, listing, audio, tools, inputs)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
             hit = False
@@ -1313,6 +1328,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                         hit = True
                         cache.touch([key])
             if hit:
+                _delivery_stable(inputs)
                 tmp.replace(out)
                 return
             tmp.unlink(missing_ok=True)
@@ -1349,14 +1365,15 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             nice=True,
         )
         if path and key and cache:
-            with suppress(OSError, sqlite3.Error):
-                entry = listing.parent / "delivery.mp4"
+            entry = listing.parent / "delivery.mp4"
+            kind = None
+            with suppress(OSError):
                 path.parent.mkdir(exist_ok=True)
                 shutil.copyfile(tmp, entry)
                 kind = f"delivery:{media.sha256(tmp)}"
-                # A hardlink pins the inode, not its contents. Even a rewrite restored before FFmpeg exits changes ctime.
-                # Concurrent linking or gc can also change ctime, in which case only this cache fill is skipped.
-                if all(play_cache.file_stamp(src) == stamp for src, stamp in stamps.items()):
+            # Check even if the cache copy failed. A rewrite restored before FFmpeg exits still rules out reuse.
+            if _delivery_stable(inputs) and kind:
+                with suppress(OSError, sqlite3.Error):
                     _publish_delivery(cache, key, kind, entry, path)
         tmp.replace(out)
     finally:
