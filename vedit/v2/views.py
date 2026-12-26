@@ -351,15 +351,12 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
             ]
             return _words(kept, args.search, limit)
         case "cuts":
-            cuts = [c for c in d.cuts if not args.span or any(s.id == c.id for s in shots)]
+            shot_ids = {s.id for s in shots} if args.span else None
+            cuts = [c for c in d.cuts if shot_ids is None or c.id in shot_ids]
             return dict(cuts=cuts[:limit], shots=shots[:limit], total=len(cuts), truncated=len(cuts) > limit)
         case "tracks":
-            items = [
-                o
-                for field in sorted(set(FIELDS.values()))
-                for o in getattr(d.tracks, field)
-                if not args.span or any(p["id"] == o.id for p in pins)
-            ]
+            pin_ids = {p["id"] for p in pins} if args.span else None
+            items = [o for field in sorted(set(FIELDS.values())) for o in getattr(d.tracks, field) if pin_ids is None or o.id in pin_ids]
             return dict(
                 tracks=items[:limit],
                 pins=pins[:limit],
