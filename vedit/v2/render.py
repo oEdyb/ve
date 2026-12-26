@@ -1261,7 +1261,8 @@ def _soundtrack(
 DELIVERY_LIMIT = 128 << 20
 
 
-DeliveryInputs = dict[Path, tuple[tuple[int, ...], str]]
+DeliveryIdentity = tuple[tuple[int, ...], str]  # File stamp and content digest.
+DeliveryInputs = dict[Path, DeliveryIdentity]
 
 
 def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], DeliveryInputs]:
@@ -1395,11 +1396,20 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             tmp.unlink()
             with TemporaryDirectory(dir=listing.parent) as work:
                 folder = Path(work)
-                for src, (_, digest) in inputs.items():
+                verified: dict[DeliveryIdentity, Path] = {}
+                for src, identity in inputs.items():
                     copy = folder / src.name
+                    # Repeated shots share an inode and digest. Link only within this private retry, never back to the cache.
+                    if previous := verified.get(identity):
+                        # This name could have been replaced since the first copy. A matching digest still permits reuse.
+                        _delivery_stable({src: identity})
+                        with suppress(OSError):
+                            copy.hardlink_to(previous)
+                            continue
                     shutil.copyfile(src, copy)
-                    if media.sha256(copy) != digest:
+                    if media.sha256(copy) != identity[1]:
                         raise Refused("A mux input changed while rendering", "Render again")
+                    verified[identity] = copy
                 _join(tmp, folder / listing.name, folder / audio.name, timescale)
         elif path and key and cache:
             with suppress(OSError, sqlite3.Error):
