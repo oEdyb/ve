@@ -49,4 +49,5 @@ TOOL = ToolSpec(
     "Search local free sounds",
     {k: ParamSpec(v) for k, v in dict(job="job", query="keywords", target="pin", describe="true for earshot", limit="8").items()},
     run,
+    effects=(),
 )

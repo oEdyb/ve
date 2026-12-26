@@ -35,4 +35,4 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     )
 
 
-TOOL = ToolSpec("cutout", "Generate alpha for a program span", dict(target=ParamSpec("pin or A-B", True)), run)
+TOOL = ToolSpec("cutout", "Generate alpha for a program span", dict(target=ParamSpec("pin or A-B", True)), run, effects=("assets",))

@@ -1,0 +1,387 @@
+"""Declared tool effects, `ve run NAME --help`, edits landing while a tool runs, and the parallel final check."""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from vedit import media
+from vedit.v2 import cli
+from vedit.v2.core.ops import apply_ops, parse_op
+from vedit.v2.core.schema import CommitInfo, ProjectDoc, Refused, SourceTrack
+from vedit.v2.store import load, save
+
+TRUST = "--trust-project-tools"
+BUILTIN = {
+    "analyze": ["index", "artifacts"],
+    "cursor-zoom": ["timeline"],
+    "sfx": [],
+    "cutout": ["assets"],
+    "html": ["assets", "timeline"],
+    "tighten": ["timeline"],
+    "match-voice": ["timeline"],
+    "music-bed": ["timeline"],
+}
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    # Personal plugins must not change these results.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = tmp_path / "project"
+    path.mkdir()
+    doc = ProjectDoc(state="ingested", sources={"c0": SourceTrack("c0", "screen", "test.mp4", duration_s=10)})
+    doc = apply_ops(doc, [parse_op("keep c0@0s-c0@3s"), parse_op("keep c0@3s-c0@6s")])[0]
+    save(path, doc, CommitInfo("init", "2026-01-01T00:00:00Z"))
+    return path
+
+
+@pytest.fixture
+def invoke(monkeypatch, capsys):
+    def run(*args, code=0):
+        monkeypatch.setattr(sys, "argv", ["ve", *map(str, args)])
+        status = cli.main()
+        result = json.loads(capsys.readouterr().out)
+        assert status == code, result
+        return result
+
+    return run
+
+
+@pytest.fixture
+def ve(root, invoke):
+    return lambda *args, code=0: invoke("-C", root, *args, code=code)
+
+
+def plugin(root, name, result="Result({})", spec="", before=""):
+    folder = root / ".ve/tools"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{name}.py").write_text(f"""
+import time
+from vedit.v2.core.schema import AssetItem, Op
+from vedit.v2.tools.registry import ParamSpec, Result, ToolSpec
+
+print("loading a noisy plugin")
+
+def run(ctx, params):
+    {before or "pass"}
+    return {result}
+
+TOOL = ToolSpec("{name}", "A test tool", {{"size": ParamSpec("How big", True), "tint": ParamSpec("Which color")}}, run{spec})
+""")
+
+
+# Effects
+
+
+def test_tools_lists_effects(ve, root):
+    plugin(root, "legacy")
+    plugin(root, "typo", spec=', effects=("timelines",)')
+    plugin(root, "bare", spec=', effects="assets"')
+    result = ve("tools", TRUST)
+    effects = {t["name"]: t["effects"] for t in result["data"]["tools"]}
+    assert {name: effects[name] for name in BUILTIN} == BUILTIN
+    assert effects["legacy"] == "unknown" and not {"typo", "bare"} & effects.keys()
+    broken = [f for f in result["findings"] if f["code"] == "BROKEN_TOOL"]
+    assert len(broken) == 2 and all("Invalid effects" in f["msg"] for f in broken)
+
+
+OUTPUTS = {
+    "timeline": 'Result({}, (Op("zoom", ("k2", "2")),))',
+    "index": 'Result({}, (Op("index", ("c0", "missing.json")),))',
+    "assets": 'Result({}, assets={"pic": AssetItem("pic.png", "image", "abc")})',
+    "artifacts": 'Result({}, artifacts={"report": "report.json"})',
+}
+
+
+@pytest.mark.parametrize("effect", OUTPUTS)
+def test_undeclared_effects_are_refused(ve, root, effect):
+    others = tuple(name for name in OUTPUTS if name != effect)
+    plugin(root, "liar", OUTPUTS[effect], f", effects={others!r}")
+    before = (root / "ve.json").read_bytes()
+    for flags in ((), ("--dry",)):
+        assert ve("run", "liar", "size=1", TRUST, *flags, code=2)["error"] == f"liar returned undeclared effects: {effect}"
+    assert (root / "ve.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("effect", ["timeline", "assets", "artifacts"])
+def test_declared_and_legacy_effects_are_accepted(ve, root, effect):
+    plugin(root, "honest", OUTPUTS[effect], f", effects=({effect!r},)")
+    assert ve("run", "honest", "size=1", TRUST)["rev"] == (1 if effect == "artifacts" else 2)
+    ve("undo") if effect != "artifacts" else None
+    plugin(root, "legacy", OUTPUTS[effect])
+    assert ve("run", "legacy", "size=1", TRUST)["ok"]
+
+
+def test_checks_cannot_mutate_even_when_declared(ve, root):
+    plugin(root, "audit", OUTPUTS["timeline"], ', kind="check", effects=("timeline",)')
+    assert ve("run", "audit", "size=1", TRUST, code=2)["error"] == "Checks cannot mutate projects"
+
+
+# Help
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("run", "html", "--help"),
+        ("run", "html", "-h"),
+        ("run", "--help", "html"),
+        ("run", "--dry", "-m", "tools", "--by", "bot", "--scope", "k1", "--rev", "3", "html", "file=a.html", "--help"),
+    ],
+)
+def test_run_help_describes_the_tool(invoke, tmp_path, monkeypatch, args):
+    monkeypatch.chdir(tmp_path)  # Help needs no project.
+    text = invoke(*args)["data"]["help"]
+    assert "usage: ve run html file=VALUE target=VALUE [dur=VALUE] [fps=VALUE] [depth=VALUE]" in text
+    assert "Rasterize static or animated HTML" in text and "effects: assets, timeline\n" in text
+    rows = {line.split("=VALUE")[0].strip(): line for line in text.splitlines() if line.startswith("  ")}
+    assert list(rows) == ["file", "target", "dur", "fps", "depth"]
+    assert rows["file"].endswith("HTML path (required)") and rows["depth"].endswith("front or behind")
+
+
+def test_run_help_finds_project_tools(invoke, root):
+    plugin(root, "legacy")
+    for args in (("-C", root, "run", "legacy", TRUST, "--help"), ("run", TRUST, "legacy", "-C", root, "-h")):
+        text = invoke(*args)["data"]["help"]
+        assert "effects: unknown" in text and "size=VALUE  How big (required)" in text and "[tint=VALUE]" in text
+    assert invoke("-C", root, "run", "legacy", "--help", code=2)["error"] == "Unknown tool"
+
+
+def test_other_help_is_unchanged(invoke):
+    assert "--trust-project-tools" in invoke("run", "--help")["data"]["help"]
+    assert invoke("run", "html", "--help", "--by")["data"]["help"].startswith("usage: ve run [-h]")
+    assert invoke("do", "--help")["data"]["help"].startswith("usage: ve do")
+    assert "none (read-only)" in invoke("run", "sfx", "--help")["data"]["help"]
+
+
+def test_invalid_parameters_name_the_valid_ones(ve, root):
+    for pair in ("files=a.html", "file", "file="):
+        result = ve("run", "html", pair, code=2)
+        assert result["error"].endswith("Valid parameters: file, target, dur, fps, depth") and result["fix"] == "ve run html --help"
+    assert ve("run", "html", "file=a.html", code=2) == dict(
+        ok=False, code="REFUSED", error="Missing required parameter target", fix="ve run html --help"
+    )
+    # The hint must work as printed.
+    plugin(root, "legacy")
+    fix = ve("run", "legacy", "sizes=1", TRUST, code=2)["fix"]
+    assert "size=VALUE" in ve(*fix.split()[1:])["data"]["help"]
+
+
+# Edits while a tool runs
+
+
+class Slow:
+    """`ve run slow` in its own process, stopped inside the tool until finish()."""
+
+    def __init__(self, root, *flags):
+        self.root = root
+        self.proc = self.spawn(*flags)
+        self.wait_for(1)
+
+    def spawn(self, *flags):
+        command = [sys.executable, "-m", "vedit.v2.cli", "run", "slow", "size=1", TRUST, *flags]
+        return subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def started(self):
+        return (self.root / "started").read_text().count("x") if (self.root / "started").exists() else 0
+
+    def wait_for(self, runs):
+        deadline = time.monotonic() + 30
+        while self.started() < runs:
+            assert time.monotonic() < deadline and self.proc.poll() is None, "The tool never started"
+            time.sleep(0.01)
+
+    def edit(self, *args):
+        """Another agent's command. Fails instead of hanging when the tool holds the edit lock."""
+        command = [sys.executable, "-m", "vedit.v2.cli", *args]
+        result = json.loads(subprocess.run(command, cwd=self.root, stdout=subprocess.PIPE, timeout=20).stdout)
+        assert result["ok"] and self.proc.poll() is None, result
+        return result
+
+    def finish(self):
+        (self.root / "go").touch()
+        return json.loads(self.proc.communicate(timeout=30)[0])
+
+
+@pytest.fixture
+def slow(root):
+    running = []
+
+    def start(op, *flags):
+        wait = """with open("started", "a") as f:
+        f.write("x")
+    while not (ctx.root / "go").exists():
+        time.sleep(0.01)"""
+        plugin(root, "slow", f'Result({{"read": ctx.doc.rev}}, (Op({op[0]!r}, {op[1:]!r}),))', ', effects=("timeline",)', wait)
+        running.append(Slow(root, *flags))
+        return running[-1]
+
+    yield start
+    for run in running:
+        run.proc.kill()
+        run.proc.communicate()
+
+
+def test_edits_land_while_a_tool_runs(slow, root):
+    run = slow(("zoom", "k2", "2"))
+    assert run.edit("do", "text k1 hello")["rev"] == 2
+    assert run.edit("do", "text k2 world")["rev"] == 3
+    result = run.finish()
+    assert result["ok"] and result["rev"] == 4 and result["data"]["merged_from"] == 1
+    doc = load(root)
+    assert [o.args for o in doc.tracks.texts] == [("k1", "hello"), ("k2", "world")]
+    assert [o.args for o in doc.tracks.zooms] == [("k2", "2")]
+    assert doc.commit.kind == "run" and doc.commit.tool == "slow" and doc.commit.merged_from == 1
+
+
+def test_quiet_run_is_not_a_merge(slow, root):
+    result = slow(("zoom", "k2", "2")).finish()
+    assert result["rev"] == 2 and "merged_from" not in result["data"] and load(root).commit.merged_from is None
+
+
+@pytest.mark.parametrize("edit", ["text f100 theirs", "drop k1"])
+def test_overlapping_edit_conflicts(slow, root, edit):
+    run = slow(("text", "k2", "ours"))
+    run.edit("do", edit)
+    before = (root / "ve.json").read_bytes()
+    result = run.finish()
+    assert not result["ok"] and result["code"] == "CONFLICT" and result["error"].startswith("Project changed while the tool ran: ")
+    assert (root / "ve.json").read_bytes() == before and not (root / ".ve/history/r3.json").exists()
+    # The project is intact and the lock is free, so the suggested rerun works.
+    rerun = json.loads(run.spawn().communicate(timeout=30)[0])
+    if edit.startswith("drop"):
+        assert rerun["ok"] and rerun["rev"] == 3
+    assert load(root).rev == (3 if rerun["ok"] else 2)
+
+
+def test_pinned_revision_stays_strict(slow, root):
+    run = slow(("zoom", "k2", "2"), "--rev", "1")
+    run.edit("do", "text k1 hello")
+    result = run.finish()
+    assert result["code"] == "REFUSED" and result["error"] == "Stale revision" and load(root).rev == 2
+
+
+def test_explicit_merge_lands_beside_a_later_edit(slow, root, ve):
+    ve("do", "text k2 theirs")
+    ve("do", "zoom k1 2")
+    run = slow(("remove", "t1"), "--rev", "2", "--merge", "--by", "bot")
+    run.edit("do", "text k1 more")
+    result = run.finish()
+    assert result["ok"] and result["data"]["merged_from"] == 2 and load(root).commit.by == "bot"
+    assert [o.args for o in load(root).tracks.texts] == [("k1", "more")]
+
+
+def test_explicit_merge_conflicts_with_an_edit_undone_since(slow, root, ve):
+    ve("do", "text k2 first")
+    ve("do", "remove t1")
+    # The tool read r3, where t1 is gone. At commit t1 is back, exactly as in r2.
+    run = slow(("text", "k2", "second"), "--rev", "2", "--merge")
+    run.edit("undo")
+    result = run.finish()
+    assert result["code"] == "CONFLICT" and load(root).rev == 4
+
+
+def test_dry_run_reports_its_snapshot(slow, root):
+    run = slow(("text", "k2", "ours"), "--dry")
+    run.edit("do", "text k2 theirs")
+    result = run.finish()
+    assert result["ok"] and result["rev"] == 1 and result["data"]["would_rev"] == 2 and load(root).rev == 2
+
+
+def test_runs_of_one_tool_take_turns(slow, root):
+    run = slow(("zoom", "k2", "2"))
+    second = run.spawn("--dry")
+    with pytest.raises(subprocess.TimeoutExpired):
+        second.wait(timeout=2)
+    assert run.started() == 1
+    # The second run starts from the first one's commit, instead of conflicting with it.
+    assert run.finish()["rev"] == 2
+    assert json.loads(second.communicate(timeout=30)[0])["data"]["read"] == 2
+
+
+# check --final
+
+
+@pytest.fixture
+def rendered(project, invoke):
+    out = invoke("render", "--final", "--backend", "ffmpeg")["data"]["path"]
+    return out, invoke
+
+
+def test_final_check_runs_both_scans_at_once(rendered, monkeypatch):
+    out, ve = rendered
+    lufs, peak = media.loudness(out)
+    data = ve("check", "--final")["data"]
+    assert data == dict(final=True, render_verified=True, frames=data["frames"], lufs=lufs, peak_dbfs=peak)
+    # Each scan waits inside its own call until the other one has started.
+    both = threading.Barrier(2, timeout=20)
+    grid, loudness = cli.grid, media.loudness
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(cli, "grid", lambda *a: (both.wait(), grid(*a))[1])
+    monkeypatch.setattr(media, "loudness", lambda *a: (both.wait(), loudness(*a))[1])
+    assert ve("check", "--final")["data"] == data
+
+
+def fail(error):
+    def work(*_):
+        raise error
+
+    return work
+
+
+INVALID, SILENT, CLIPPING = "Invalid rendered streams or frames", "Silent render", "Silent or clipping render"
+
+
+@pytest.mark.parametrize(
+    "grid, loudness, error",
+    [
+        (lambda *_: (1, False), fail(IndexError()), INVALID),
+        (fail(Refused("bad grid", "")), lambda *_: (-99.0, 0.0), INVALID),
+        (fail(media.ToolFailed("ffprobe")), fail(IndexError()), INVALID),
+        (None, fail(IndexError()), SILENT),
+        (None, lambda *_: (-70.0, -3.0), CLIPPING),
+        (None, lambda *_: (-14.0, 0.1), CLIPPING),
+    ],
+)
+def test_final_check_error_order(rendered, monkeypatch, grid, loudness, error):
+    _, ve = rendered
+    failed = threading.Event()
+
+    def quick(*args):
+        try:
+            return loudness(*args)
+        finally:
+            failed.set()
+
+    def late(*args):
+        assert failed.wait(20)  # Loudness has already failed, and must still not win.
+        return grid(*args)
+
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(media, "loudness", quick)
+    if grid:
+        monkeypatch.setattr(cli, "grid", late)
+    result = ve("check", "--final", code=4)
+    assert result == dict(ok=False, code="HARD_CHECK", error=error, fix="ve render --final" if error == INVALID else "ve listen at 0s")
+
+
+def test_final_check_refuses_bad_streams_before_scanning(rendered, monkeypatch):
+    _, ve = rendered
+    probe = cli.probe
+    monkeypatch.setattr(cli, "grid", lambda *_: pytest.fail("scanned"))
+    monkeypatch.setattr(media, "loudness", lambda *_: pytest.fail("scanned"))
+    for field, value in (("width", 2), ("r_frame_rate", "0/0"), ("r_frame_rate", "25/1"), ("codec_type", "data")):
+
+        def changed(path, field=field, value=value):
+            info = probe(path)
+            setattr(next(s for s in info.streams if s.codec_type == "video"), field, value)
+            return info
+
+        monkeypatch.setattr(cli, "probe", changed)
+        assert ve("check", "--final", code=4)["error"] == INVALID
+    monkeypatch.setattr(cli, "probe", lambda path: (info := probe(path), info.streams.pop())[0])
+    assert ve("check", "--final", code=4)["error"] == INVALID

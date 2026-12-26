@@ -268,4 +268,5 @@ TOOL = ToolSpec(
         "threshold": ParamSpec("Override automatic dBFS threshold"),
     },
     run,
+    effects=("timeline",),
 )

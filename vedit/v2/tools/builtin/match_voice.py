@@ -47,4 +47,6 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     )
 
 
-TOOL = ToolSpec("match-voice", "Match active speech levels within ±12 dB", {"ref": ParamSpec("cut id or index")}, run)
+TOOL = ToolSpec(
+    "match-voice", "Match active speech levels within ±12 dB", {"ref": ParamSpec("cut id or index")}, run, effects=("timeline",)
+)
