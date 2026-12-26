@@ -107,6 +107,8 @@ const wait = async () => { const due = timers.filter((t) => t.ms >= 10000); time
 const drop = async (request) => { request.drop(); await settle(); };
 const announce = (rev) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}` }) });
 const sent = (path) => requests.filter((r) => r.path === path);
+const logs = () => sent("/api/log");
+const historyPage = (rev) => ({ head_rev: rev, entries: [{ rev }, { rev: rev - 1 }] });
 const states = () => sent("/api/state");
 const renders = () => sent("/api/render");
 const answer = async (request, data, ok) => { request.reply(data, ok); await settle(); };
@@ -290,6 +292,56 @@ const scenarios = {
     assert.equal(states().length, 2);
     announce(2);
     assert.equal(states().length, 3); // still listening
+  },
+
+  async late_history_cannot_undo_a_restore() {
+    await open(4);
+    announce(4);
+    announce(2);
+    await answer(states().at(-1), snap(2));
+    await answer(logs()[1], historyPage(2));
+    await answer(logs()[0], historyPage(4));
+    await page.openCompare();
+    assert.equal(page.A.target.rev, 1);
+  },
+
+  async compare_follows_a_superseding_history_request() {
+    await open(2);
+    page.openCompare();
+    announce(3);
+    await answer(states().at(-1), snap(3));
+    await answer(logs()[0], historyPage(2));
+    assert.equal(page.A, null);
+    await answer(logs()[1], historyPage(3));
+    assert.equal(page.A.target.rev, 2);
+  },
+
+  async compare_shares_history_after_a_stalled_refresh() {
+    await open(3);
+    announce(3);
+    await wait();
+    assert.equal(logs()[0].aborted, true);
+    announce(3);
+    page.openCompare();
+    assert.equal(logs().length, 2);
+    await answer(logs()[1], historyPage(3));
+    assert.equal(page.A.target.rev, 2);
+  },
+
+  async failed_history_does_not_compare_against_a_removed_revision() {
+    await open(4);
+    announce(4);
+    await answer(logs()[0], historyPage(4));
+    announce(2);
+    await answer(states().at(-1), snap(2));
+    page.openCompare();
+    await drop(logs()[1]);
+    assert.equal(page.A, null);
+    const retry = ids.toast.children[1];
+    assert.equal(retry.textContent, "Retry");
+    retry.onclick({ stopPropagation() {} });
+    await answer(logs()[2], historyPage(2));
+    assert.equal(page.A.target.rev, 1);
   },
 
   async compare_panes_render_independently() {

@@ -275,6 +275,7 @@ let reconnects = 0;      // times the event stream came back after a drop
 let active = null;       // owns sound, ribbon and comments
 let versions = ["main"];
 let log = { entries: [], head_rev: null };
+let pendingLog = null;
 let diff = null;
 let decoded = null;      // newest curves the server has announced
 let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
@@ -740,8 +741,11 @@ function defaultReference() {
 
 async function openCompare(target) {
   if (!target) {
-    if (!log.entries.length) await loadLog();
+    if (!B.target.alt && !pendingLog && log.head_rev === null) loadLog();
+    // An edit or restore may replace the request while Compare is waiting.
+    while (!B.target.alt && pendingLog) await pendingLog.done;
     if (A || !B.S) return;
+    if (!B.target.alt && log.head_rev === null) return toast("History unavailable", { label: "Retry", run: () => openCompare() });
     target = defaultReference();
   }
   A = new Pane("A", target);
@@ -772,9 +776,16 @@ const swapSides = () => { if (A) { activate(active === A ? B : A); layout(); } }
 const toggleSolo = () => { if (A) { solo = !solo; layout(); } };
 
 async function loadLog() {
-  const data = await api("/api/log?limit=50");
-  if (!data.ok) return;
-  log = { entries: data.entries.filter((e) => !e.error), head_rev: data.head_rev };
+  pendingLog?.controller.abort();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PATIENCE_MS);
+  const done = api("/api/log?limit=50", "GET", undefined, controller.signal);
+  pendingLog = { controller, done };
+  const data = await done;
+  clearTimeout(timer);
+  if (pendingLog?.controller !== controller) return;
+  pendingLog = null;
+  log = data.ok ? { entries: data.entries.filter((e) => !e.error), head_rev: data.head_rev } : { entries: [], head_rev: null };
   panes().forEach(drawPicker);
 }
 
