@@ -34,7 +34,7 @@ def feature_key(src: SourceTrack) -> str:
 
 def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: int | None = None) -> FloatArray:
     # Analysis callers have no render workspace. Never treat a shared cache file as a private hit.
-    if cache and folder == cache.root:
+    if cache and os.path.abspath(folder) == os.path.abspath(cache.root):
         with cache.private_work() as work:
             return _envelope(src, work, cache, native_fd)
     return _envelope(src, folder, cache, native_fd)

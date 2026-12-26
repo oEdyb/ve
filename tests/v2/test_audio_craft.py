@@ -822,3 +822,35 @@ def test_partial_audio_with_redirected_cache(tmp_path, monkeypatch, mute):
     amplitude = 0.003 if mute else 0.2
     assert level(x[4800:24000]) == pytest.approx(20 * np.log10(amplitude / np.sqrt(2)), abs=0.6)
     assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("compute", [False, True])
+@pytest.mark.parametrize("redirect", ["file", "cache", ".ve", "directory"])
+def test_join_analysis_ignores_redirected_metrics(tmp_path, compute, redirect):
+    from vedit.v2.audio_analysis import analyze
+
+    doc = take(tmp_path)
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="1s"), replace(doc.cuts[0], id="k2", start="2s")))
+    timeline = compile_timeline(doc, {})
+    assert analyze(timeline, {}, tmp_path, False) == ({}, {})
+    assert not (tmp_path / ".ve").exists()
+    original = analyze(timeline, {}, tmp_path, True)
+    assert "j1" in original[0]
+    assert analyze(timeline, {}, tmp_path, False) == original
+    cache = tmp_path / ".ve/cache"
+    (path,) = cache.glob("join-*.json")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if redirect == "directory":
+        path.unlink()
+        path.mkdir()
+    else:
+        target = path if redirect == "file" else cache if redirect == "cache" else cache.parent
+        foreign = outside / path.relative_to(target.parent)
+        foreign.parent.mkdir(parents=True, exist_ok=True)
+        foreign.write_text('{"voice_step_db":99,"room_step_db":null,"pre_onset_db":null,"system_cut_db":null}')
+        target.rename(tmp_path / "saved")
+        target.symlink_to(outside / target.name)
+    before = {p: p.read_bytes() for p in outside.rglob("*") if p.is_file()}
+    assert analyze(timeline, {}, tmp_path, compute) == (original if compute else ({}, {}))
+    assert {p: p.read_bytes() for p in outside.rglob("*") if p.is_file()} == before

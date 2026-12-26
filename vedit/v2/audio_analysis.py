@@ -4,15 +4,16 @@ import hashlib
 import os
 import sqlite3
 from bisect import bisect_left
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
+from stat import S_ISREG
 from statistics import median
 
 import msgspec
 import numpy as np
 
 from .audio_craft import HOP, FloatArray, envelope, feature_key
-from .cache import Cache
+from .cache import Cache, RedirectedCache, private_work
 from .core.audio import RATE, PlannedAudio, planned_audio, source_time_at
 from .core.flow import Words
 from .core.ops import duration, effect_slot, gain_db, options
@@ -88,12 +89,44 @@ def delta(a: float | None, b: float | None) -> float | None:
 def analyze(
     t: CompiledTimeline, words: Words, root: Path, compute: bool, selected: set[str] | None = None
 ) -> tuple[dict[str, Metrics], dict[str, Finding]]:
+    with ExitStack() as stack:
+        cache = None
+        if compute:
+            try:
+                cache = Cache(root)
+            except (RedirectedCache, OSError):
+                # Compute without touching the suspect cache, including its join records.
+                root = stack.enter_context(private_work(root))
+                cache = Cache(root)
+            stack.callback(cache.db.close)
+        directory = None
+        with suppress(OSError):
+            directory = stack.enter_context(cache.root_directory() if cache else Cache.existing_directory(root))
+        return _analyze(t, words, root, cache, directory, selected)
+
+
+def _read_join(directory: int | None, name: str) -> Metrics | None:
+    if directory is None:
+        return None
+    with suppress(OSError, msgspec.DecodeError):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=directory)
+        try:
+            if S_ISREG(os.fstat(fd).st_mode):
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    return msgspec.json.decode(stream.read(), type=Metrics)
+        finally:
+            os.close(fd)
+    return None
+
+
+def _analyze(
+    t: CompiledTimeline, words: Words, root: Path, cache: Cache | None, directory: int | None, selected: set[str] | None
+) -> tuple[dict[str, Metrics], dict[str, Finding]]:
     plans = {(p.span.shot.id, p.span.src.role == "system"): p for p in planned_audio(t)}
     records: dict[str, Metrics] = {}
     findings: dict[str, Finding] = {}
     features: dict[str, FloatArray] = {}
     folder = root / ".ve/cache"
-    cache = Cache(root) if compute else None
     for i, (left, right) in enumerate(zip(t.shots, t.shots[1:], strict=False), 1):
         join = f"j{i}"
         if selected is not None and join not in selected:
@@ -119,15 +152,14 @@ def analyze(
         try:
             keys = [feature_key(p.span.src) if p else "" for p in pair]
         except FileNotFoundError as exc:
-            if compute:
+            if cache is not None:
                 raise Refused("Missing audio source", "ve show findings") from exc
             continue
         signature = [spec(p, k) if p else None for p, k in zip(pair, keys, strict=True)]
         key = hashlib.sha256(msgspec.json.encode((1, signature, onset))).hexdigest()
         path = folder / f"join-{key}.json"
-        try:
-            record = msgspec.json.decode(path.read_bytes(), type=Metrics)
-        except (FileNotFoundError, msgspec.DecodeError):
+        record = _read_join(directory, path.name)
+        if record is None:
             if cache is None:
                 continue
             windows: list[list[float]] = []
@@ -150,12 +182,12 @@ def analyze(
                 delta(va, vb), delta(ra, rb), delta(floor, max(pre)) if pre else None, round(max(system), 2) if system else None
             )
             # The cache can move during the audio scan. Publish only to the original directory.
-            with suppress(OSError, sqlite3.Error), cache.root_directory() as directory, cache.private_work() as work:
+            with suppress(OSError, sqlite3.Error), cache.root_directory() as publish_dir, cache.private_work() as work:
                 tmp = work / path.name
                 tmp.write_bytes(msgspec.json.encode(record))
                 published = tmp.lstat()
-                os.replace(tmp, path.name, dst_dir_fd=directory)
-                if os.path.samestat(os.fstat(directory), folder.lstat()):
+                os.replace(tmp, path.name, dst_dir_fd=publish_dir)
+                if os.path.samestat(os.fstat(publish_dir), folder.lstat()):
                     cache.register(key, "join", path, published=published)
         step = record.voice_step_db
         if step is not None and abs(step) >= 5:

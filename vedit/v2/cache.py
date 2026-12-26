@@ -357,26 +357,44 @@ class Cache:
             raise OSError(errno.ESTALE, "Not this cache's folder", str(self.root))
 
     def _root_fd(self, *, create: bool = False) -> int:
-        # Trust the caller's project or global root, never project-internal links.
-        base = self._project_dir or self.root
-        if create:
-            base.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDONLY | os.O_DIRECTORY
-        fd = os.open(base, flags)
+        fd = self._open_cache_directory(self._project_dir or self.root, project=self._project_dir is not None, create=create)
         try:
-            if self._project_dir is not None:
-                for part in (".ve", "cache"):
-                    if create:
-                        with suppress(FileExistsError):
-                            os.mkdir(part, dir_fd=fd)
-                    old, fd = fd, os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
-                    os.close(old)
             if not create:
                 self._check_root(fd)
             return fd
         except BaseException:
             os.close(fd)
             raise
+
+    @staticmethod
+    def _open_cache_directory(base: Path, *, project: bool, create: bool) -> int:
+        # Trust the caller's project or global root, never project-internal links.
+        if create:
+            base.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fd = os.open(base, flags)
+        try:
+            if project:
+                for part in (".ve", "cache"):
+                    if create:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=fd)
+                    old, fd = fd, os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(old)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    @contextmanager
+    def existing_directory(project_dir: Path) -> Generator[int]:
+        """Read project artifacts without creating the cache or opening SQLite."""
+        folder = Cache._open_cache_directory(project_dir, project=True, create=False)
+        try:
+            yield folder
+        finally:
+            os.close(folder)
 
     @contextmanager
     def root_directory(self) -> Generator[int]:
