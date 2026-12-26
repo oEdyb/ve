@@ -874,7 +874,7 @@ def _encode(
             # Each segment can open a fresh pair of decoders. Check the same command that the lease will count.
             if "-hwaccel" in args:
                 need = media.gpu_need([str(a) for a in (*args, tmp)])
-                if need and not gpu.room(need.vram_mb):
+                if need and not gpu.room(need.vram_mb, check_cancelled=media.check_cancelled):
                     raise _DecodeFailed("Insufficient GPU memory for all decoder inputs")
             try:
                 with _streamed(windows) as stdin:
