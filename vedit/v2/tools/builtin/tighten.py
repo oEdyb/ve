@@ -1,26 +1,19 @@
-import hashlib
 import math
 import shlex
-import shutil
-import sqlite3
 from bisect import bisect_left, bisect_right
-from contextlib import closing, suppress
-from functools import lru_cache
 from itertools import pairwise
 from operator import attrgetter
 from pathlib import Path
 
-import msgspec
 import numpy as np
 import numpy.typing as npt
 
 from vedit import media
-from vedit.v2.cache import Cache, file_stamp
 from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.schema import Op, Refused
 from vedit.v2.core.timeline import audio_sources
 from vedit.v2.ingest import read_words
-from vedit.v2.store import atomic
+from vedit.v2.tools._measurements import measurements
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec, number
 
 
@@ -34,69 +27,8 @@ def _measure(path: Path) -> npt.NDArray[np.float32]:
     return np.asarray(levels, dtype=np.float32)
 
 
-def _decoder() -> tuple[str, tuple[int, ...], str]:
-    exe = shutil.which("ffmpeg")
-    if not exe:
-        raise FileNotFoundError("ffmpeg")
-    return exe, file_stamp(Path(exe)), media.tool_env().get("LD_LIBRARY_PATH", "")
-
-
-@lru_cache(maxsize=4)
-def _build(decoder: tuple[str, tuple[int, ...], str]) -> bytes:
-    return media.run([decoder[0], "-version"]).stdout
-
-
-def _recording(path: Path) -> tuple[int, ...] | None:
-    # A playlist can be named .wav. Trust only local WAVE and ISO media
-    # with a leading file-type box (FFmpeg disables external drefs).
-    if ":" in str(path).partition("/")[0] or not path.is_file():
-        return None
-    stamp = file_stamp(path)
-    with path.open("rb") as stream:
-        head = stream.read(12)
-    wave = head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:] == b"WAVE"
-    iso = head[4:8] == b"ftyp" and 16 <= int.from_bytes(head[:4], "big") <= stamp[0]
-    return stamp if wave or iso else None
-
-
 def _levels(path: Path, root: Path) -> npt.NDArray[np.float32]:
-    try:
-        stamp = _recording(path)
-    except OSError:
-        stamp = None
-    if stamp is None:
-        return _measure(path)
-    try:
-        decoder = _decoder()
-        identity = msgspec.json.encode(("16k-v2", str(path), stamp, decoder, np.__version__, _build(decoder)))
-        key = "speech-" + hashlib.sha256(identity).hexdigest()
-        cache = Cache(root)
-    except media.ToolStopped:
-        raise
-    except (OSError, sqlite3.Error, media.ToolFailed):
-        return _measure(path)
-
-    with closing(cache.db):
-        dest = cache.root / f"{key}.json"
-        with suppress(OSError, sqlite3.Error, msgspec.DecodeError):
-            if cache.reusable(key, dest):
-                digest, raw = msgspec.json.decode(dest.read_bytes(), type=tuple[str, bytes])
-                if (
-                    len(raw) % 4 == 0
-                    and hashlib.sha256(key.encode() + raw).hexdigest() == digest
-                    and file_stamp(path) == stamp
-                    and _decoder() == decoder
-                ):
-                    cache.touch([key])
-                    return np.frombuffer(raw, dtype="<f4")
-
-        levels = _measure(path)
-        with suppress(OSError, sqlite3.Error):
-            if file_stamp(path) == stamp and _decoder() == decoder:
-                raw = levels.astype("<f4", copy=False).tobytes()
-                atomic(dest, (hashlib.sha256(key.encode() + raw).hexdigest(), raw))
-                cache.register(key, "speech", dest)
-        return levels
+    return measurements(path, root, "speech", "16k-v2", np.dtype("<f4"), lambda: _measure(path))
 
 
 def speech(path: Path, threshold: float | None, root: Path | None = None) -> list[tuple[float, float]]:

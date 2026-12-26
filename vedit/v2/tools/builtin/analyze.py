@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 
 import msgspec
 import numpy as np
+import numpy.typing as npt
 from msgspec.structs import replace
 
 from vedit import media
@@ -18,6 +19,7 @@ from vedit.v2.core.index import IndexEvent, Interval, SourceIndex, allowed_event
 from vedit.v2.core.ops import WordTiming
 from vedit.v2.core.review import same_take
 from vedit.v2.core.schema import Op, Refused, SourceTrack
+from vedit.v2.tools._measurements import measurements
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec
 
 
@@ -71,9 +73,7 @@ def quiet_track(ctx: ToolCtx, src: SourceTrack) -> tuple[FloatArray | None, floa
     return envelope(mic, cache.root, cache), mic.offset_s
 
 
-def candidates(
-    src: SourceTrack, a: float, b: float, words: list[WordTiming], levels: FloatArray | None, offset: float
-) -> list[tuple[float, IndexEvent]]:
+def _motion(src: SourceTrack, a: float, b: float) -> npt.NDArray[np.float64]:
     # Decode only permitted intervals. Never use a tile that crosses a privacy boundary.
     raw = media.run(
         [
@@ -95,7 +95,17 @@ def candidates(
         nice=True,
     ).stdout
     frames = np.frombuffer(raw, np.uint8).reshape(-1, 64 * 36).astype(np.int16)
-    motion: list[float] = np.abs(np.diff(frames, axis=0)).mean(axis=1).tolist()
+    return np.abs(np.diff(frames, axis=0)).mean(axis=1)
+
+
+def candidates(
+    root: Path, src: SourceTrack, a: float, b: float, words: list[WordTiming], levels: FloatArray | None, offset: float
+) -> list[tuple[float, IndexEvent]]:
+    # Cache only adjacent-frame differences for this exact permitted interval.
+    # Reclassify them against current words and audio on every run.
+    motion: list[float] = measurements(
+        Path(src.media), root, "motion", ("gray-64x36-4fps-v1", a, b), np.dtype("<f8"), lambda: _motion(src, a, b)
+    ).tolist()
     ranked: list[tuple[float, IndexEvent]] = []
     for i, score in enumerate([0.0, *motion]):
         start = a + i / 4
@@ -249,7 +259,7 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
         else:
             speech = words.get(src.id, []) if all("microphone" in r.roles for r in restricted) else []
             levels, offset = quiet_track(ctx, src) if not (section or restricted or speech) else (None, 0.0)
-            ranked = [item for a, b in allowed for item in candidates(src, a, b, speech, levels, offset)]
+            ranked = [item for a, b in allowed for item in candidates(ctx.root, src, a, b, speech, levels, offset)]
             fresh = [e for _, e in sorted(ranked, key=lambda x: -x[0])]
         for e in fresh[:limit]:
             path = extract(src, e, ctx.root / ".ve/analyze" / src.id / "frames")

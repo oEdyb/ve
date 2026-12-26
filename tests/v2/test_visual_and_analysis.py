@@ -379,3 +379,56 @@ def test_import_respects_degenerate_saved_restrictions(tmp_path, start, end):
     (tmp_path / "events").write_bytes(msgspec.json.encode([blocked, left, right]))
     result = run(ctx, {"from_json": "events", "frames": "false"})
     assert read_index(Path(result.artifacts["c0"])).events == (left, right)
+
+
+def test_motion_reuse_requires_the_same_permitted_window(project, ve, monkeypatch):
+    decode = media.run
+    windows = []
+
+    def track(args, **kwargs):
+        if "rawvideo" in args:
+            windows.append((float(args[args.index("-ss") + 1]), float(args[args.index("-t") + 1])))
+        return decode(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", track)
+    first = ve("run", "analyze", "frames=false")["data"]["artifacts"]
+    assert ve("run", "analyze", "frames=false")["data"]["artifacts"] == first
+    assert windows == [(0, 10)]
+    ve("do", "section hidden k1 raw=c0@2s-3s:camera")
+    ve("run", "analyze", "frames=false")
+    assert windows == [(0, 10), (0, 2), (3, 7)]
+
+
+def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monkeypatch):
+    from types import SimpleNamespace
+
+    from vedit.v2.core.ops import WordTiming
+    from vedit.v2.tools.builtin.analyze import candidates
+
+    src = load(project).sources["c0"]
+    decode = media.run
+    calls = []
+
+    def track(args, **kwargs):
+        if "rawvideo" not in args:
+            return decode(args, **kwargs)
+        calls.append(args)
+        # Two solid frames differing by ten gray levels, below the scene threshold.
+        return SimpleNamespace(stdout=bytes(64 * 36) + bytes([10]) * (64 * 36))
+
+    monkeypatch.setattr(media, "run", track)
+
+    def motion(words):
+        (_, scene), (score, event) = candidates(project, src, 0, 0.5, words, None, 0)
+        assert scene.kind == "scene" and score == 10 and event.start == 0.25
+        return event.kind
+
+    assert motion([WordTiming(0, 0.25)]) == "silent_motion"
+    assert motion([WordTiming(0.25, 0.5)]) == "motion"
+    assert len(calls) == 1
+    cached = next(project.glob(".ve/cache/motion-*.json"))
+    digest, scores = json.loads(cached.read_bytes())
+    cached.write_text(json.dumps(["0" * len(digest), scores], separators=(",", ":")))
+    assert motion([WordTiming(0, 0.25)]) == "silent_motion"
+    assert motion([WordTiming(0.25, 0.5)]) == "motion"
+    assert len(calls) == 2

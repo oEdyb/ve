@@ -358,7 +358,7 @@ def test_tighten_closes_cache(tmp_path, monkeypatch, case):
             tighten.speech(path, -30, tmp_path)
     else:
         if case == "write_error":
-            monkeypatch.setattr(tighten, "atomic", fail)
+            monkeypatch.setattr("vedit.v2.tools._measurements.atomic", fail)
         if case == "hit":
             monkeypatch.setattr(media, "decode_mono", fail)
         assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
