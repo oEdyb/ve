@@ -421,8 +421,10 @@ def test_final_check_rejects_mid_scan_output_replacement(rendered, monkeypatch):
     assert res["error"] == "Stale or missing render"
 
 
-def test_final_check_blames_mid_scan_replacement_before_a_failed_scan(rendered, monkeypatch, project):
+@pytest.mark.parametrize("failure", [Refused("bad grid", ""), OSError("read failed"), subprocess.TimeoutExpired("ffprobe", 1)])
+def test_final_check_blames_mid_scan_replacement_before_a_failed_scan(rendered, monkeypatch, project, failure):
     _, ve = rendered
+    stale = dict(ok=False, code="HARD_CHECK", error="Stale or missing render", fix="ve render --final")
     replaced = threading.Event()
     real_loudness = media.loudness
 
@@ -436,12 +438,12 @@ def test_final_check_blames_mid_scan_replacement_before_a_failed_scan(rendered, 
     def broken(*_):
         # A frame scan reading a file that changes under it can fail too.
         assert replaced.wait(20)
-        raise Refused("bad grid", "")
+        raise failure
 
     monkeypatch.setattr(media, "_cpus", lambda: 2)
     monkeypatch.setattr(media, "loudness", mutate)
     monkeypatch.setattr(cli, "grid", broken)
-    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+    assert ve("check", "--final", code=4) == stale
     # An input replaced during the scans is stale too, not invalid.
     monkeypatch.setattr(media, "loudness", real_loudness)
     ve("render", "--final", "--backend", "ffmpeg")
@@ -455,7 +457,7 @@ def test_final_check_blames_mid_scan_replacement_before_a_failed_scan(rendered, 
 
     replaced.clear()
     monkeypatch.setattr(media, "loudness", touch_source)
-    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+    assert ve("check", "--final", code=4) == stale
 
 
 def test_unlocked_tool_conflicts_on_concurrent_section_or_audio_edits(ve, root):

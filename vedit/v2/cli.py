@@ -11,6 +11,7 @@ from collections.abc import Callable
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
+from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from typing import cast
 from uuid import uuid4
 
@@ -713,7 +714,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             stale = HardCheck("Stale or missing render", "ve render --final")
             try:
                 lufs, peak = _measure_render(path, streams, t)
-            except (HardCheck, media.ToolFailed) as exc:
+            except (HardCheck, media.ToolFailed, OSError, TimeoutExpired) as exc:
                 # A scan of a file replaced under it can fail too. Name the replacement, not the scan.
                 if not unchanged():
                     raise stale from exc
