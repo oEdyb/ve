@@ -1,5 +1,8 @@
 import json
+import os
+import shutil
 import sys
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -245,3 +248,81 @@ def test_tighten_gap_words(tmp_path, monkeypatch, times, skips):
     ctx = ToolCtx(tmp_path, True, doc, compile_timeline(doc, words))
     result = tighten.run(ctx, {"target": "all", "gap": "1", "keep": "0"})
     assert [op.args for op in result.ops if op.name == "skip"] == skips
+
+
+def test_tighten_reuses_measurement_across_thresholds(tmp_path, monkeypatch):
+    path = tmp_path / "voice.wav"
+    _write_voice(path, 3277, pad=16000)
+    doc = ProjectDoc(
+        sources={"c0": SourceTrack("c0", "microphone", path.name, audio=True, fps_num=100, duration_s=3)},
+        cuts=(CutItem("k1", "c0", "0s", "3s"),),
+    )
+    ctx = ToolCtx(tmp_path, True, doc, compile_timeline(doc, {}))
+    calls = []
+    original_decode = media.decode_mono
+
+    def decode(source, rate):
+        calls.append(source)
+        return original_decode(source, rate)
+
+    monkeypatch.setattr(media, "decode_mono", decode)
+    params = {"target": "all", "threshold": "-30"}
+    original = tighten.run(ctx, params)
+    assert [op.name for op in original.ops] == ["edge", "edge"]
+    assert not tighten.run(ctx, dict(params, threshold="-10")).ops
+    assert calls == [path]
+
+    cached = next(tmp_path.glob(".ve/cache/speech-*"))
+    cached.write_bytes(bytes(cached.stat().st_size))
+    assert tighten.run(ctx, params) == original
+    assert calls == [path, path]
+
+    replacement = tmp_path / "replacement.wav"
+    _write_voice(replacement, 0, pad=16000)
+    os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+    replacement.replace(path)
+    assert not tighten.run(ctx, params).ops
+    assert calls == [path, path, path]
+
+
+def test_tighten_does_not_publish_measurement_when_source_changes(tmp_path, monkeypatch):
+    path = tmp_path / "voice.wav"
+    _write_voice(path, 0)
+
+    def decode(source, rate):
+        source.write_bytes(b"changed")
+        return np.ones(rate, np.float32)
+
+    monkeypatch.setattr(media, "decode_mono", decode)
+    assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
+    assert not list(tmp_path.glob(".ve/cache/speech-*"))
+
+
+def _write_voice(path, amplitude, pad=0):
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(np.pad(np.full(16000, amplitude, dtype="<i2"), pad).tobytes())
+
+
+def test_tighten_follows_disguised_playlist(tmp_path):
+    path = tmp_path / "list.wav"
+    path.write_text("ffconcat version 1.0\nfile audio.wav\n")
+    audio = tmp_path / "audio.wav"
+    _write_voice(audio, 0)
+    assert tighten.speech(path, -30, tmp_path) == []
+    _write_voice(audio, 10000)
+    assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
+    assert not list(tmp_path.glob(".ve/cache/speech-*"))
+
+
+def test_tighten_rechecks_decoder(tmp_path, monkeypatch):
+    path = tmp_path / "voice.wav"
+    _write_voice(path, 0)
+    assert tighten.speech(path, -30, tmp_path) == []
+    decoder = tmp_path / "ffmpeg"
+    # Same reported version, different executable and decoded samples.
+    decoder.write_text(f'#!/bin/sh\nexec {shutil.which("ffmpeg")} "$@"\n')
+    decoder.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(media, "decode_mono", lambda source, rate: np.ones(rate, np.float32))
+    assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
