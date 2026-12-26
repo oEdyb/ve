@@ -939,6 +939,10 @@ def _links(path: Path) -> list[os.stat_result]:
 
 def input_stamps(t: CompiledTimeline) -> Stamps:
     """Stamp every file a render reads. Unlike the modification time, the change time cannot be set back after a swap."""
+    return _stamp_paths(_input_paths(t))
+
+
+def _input_paths(t: CompiledTimeline) -> set[Path]:
     doc = t.doc
     paths = {play_cache.opened_media(doc.assets[name].path if name in doc.assets else name) for name in play_cache.asset_refs(doc)}
     paths.update(play_cache.opened_media(s.media) for s in doc.sources.values())
@@ -947,10 +951,11 @@ def input_stamps(t: CompiledTimeline) -> Stamps:
     if any(op.name == "zoom" and zoom_follow(op) == "cursor" for op, _, _ in t.pins):
         # ve reads these itself, under the name as written.
         paths.update(Path(s.path + ".cursor.json") for s in doc.sources.values())
-    stamps: Stamps = {}
-    for path in paths:
-        stamps[str(path)] = _input_stamp(path)
-    return stamps
+    return paths
+
+
+def _stamp_paths(paths: set[Path]) -> Stamps:
+    return {str(path): _input_stamp(path) for path in paths}
 
 
 def _input_stamp(path: Path) -> tuple[int, ...] | None:
@@ -1561,7 +1566,10 @@ def _chunks(
     encoder: str,
     inputs: Stamps | None = None,
 ) -> tuple[Path, int, int]:
-    inputs = inputs or input_stamps(t)
+    paths = None
+    if inputs is None:
+        paths = _input_paths(t)
+        inputs = _stamp_paths(paths)
     listing = folder / "list.txt"
     c = t.doc.canvas
     # Concat reads durations in microseconds. Round absolute boundaries once to avoid accumulating error.
@@ -1578,6 +1586,7 @@ def _chunks(
     stopped = threading.Event()
 
     def encode(cache: Cache, order: Iterable[int], *, first: bool) -> tuple[int, list[int]]:
+        nonlocal paths
         rendered = 0
         reused: list[str] = []
         deferred: list[int] = []
@@ -1608,7 +1617,10 @@ def _chunks(
                                 fresh = folder / f"chunk-{i}.mp4"
                                 _span(t, fresh, lo, hi, proxy, encoder, chunk=True, cursor=cursor)
                                 # Never file a picture under the key of an input it was not made from.
-                                if input_stamps(t) != inputs:
+                                # A caller's snapshot may omit paths. Discover them from the timeline.
+                                if paths is None:
+                                    paths = _input_paths(t)
+                                if _stamp_paths(paths) != inputs:
                                     raise Refused("An input changed while rendering", "Render again")
                                 path.parent.mkdir(exist_ok=True)
                                 fresh.replace(path)
@@ -1642,6 +1654,9 @@ def _chunks(
 
     # Overlap startup, decode and verification on cold GPU renders. Keep warm reuse in one transaction.
     if encoder.endswith("_nvenc") and len(keys) >= 4 and all(not cache.reusable(k, cache.chunk(k)) for k in keys[:2]):
+        # Resolve once before sharing with workers. Serial cache hits can skip discovery entirely.
+        if paths is None:
+            paths = _input_paths(t)
         results = media.parallel(worker, (0, 1))
         rendered = sum(count for count, _ in results)
         pending = sorted(i for _, deferred in results for i in deferred)

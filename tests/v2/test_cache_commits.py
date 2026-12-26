@@ -38,14 +38,14 @@ def chunks(tmp_path, timeline, monkeypatch):
 
     monkeypatch.setattr(renderer, "_span", span)
 
-    def run():
+    def run(inputs=None, encoder="libx264"):
         cache = Cache(tmp_path)
         commits = []
         cache.db.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
         folder = tmp_path / f"work{len(list(tmp_path.glob('work*')))}"
         folder.mkdir()
         try:
-            listing, rendered, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "libx264")
+            listing, rendered, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", encoder, inputs)
         finally:
             cache.db.close()
         names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
@@ -425,3 +425,53 @@ def test_parallel_chunks_refuse_changed_input_before_publication(tmp_path, timel
         assert not (tmp_path / "list.txt").exists()
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+def test_cold_chunks_discover_inputs_once(timeline, chunks, monkeypatch, supplied, encoder):
+    inputs = renderer.input_stamps(timeline) if supplied else None
+    scans = []
+    discover = renderer.play_cache.asset_refs
+
+    def counted(doc):
+        scans.append(doc)
+        return discover(doc)
+
+    monkeypatch.setattr(renderer.play_cache, "asset_refs", counted)
+    assert chunks(inputs, encoder)[0] == SHOTS
+    assert len(scans) == 1
+
+
+@pytest.mark.parametrize(
+    ("encoder", "change"),
+    [(encoder, change) for encoder in ("libx264", "h264_nvenc") for change in ("empty", "partial", "stale")] + [("libx264", "link")],
+)
+def test_chunk_checks_all_inputs_before_each_commit(tmp_path, timeline, chunks, monkeypatch, change, encoder):
+    target = tmp_path / "target"
+    target.touch()
+    link = tmp_path / "other.mp4"
+    link.symlink_to(target)
+    timeline.doc.sources["other"] = SourceTrack("other", "screen", str(link))
+    inputs = renderer.input_stamps(timeline)
+    if change == "empty":
+        inputs.clear()
+    elif change == "partial":
+        del inputs[str(link)]
+    elif change == "stale":
+        target.write_bytes(b"changed")
+    else:
+        span = renderer._span
+
+        def swap(*args, **kwargs):
+            span(*args, **kwargs)
+            if len(chunks.spans) == 2:
+                replacement = tmp_path / "replacement"
+                replacement.symlink_to(target)
+                replacement.replace(link)
+
+        monkeypatch.setattr(renderer, "_span", swap)
+
+    with pytest.raises(renderer.Refused, match="An input changed"):
+        chunks(inputs, encoder)
+    assert len(used(tmp_path)) == (1 if change == "link" else 0)
