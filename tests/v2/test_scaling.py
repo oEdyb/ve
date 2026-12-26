@@ -111,6 +111,12 @@ def adding_captions(n):
     return lambda: apply_batch(doc, ops)
 
 
+def adjusting_audio(n):
+    doc = make([30] * n)
+    ops = tuple(Op("audio-fx", (cut.id, "gain=-3dB")) for cut in doc.cuts)
+    return lambda: apply_batch(doc, ops)
+
+
 def promoting_captions(n):
     ops = tuple(Op("text", (f"f{i * 12}", "caption", "dur=0.4s")) for i in range(n))
     doc = replace(make([30 * n]), versions={"alt": VersionPatch(ops)})
@@ -148,6 +154,7 @@ def promoting(n):
         (promoting_captions, 7),
         (removing, 7),
         (adding_captions, 7),
+        (adjusting_audio, 7),
         (compiling, 7),
         (captioning, 7),
         (receipting, 7),
