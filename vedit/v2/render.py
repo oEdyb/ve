@@ -42,7 +42,7 @@ from .core.timeline import CompiledTimeline, Shot, active_layout, camera, segmen
 from .font_rules import caption_stamp
 from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
-from .probe import gpu_format, grid, probe
+from .probe import gpu_format, probe, video_grid
 from .tools.builtin.cursor_zoom import Point, samples
 
 Stamps = dict[str, tuple[int, ...] | None]
@@ -862,8 +862,8 @@ def _encode(
                 if "-hwaccel" in args and done.stderr.strip():
                     raise media.ToolFailed(done.stderr.decode(errors="replace")[-1200:])
                 if chunk:
-                    video = next(v for v in probe(tmp).streams if v.codec_type == "video")
-                    if grid(tmp, video) != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
+                    video, timing = video_grid(tmp)
+                    if timing != (stop - start, False) or Fraction(video.r_frame_rate) != Fraction(c.fps_num, c.fps_den):
                         raise media.ToolFailed("Invalid chunk frame grid")
             except media.ToolStopped:
                 raise
