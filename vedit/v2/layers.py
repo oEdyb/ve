@@ -235,13 +235,13 @@ def picture(
 ) -> tuple[str, int]:
     rate = f"{t.doc.canvas.fps_num}/{t.doc.canvas.fps_den}"
     label = "[video]"
-    ordered = sorted(
-        enumerate(t.pins),
-        key=lambda item: (0 if options(item[1][0].args).get("depth") == "behind" else 1, item[0]),
+    # Keep original indices for filter labels, but only sort layers drawn in this window.
+    visible = (
+        (i, op, lo, hi)
+        for i, (op, lo, hi) in enumerate(t.pins)
+        if hi > start and lo < stop and op.name in ("hook", "text", "place") and not screen_plate(op)
     )
-    for i, (op, lo, hi) in ordered:
-        if screen_plate(op) or op.name not in ("hook", "text", "place") or hi <= start or lo >= stop:
-            continue
+    for i, op, lo, hi in sorted(visible, key=lambda item: options(item[1].args).get("depth") != "behind"):
         enable = f"enable='between(n,{max(0, lo - start)},{hi - start - 1})'"
         opts = options(op.args)
         behind = opts.get("depth") == "behind"
