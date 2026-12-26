@@ -95,3 +95,13 @@ def test_audio_batch_with_two_existing_gains_replaces_only_the_first():
     assert result.tracks.audio_fx == (second, replace(gain, id="afx1"))
     assert changes == ["audio-fx"]
     assert result.counters == {"afx": 4}
+
+
+def test_audio_batch_preserves_unrelated_effect_with_no_arguments():
+    mute = Op("mute", (), "afx1")
+    doc = replace(DOC, tracks=Tracks(audio_fx=(mute,)), counters={"afx": 2})
+    duck = ops.parse_op("duck k1")
+    result, changes, recorded = ops.apply_batch(doc, (duck,) * 4)
+    assert result.tracks.audio_fx == (mute, replace(duck, id="afx2"))
+    assert changes == ["duck"]
+    assert recorded == (duck,) * 4

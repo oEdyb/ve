@@ -984,6 +984,10 @@ def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[Pr
     if len(ops) < 4 or any(FIELDS.get(op.name) != "audio_fx" for op in ops):
         return None
 
+    items = doc.tracks.audio_fx
+    if any(not item.args for item in items):
+        return None  # Ordered edits can skip unrelated malformed effects.
+
     targets: set[tuple[str, str]] = set()
     cuts: set[str] | None = None
     for op in ops:
@@ -1001,7 +1005,6 @@ def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[Pr
     # branches, so keep their positions and deduplicate only local arguments.
     lane: dict[int | tuple[str, str, str], Op] = {}
     mutes: set[tuple[str, ...]] = set()
-    items = doc.tracks.audio_fx
     for i, item in enumerate(items):
         if item.name == "mute" and item.id.startswith(namespace):
             mutes.add(item.args)
