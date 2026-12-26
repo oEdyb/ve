@@ -173,3 +173,59 @@ def test_finding_times_do_not_rescan_shots_and_pins(project, monkeypatch):
         return shots.scans, pins.scans
 
     assert times(1) == times(40)
+
+
+def test_event_polls_reuse_only_identical_project_bytes(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from types import SimpleNamespace
+
+    path = tmp_path / "ve.json"
+    first, edited = b'{"rev":3,"x":1}', b'{"rev":3,"x":2}'
+    path.write_bytes(first)
+    before = path.stat()
+    reads = []
+    loads = json.loads
+
+    def decode(raw):
+        reads.append(raw)
+        return loads(raw)
+
+    monkeypatch.setattr(play, "json", SimpleNamespace(loads=decode))
+    cache = play._StampCache()
+
+    def check(raw, rev):
+        assert play._stamp(tmp_path, cache) == (hashlib.sha256(raw).hexdigest()[:12], rev)
+
+    check(first, 3)
+    check(first, 3)
+    assert reads == [first]
+    path.write_bytes(edited)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    check(edited, 3)
+    path.unlink()
+    assert play._stamp(tmp_path, cache) == ("", -1)
+    os.mkfifo(path)
+    assert play._stamp(tmp_path, cache) == ("", -1)
+    path.unlink()
+    path.write_bytes(b"{")
+    check(b"{", -1)
+    check(b"{", -1)
+    path.write_bytes(first)
+    check(first, 3)
+    assert reads == [first, edited, b"{", first]
+
+
+def test_idle_event_stream_decodes_project_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    (tmp_path / "ve.json").write_bytes(b'{"rev":3}')
+    loads = Mock(wraps=json.loads)
+    monkeypatch.setattr(play, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    with play.StageServer(tmp_path, 0, None) as stage:
+        monkeypatch.setattr(stage.closing, "wait", Mock(side_effect=[False, False, True]))
+        handler = Mock(stage=stage, wfile=BytesIO())
+        play.Handler._events(handler)
+        assert handler.wfile.getvalue().count(b"event: rev") == 1
+        loads.assert_called_once_with(b'{"rev":3}')
