@@ -379,3 +379,72 @@ def test_music_bed_measures_quiet_webcam_without_loud_screen(ve, extra):
     assert result["voice_measured"]
     assert result["voice_lufs"] == pytest.approx(result["song_lufs"] - 20, abs=0.5)
     assert result["gain_db"] == pytest.approx(-46, abs=0.5)
+
+
+def test_music_bed_reuses_only_unchanged_voice(ve, monkeypatch):
+    init(ve, "0.5")
+    _write_voice(Path("song.wav"), 5000, pad=48000)
+    args = ("run", "music-bed", "from=k1", "to=k1", "file=song.wav", "--dry")
+    original = media.loudness
+    scans = []
+
+    def scan(path):
+        scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(media, "loudness", scan)
+    first = ve(*args)
+    assert first["voice_measured"]
+    assert ve(*args, "under=20")["gain_db"] == pytest.approx(first["gain_db"] + 6)
+    assert len(scans) == 1
+
+    artifact = next(Path(".ve/cache").glob("voice-lufs-*"))
+    # Still a valid measurement of the same size, with a different value.
+    raw = artifact.read_bytes()
+    damaged = raw.replace(str(first["voice_lufs"]).encode(), b"-12.3")
+    assert len(damaged) == len(raw) and damaged != raw
+    artifact.write_bytes(damaged)
+    assert ve(*args) == first
+    assert len(scans) == 2
+
+    ve("do", "audio-fx k1 gain=-6dB")
+    assert ve(*args)["voice_lufs"] == pytest.approx(first["voice_lufs"] - 6, abs=0.2)
+    assert len(scans) == 3
+
+
+def test_music_bed_does_not_save_unstable_voice(ve, monkeypatch):
+    init(ve, "0.5")
+    _write_voice(Path("song.wav"), 5000, pad=48000)
+    args = ("run", "music-bed", "from=k1", "to=k1", "file=song.wav", "--dry")
+    original = media.loudness
+
+    def replace_during_scan(path):
+        source = Path("a.mkv")
+        shutil.copy2(source, "replacement.mkv")
+        Path("replacement.mkv").replace(source)
+        return original(path)
+
+    monkeypatch.setattr(media, "loudness", replace_during_scan)
+    first = ve(*args)
+    assert first["voice_measured"]
+    assert not list(Path(".ve/cache").glob("voice-lufs-*"))
+    monkeypatch.setattr(media, "loudness", original)
+    assert ve(*args) == first
+    assert list(Path(".ve/cache").glob("voice-lufs-*"))
+
+
+def test_music_bed_hit_cannot_hide_hard_findings(ve, tmp_path):
+    from msgspec.structs import replace
+
+    from vedit.v2.core.schema import Finding, HardCheck
+    from vedit.v2.tools.builtin import music_bed
+
+    init(ve, "0.5")
+    _write_voice(Path("song.wav"), 5000, pad=48000)
+    params = {"from": "k1", "to": "k1", "file": "song.wav"}
+    doc = load(tmp_path)
+    timeline = compile_timeline(doc, {})
+    assert music_bed.run(ToolCtx(tmp_path, True, doc, timeline), params).data["voice_measured"]
+    problem = Finding("INVALID", "hard", "k1", "Invalid timeline", "Fix it")
+    with pytest.raises(HardCheck, match="hard findings"):
+        music_bed.run(ToolCtx(tmp_path, True, doc, replace(timeline, findings=(problem,))), params)
