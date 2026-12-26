@@ -10,7 +10,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from errno import ELOOP
+from errno import ELOOP, EMFILE, ENFILE
 from fractions import Fraction
 from functools import lru_cache, partial
 from importlib.metadata import version
@@ -356,12 +356,13 @@ def _seekable_pcm(path: Path, end: int, opened: BinaryIO | None = None) -> bool:
 class _PcmInputs(ExitStack):
     """Keep the recordings checked for direct seeks open through FFmpeg's last read."""
 
-    def __init__(self) -> None:
+    def __init__(self, enabled: bool) -> None:
         super().__init__()
+        self.enabled = enabled
         self.stamps: dict[int, tuple[int, ...]] = {}
 
     def pin(self, path: Path, end: int) -> Path | None:
-        if not _local_wav(path):
+        if not self.enabled or not _local_wav(path):
             return None
         try:
             with ExitStack() as pending:
@@ -672,6 +673,10 @@ def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int,
     return ",".join(chain) + "," if chain else ""
 
 
+class _PcmLimit(media.ToolFailed):
+    """The extra descriptors held for direct seeks may have exhausted the file limit."""
+
+
 class _DecodeFailed(media.ToolFailed):
     """A run that decoded on the GPU failed. The same run may still succeed on the CPU."""
 
@@ -697,7 +702,8 @@ def _span(
         except _DecodeFailed:
             # A GPU decode that fails, or yields a wrong frame grid, is done again on the CPU as before.
             pass
-    _encode(
+    encode = partial(
+        _encode,
         t,
         out,
         start,
@@ -710,6 +716,12 @@ def _span(
         decoder_threads=decoder_threads,
         cursor=cursor,
     )
+    try:
+        encode()
+    except _PcmLimit:
+        # The first graph contains /dev/fd inputs and shortened trims. Rebuild
+        # from the original sources once, after releasing all held descriptors.
+        encode(seek_pcm=False)
 
 
 def _encode(
@@ -726,6 +738,7 @@ def _encode(
     decoder_threads: int = 0,
     nvdec: bool = False,
     cursor: _CursorFocus | None = None,
+    seek_pcm: bool = True,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -762,7 +775,7 @@ def _encode(
     scratch = root / ".ve/cache" if root else None
     if scratch:
         scratch.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=scratch) as folder, _PcmInputs() as pcm:
+    with TemporaryDirectory(dir=scratch) as folder, _PcmInputs(seek_pcm) as pcm:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
             samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None)
@@ -831,6 +844,14 @@ def _encode(
                     raise _DecodeFailed(str(e)) from e
                 raise
             tmp.replace(out)
+        except media.ToolStopped:
+            raise
+        except (OSError, media.ToolFailed) as exc:
+            exhausted = exc.errno in (EMFILE, ENFILE) if isinstance(exc, OSError) else "Too many open files" in str(exc)
+            if pcm.stamps and exhausted:
+                pcm.verify()
+                raise _PcmLimit(str(exc)) from exc
+            raise
         finally:
             if cache:
                 cache.db.close()

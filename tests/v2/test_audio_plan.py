@@ -1,6 +1,8 @@
 import os
 import struct
+import sys
 import wave
+from errno import EMFILE
 from subprocess import TimeoutExpired
 from types import SimpleNamespace
 
@@ -441,3 +443,63 @@ def test_pcm_seek_rejects_in_place_changes_and_closes_input(doc, tmp_path, monke
     for fd in descriptors:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_direct_seeks_do_not_exhaust_the_open_file_limit(tmp_path):
+    # Lower only the child process's soft limit. Sixteen inputs fit when FFmpeg
+    # opens them directly but not when it also inherits sixteen descriptors.
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=6:seed=9:a=0.01", tmp_path / "take.wav"])
+    script = """
+import resource
+from pathlib import Path
+from vedit.v2 import render as renderer
+from vedit.v2.core.schema import CutItem, ProjectDoc, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+from vedit.v2.inspect import audio_slice
+
+screen = SourceTrack("s", "screen", "screen", duration_s=6, group="a")
+tracks = {f"a{i}": SourceTrack(f"a{i}", "audio", "take.wav", duration_s=6, group="a", audio=True) for i in range(16)}
+doc = ProjectDoc(sources={"s": screen, **tracks}, cuts=(CutItem("k1", "s", "0s", "6s"),))
+t = compile_timeline(doc, {})
+resource.setrlimit(resource.RLIMIT_NOFILE, (32, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+preview = audio_slice(t, 4.125, 5.25, Path("preview"))
+renderer._seekable_pcm = lambda *_: False
+reference = audio_slice(t, 4.125, 5.25, Path("reference"))
+assert preview.read_bytes() == reference.read_bytes()
+"""
+    media.run([sys.executable, "-c", script], cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "error, retry",
+    [
+        (OSError(EMFILE, "Too many open files"), True),
+        (media.ToolFailed("Too many open files"), True),
+        (media.ToolStopped("Too many open files"), False),
+        (media.ToolFailed("Bad recording"), False),
+    ],
+)
+def test_only_descriptor_failure_rebuilds_mix_once_without_pins(doc, tmp_path, monkeypatch, error, retry):
+    from vedit.v2.inspect import audio_slice
+
+    path = tmp_path / "take.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=6", path])
+    source = replace(doc.sources["sys"], path=str(path))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    run = media.run
+    attempts = []
+
+    def fail(args, **kwargs):
+        if args[0] != "ffmpeg":
+            return run(args, **kwargs)
+        attempts.append(kwargs["pass_fds"])
+        args[-1].write_bytes(b"partial")
+        if len(attempts) == 1:
+            raise error
+        raise media.ToolFailed("Broken input")
+
+    monkeypatch.setattr(media, "run", fail)
+    with pytest.raises(media.ToolFailed if retry else type(error), match="Broken input" if retry else str(error)):
+        audio_slice(t, 3.125, 5, tmp_path / "preview")
+    assert attempts[0] and attempts[1:] == ([()] if retry else [])
+    assert not list((tmp_path / "preview").iterdir())
