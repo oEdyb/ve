@@ -1,5 +1,6 @@
 import http.client
 import json
+import time
 from io import BytesIO
 from pathlib import Path
 
@@ -146,28 +147,74 @@ def test_events_push_rev(server, project: Path):
     conn.close()
 
 
+def _events(srv, timeout: float = 10.0):
+    """Yield each event's lines. Fails on a closed stream, and once `timeout` seconds pass without a real event."""
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=timeout)
+    try:
+        conn.request("GET", "/events")
+        res = conn.getresponse()
+        deadline = time.monotonic() + timeout
+        while True:
+            lines = []
+            while (raw := res.fp.readline()) not in (b"\n", b"\r\n"):
+                assert raw, "event stream closed"
+                if not raw.startswith(b":"):
+                    lines.append(raw.decode().rstrip("\n"))
+            if lines:
+                yield lines
+                deadline = time.monotonic() + timeout
+            assert time.monotonic() < deadline, "no event before the deadline"
+    finally:
+        conn.close()
+
+
+def _rev(stream) -> dict:
+    """The next rev event. Comments and decoded curves have their own events."""
+    while (lines := next(stream))[0] != "event: rev":
+        pass
+    return json.loads(lines[1].removeprefix("data: "))
+
+
+def _replace(path: Path) -> None:
+    """A new file under the same name. The project file itself does not change."""
+    (path.parent / "incoming").write_bytes(path.read_bytes() + b"\0")
+    (path.parent / "incoming").replace(path)
+
+
 def test_events_announce_a_replaced_source(server, project: Path):
-    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
-    conn.request("GET", "/events")
-    res = conn.getresponse()
+    stream = _events(server)
+    try:
+        hello = _rev(stream)
+        _replace(project / "a.mp4")
+        replaced = _rev(stream)
+        assert replaced["fp"] == hello["fp"] and replaced["sources"] != hello["sources"]
+    finally:
+        stream.close()
 
-    def event():
-        lines = []
-        while (line := res.fp.readline().decode().rstrip("\n")) != "":
-            if not line.startswith(":"):
-                lines.append(line)
-        return lines
 
-    hello = json.loads(event()[1].removeprefix("data: "))
-    # A new file under the same name. The project file itself does not change.
-    (project / "b.mp4").write_bytes((project / "a.mp4").read_bytes() + b"\0")
-    (project / "b.mp4").replace(project / "a.mp4")
-    while not (lines := event()):
-        pass  # keepalive
-    assert lines[0] == "event: rev"
-    replaced = json.loads(lines[1].removeprefix("data: "))
-    assert replaced["fp"] == hello["fp"] and replaced["sources"] != hello["sources"]
-    conn.close()
+def test_live_state_carries_the_announced_source_stamp(server, project: Path):
+    state = json.loads(request(server, "GET", "/api/state")[2])
+    stream = _events(server)
+    try:
+        hello = _rev(stream)
+        assert state["sources"] == hello["sources"]
+        _replace(project / "a.mp4")
+        assert _rev(stream)["sources"] != state["sources"]
+        assert json.loads(request(server, "GET", "/api/state")[2])["sources"] != state["sources"]
+    finally:
+        stream.close()
+    assert "sources" not in json.loads(request(server, "GET", "/api/state?rev=1")[2])
+
+
+def test_source_list_is_read_again_after_a_failed_read(project: Path):
+    sources = play._Sources(project)
+    fp = play._stamp(project)[0]
+    (project / "ve.json").rename(project / "away.json")  # for example mid-save on a slow disk
+    before = sources.stamp(fp)
+    (project / "away.json").rename(project / "ve.json")
+    after = sources.stamp(fp)
+    _replace(project / "a.mp4")
+    assert after != before and sources.stamp(fp) != after
 
 
 def test_finding_times_do_not_rescan_shots_and_pins(project, monkeypatch):

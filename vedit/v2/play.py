@@ -34,7 +34,7 @@ from .layers import matte_for
 from .render import auto_klippt, render
 from .signals import CurveWorker, analyze_timeline
 from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
-from .store import HistoryCache, history, load, read_project_bytes
+from .store import HistoryCache, decode_project, history, load, read_project_bytes
 
 PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
@@ -150,9 +150,16 @@ def _finding_time(t: CompiledTimeline, at: str, words: Words, pin_starts: dict[s
         return None
 
 
-def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curves: CurveWorker | None = None) -> dict[str, object]:
-    """Describe the stage. With `curves`, never wait for decoding: `signals_pending` marks signals still on the way."""
+def stage_state(
+    root: Path, alt: str | None = None, rev: int | None = None, curves: CurveWorker | None = None, sources: "_Sources | None" = None
+) -> dict[str, object]:
+    """Describe the stage. With `curves`, never wait for decoding: `signals_pending` marks signals still on the way.
+
+    The live edit also stamps the files its previews read, before reading anything else: a file replaced meanwhile
+    then differs from the next stamp the event stream announces.
+    """
     root = root.resolve()
+    files = (sources or _Sources(root)).stamp(_stamp(root)[0]) if rev is None else None
     snap = load_snapshot(root, alt, rev)
     stored = snap.doc
     t, words = _compile(root, snap, check=rev is not None)
@@ -222,6 +229,7 @@ def stage_state(root: Path, alt: str | None = None, rev: int | None = None, curv
         video_ready=ready,
         video_url=f"/media/preview.mp4?{query}" if ready else None,
         storyboard_url=f"/media/storyboard.jpg?{query}",
+        **({} if files is None else {"sources": files}),
     )
 
 
@@ -299,31 +307,40 @@ def _stamp(root: Path, cache: _StampCache | None = None) -> tuple[str, int]:
 
 
 class _Sources:
-    """Files the previews read. Replacing one leaves ve.json as it was, so its stamp alone would not announce it."""
+    """Files the previews read. Replacing one leaves ve.json as it was, so its stamp alone would not announce it.
+
+    Shared by the state and the event streams of one server, so a page can tell whether its state saw the same files.
+    """
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.fp: str | None = None
-        self.paths: frozenset[str] = frozenset()
+        self.known: tuple[str, frozenset[str]] | None = None  # replaced as a unit, never mutated
 
     def stamp(self, fp: str) -> str:
-        if fp != self.fp:
-            self.fp, self.paths = fp, _media_paths(self.root)
-        return hashlib.sha256(msgspec.json.encode(play_cache.media_stamps(self.root, self.paths))).hexdigest()[:12]
+        known = self.known
+        found = None if known is not None and known[0] == fp else _media_paths(self.root)
+        # Remember only a list read from these exact bytes. A failed or newer read is tried again next time.
+        if found is not None and found[0] == fp:
+            self.known = found
+        paths = (found or known or ("", frozenset[str]()))[1]
+        return hashlib.sha256(msgspec.json.encode(play_cache.media_stamps(self.root, paths))).hexdigest()[:12]
 
 
-def _media_paths(root: Path) -> frozenset[str]:
+def _media_paths(root: Path) -> tuple[str, frozenset[str]] | None:
+    """The fingerprint of the ve.json read and the files every branch of it reads, or None if it cannot be read now."""
+    path = root / "ve.json"
     try:
-        doc = load(root)
+        raw = read_project_bytes(path)
+        doc = decode_project(raw, path, None)
     except (OSError, Refused):
-        return frozenset()
+        return None
     paths: set[str] = set()
     for alt in (None, *doc.versions):
         try:
             paths |= play_cache.media_paths(versioned(doc, alt))
         except Exception:  # noqa: BLE001, S112 - a branch that cannot be built has no preview to refresh
             continue
-    return frozenset(paths)
+    return hashlib.sha256(raw).hexdigest()[:12], frozenset(paths)
 
 
 class StageServer(ThreadingHTTPServer):
@@ -337,6 +354,7 @@ class StageServer(ThreadingHTTPServer):
         self.root = root.resolve()
         self.alt = alt
         self.stamp_cache = _StampCache()
+        self.sources = _Sources(self.root)
         self.history_cache = HistoryCache()
         self.closing = threading.Event()
         self.curves = CurveWorker(self.root, self.closing)
@@ -534,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(history(self.stage.root, limit, before, by, query.get("alt", [None])[0], cache=self.stage.history_cache))
 
     def _state(self) -> None:
-        self._json(stage_state(self.stage.root, *self._selection(), self.stage.curves))
+        self._json(stage_state(self.stage.root, *self._selection(), self.stage.curves, self.stage.sources))
 
     def _diff(self) -> None:
         root = self.stage.root
@@ -631,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
         generation = comments.book_generation(root)
         decoded = curves.generation
         last = _stamp(root, self.stage.stamp_cache)
-        sources = _Sources(root)
+        sources = self.stage.sources
         files = sources.stamp(last[0])
         checked = time.monotonic()
         hello = dict(rev=last[1], fp=last[0], sources=files, comments_generation=generation, signals_generation=decoded)
