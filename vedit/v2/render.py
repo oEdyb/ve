@@ -1292,8 +1292,13 @@ def _delivery_digest(path: Path) -> DeliveryIdentity:
 
 
 def _copy_delivery_input(src: Path, dst: Path) -> str:
+    with dst.open("xb") as target:
+        return _write_delivery_input(src, target)
+
+
+def _write_delivery_input(src: Path, target: BinaryIO) -> str:
     digest = hashlib.sha256()
-    with _delivery_file(src) as (stream, _), dst.open("xb") as target:
+    with _delivery_file(src) as (stream, _):
         while block := stream.read(1 << 20):
             if target.write(block) != len(block):
                 raise OSError("Short write copying a mux input")
@@ -1405,8 +1410,8 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
 
 
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
-    tmp = out.with_name(f"{uuid4()}{out.suffix}")
-    try:
+    with TemporaryDirectory(dir=out.parent) as staging:
+        tmp = Path(staging) / f"output{out.suffix}"
         inputs: DeliveryInputs = {}
         key = None
         if cache and out.suffix.lower() == ".mp4":
@@ -1415,19 +1420,23 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 key = _delivery_key(t, audio, tools, manifest, chunks, inputs)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
-            hit = False
+            verified_stamp = None
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
             with suppress(OSError, sqlite3.Error, Refused):
                 if cache.reusable(key, path):
                     with _delivery_file(path) as (source, _), tmp.open("x+b") as target:
                         shutil.copyfileobj(source, target, 1 << 20)
                         target.seek(0)
+                        stamp = _delivery_stamp(os.fstat(target.fileno()))
                         kind = f"delivery:{hashlib.file_digest(target, 'sha256').hexdigest()}"
                     if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
-                        hit = True
+                        verified_stamp = stamp
                         cache.touch([key])
-            if hit:
+            if verified_stamp is not None:
                 _delivery_stable(inputs)
+                # The name published by replace must still point to the descriptor we verified.
+                if _delivery_stamp(tmp.lstat()) != verified_stamp:
+                    raise Refused("The temporary export changed while rendering", "Render again")
                 tmp.replace(out)
                 return
             tmp.unlink(missing_ok=True)
@@ -1455,13 +1464,16 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 _join(tmp, folder / listing.name, folder / audio.name, timescale)
         elif path and key and cache:
             with suppress(OSError, sqlite3.Error):
-                entry = listing.parent / "delivery.mp4"
+                entry = listing.parent / f"delivery-{uuid4()}.mp4"
                 path.parent.mkdir(exist_ok=True)
-                kind = f"delivery:{_copy_delivery_input(tmp, entry)}"
-                _publish_delivery(cache, key, kind, entry, path)
+                target = entry.open("xb")
+                try:
+                    with target:
+                        kind = f"delivery:{_write_delivery_input(tmp, target)}"
+                    _publish_delivery(cache, key, kind, entry, path)
+                finally:
+                    entry.unlink(missing_ok=True)
         tmp.replace(out)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 # Seconds a render waits for a chunk another process encodes, plus twice the piece's length.

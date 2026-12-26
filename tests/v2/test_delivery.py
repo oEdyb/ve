@@ -526,3 +526,58 @@ def test_cache_hit_checks_written_bytes_before_publication(delivery, monkeypatch
     export()
     assert len(calls) == 2
     assert out.read_bytes() == b"finished"
+
+
+def test_cache_hit_never_publishes_a_swapped_copy(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    export()
+    out.write_bytes(b"previous")
+    copy = renderer.shutil.copyfileobj
+
+    def swap(source, target, length):
+        copy(source, target, length)
+        replacement = out.parent / "replacement.mp4"
+        replacement.write_bytes(b"unverified")
+        replacement.replace(target.name)
+
+    monkeypatch.setattr(renderer.shutil, "copyfileobj", swap)
+    with pytest.raises(renderer.Refused, match="changed"):
+        export()
+    assert out.read_bytes() == b"previous"
+
+
+def test_output_name_collision_preserves_unowned_file(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    export()
+    monkeypatch.setattr(renderer, "uuid4", lambda: "collision")
+    unrelated = out.parent / "collision.mp4"
+    unrelated.write_bytes(b"keep")
+    export()
+    assert unrelated.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
+
+
+def test_failed_cache_publication_cleans_staging_and_can_retry(delivery, monkeypatch):
+    _, export, out, calls = delivery
+
+    def fail(*args):
+        raise OSError("directory busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_publish_delivery", fail)
+        export()
+    assert out.read_bytes() == b"finished"
+    assert not list(out.parent.glob("delivery*.mp4"))
+    export()
+    export()
+    assert len(calls) == 2
+
+
+def test_cache_staging_collision_preserves_unowned_file(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    monkeypatch.setattr(renderer, "uuid4", lambda: "collision")
+    unrelated = out.parent / "delivery-collision.mp4"
+    unrelated.write_bytes(b"keep")
+    export()
+    assert unrelated.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
