@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache, saved_identity
+from .cache import Cache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -970,7 +970,7 @@ def _saved_file(name: str) -> tuple[object, ...]:
 
     A recorded digest cannot stand in for the path. Normalized proxies inherit the original's digest.
     """
-    return saved_identity(play_cache.opened_media(name))
+    return media.saved_identity(play_cache.opened_media(name))
 
 
 PIECE_S = 30

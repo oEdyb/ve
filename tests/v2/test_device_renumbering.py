@@ -245,3 +245,32 @@ def test_caption_key_follows_retargeted_font_link(tmp_path, stats, monkeypatch, 
         assert _key(doc) != before
     finally:
         restart()
+
+
+@pytest.mark.parametrize("kind", ["grid", "source", "font"])
+def test_non_utf8_symlink_target_is_safe_to_persist(tmp_path, monkeypatch, kind):
+    target = tmp_path / os.fsdecode(b"media-\xff")
+    target.write_bytes(b"content")
+    link = tmp_path / "linked"
+    link.symlink_to(target)
+    if kind == "grid":
+        cache = Cache(tmp_path)
+        try:
+            assert cache.frame_grid(link, "60", lambda: 15360) == 15360
+            assert cache.frame_grid(link, "60", lambda: pytest.fail("measured again")) == 15360
+        finally:
+            cache.db.close()
+    elif kind == "source":
+        assert _key(_doc(tmp_path, "linked"))
+    else:
+        from vedit.v2.play_cache import render_key
+
+        monkeypatch.setattr(font_rules, "_inventory", lambda: None)
+        monkeypatch.setattr(font_rules, "font_path", lambda text: str(link))
+        doc = replace(_doc(tmp_path), tracks=Tracks(texts=(parse_op("text 0s example dur=1s"),)))
+        font_rules._faces.cache_clear()
+        try:
+            assert render_key(doc, root=tmp_path)
+            assert _key(doc)
+        finally:
+            font_rules._faces.cache_clear()

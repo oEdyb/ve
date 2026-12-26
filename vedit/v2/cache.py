@@ -1,4 +1,3 @@
-import errno
 import fcntl
 import sqlite3
 import time
@@ -25,15 +24,6 @@ def saved_stamp(stamp: tuple[int, ...]) -> tuple[int, ...]:
 def persistent_stamp(path: Path) -> tuple[int, ...]:
     """File identity for saved receipts and caches across reboots."""
     return saved_stamp(file_stamp(path))
-
-
-def saved_identity(path: Path) -> tuple[object, ...]:
-    """Where a file resolves and its persistent stamp. Tells files apart when no digest names their content."""
-    try:
-        resolved = path.resolve(strict=True)
-    except RuntimeError as error:  # Python 3.11 reports a symlink loop this way.
-        raise OSError(errno.ELOOP, "Symlink loop", str(path)) from error
-    return str(resolved), *persistent_stamp(resolved)
 
 
 def _artifact_kind(kind: str, stat: stat_result) -> str:
@@ -101,7 +91,7 @@ class Cache:
 
         def identity() -> tuple[object, ...] | None:
             try:
-                where, size, mtime, ino, ctime = saved_identity(path)
+                where, size, mtime, ino, ctime = media.saved_identity(path)
             except OSError:
                 return None
             # A reboot can renumber st_dev, so the dev column holds the resolved path instead.

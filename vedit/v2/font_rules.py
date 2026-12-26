@@ -8,7 +8,6 @@ from pathlib import Path
 
 from vedit import media
 
-from .cache import saved_identity
 from .core.ops import text_content
 from .core.schema import Op, Refused
 
@@ -96,7 +95,7 @@ def _inventory() -> str | None:
         for key in ("FC_LANG", "LC_ALL", "LC_CTYPE", "LANG"):
             digest.update(os.fsencode(os.getenv(key, "")) + b"\0")
         for path in dict.fromkeys(listing.splitlines()):
-            digest.update(str(saved_identity(Path(os.fsdecode(path)))).encode())
+            digest.update(str(media.saved_identity(Path(os.fsdecode(path)))).encode())
         return digest.hexdigest()
     except media.ToolStopped:
         raise
@@ -125,7 +124,7 @@ def caption_stamp(captions: tuple[Op, ...], single: Op | None = None) -> tuple[o
         files: list[tuple[object, ...]] = []
         for path in dict.fromkeys(paths):
             try:
-                identity = saved_identity(Path(path))
+                identity = media.saved_identity(Path(path))
             except OSError:
                 files.append((path, None))
                 continue
