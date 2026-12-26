@@ -34,7 +34,7 @@ from .layers import matte_for
 from .render import auto_klippt, render
 from .signals import CurveWorker, analyze_timeline
 from .snapshot import Snapshot, StageError, absolute_sources, checked_key, comment_snapshot, load_snapshot
-from .store import HistoryCache, history, load
+from .store import HistoryCache, history, load, read_project_bytes
 
 PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
@@ -273,8 +273,8 @@ def ensure_storyboard(root: Path, alt: str | None = None, rev: int | None = None
 def _stamp(root: Path) -> tuple[str, int]:
     path = root / "ve.json"
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+        raw = read_project_bytes(path)
+    except (FileNotFoundError, Refused):
         return "", -1
     fp = hashlib.sha256(raw).hexdigest()[:12]
     try:
