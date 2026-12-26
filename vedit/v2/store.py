@@ -150,6 +150,7 @@ def history(
     alt: str | None = None,
     *,
     cache: HistoryCache | None = None,
+    head: _Header | None = None,
 ) -> dict[str, object]:
     folder = root / ".ve/history"
     if by is not None or alt is not None:
@@ -157,7 +158,7 @@ def history(
     directory = _directory_stamp(folder) if cache else None
     if directory is None:
         cache = None
-    head = head_header(root)
+    head = head or head_header(root)
     limit = max(1, min(200, limit))
     saved = cache.entries if cache else {}
     fresh: dict[tuple[int, ...], dict[str, object] | None] = {}
