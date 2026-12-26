@@ -270,18 +270,31 @@ def ensure_storyboard(root: Path, alt: str | None = None, rev: int | None = None
     return _ensure(root, load_snapshot(root, alt, rev), storyboard=True)[0]
 
 
-def _stamp(root: Path) -> tuple[str, int]:
+class _StampCache:
+    """One immutable entry shared by event streams on this server."""
+
+    entry: tuple[bytes, tuple[str, int]] | None = None
+
+
+def _stamp(root: Path, cache: _StampCache | None = None) -> tuple[str, int]:
     path = root / "ve.json"
     try:
         raw = read_project_bytes(path)
     except (FileNotFoundError, Refused):
         return "", -1
+    # Always reopen and compare the actual bytes, even after same-revision restores.
+    previous = cache.entry if cache else None
+    if previous is not None and previous[0] == raw:
+        return previous[1]
     fp = hashlib.sha256(raw).hexdigest()[:12]
     try:
         rev = int(json.loads(raw).get("rev", -1))
     except (ValueError, AttributeError):
         rev = -1
-    return fp, rev
+    stamp = fp, rev
+    if cache is not None:
+        cache.entry = (raw, stamp) if len(raw) <= 8 * 1024 * 1024 else None
+    return stamp
 
 
 class StageServer(ThreadingHTTPServer):
@@ -294,6 +307,7 @@ class StageServer(ThreadingHTTPServer):
     def __init__(self, root: Path, port: int, alt: str | None) -> None:
         self.root = root.resolve()
         self.alt = alt
+        self.stamp_cache = _StampCache()
         self.history_cache = HistoryCache()
         self.closing = threading.Event()
         self.curves = CurveWorker(self.root, self.closing)
@@ -587,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
         root, closing, curves = self.stage.root, self.stage.closing, self.stage.curves
         generation = comments.book_generation(root)
         decoded = curves.generation
-        last = _stamp(root)
+        last = _stamp(root, self.stage.stamp_cache)
         hello = dict(rev=last[1], fp=last[0], comments_generation=generation, signals_generation=decoded)
         self.wfile.write(f"event: rev\ndata: {json.dumps(hello)}\n\n".encode())
         self.wfile.flush()
@@ -604,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(f"event: signals\ndata: {json.dumps({'generation': decoded})}\n\n".encode())
                 self.wfile.flush()
                 quiet = time.monotonic()
-            now = _stamp(root)
+            now = _stamp(root, self.stage.stamp_cache)
             if now != last:
                 last = now
                 self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': now[1], 'fp': now[0]})}\n\n".encode())
