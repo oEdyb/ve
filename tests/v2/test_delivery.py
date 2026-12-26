@@ -1,5 +1,6 @@
 """Reusing a completed mux must give the same bytes as a fresh export."""
 
+import os
 import sqlite3
 
 import pytest
@@ -67,7 +68,7 @@ def test_delivery_key_tracks_linked_bytes_and_timing(tmp_path):
     audio.write_bytes(b"two")
 
     def key():
-        return renderer._delivery_key(timeline, listing, audio, b"build", {})
+        return renderer._delivery_key(timeline, audio, b"build", *renderer._delivery_inputs(listing, audio))
 
     original = key()
     assert original
@@ -88,6 +89,9 @@ def delivery(tmp_path, monkeypatch):
     timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
     out = tmp_path / "out.mp4"
     calls = []
+    (tmp_path / "list.txt").write_text("file a.mp4\nduration 0.500000\n")
+    (tmp_path / "a.mp4").write_bytes(b"one")
+    (tmp_path / "audio.m4a").write_bytes(b"audio")
 
     def mux(args, **kwargs):
         calls.append(args)
@@ -165,7 +169,11 @@ def test_registration_failure_preserves_replacement(delivery, monkeypatch):
     assert (cache.root / "delivery/test.mp4").read_bytes() == b"other writer"
 
 
-def test_rewrite_during_mux_cannot_poison_later_exports(tmp_path, monkeypatch):
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("restore", [False, True])
+def test_rewrite_during_mux_cannot_poison_current_or_later_exports(tmp_path, monkeypatch, large, restore):
+    if large:
+        monkeypatch.setattr(renderer, "DELIVERY_LIMIT", 1)
     timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
     listing, chunk, audio, out = (tmp_path / name for name in ("list.txt", "a.mp4", "audio.m4a", "out.mp4"))
     listing.write_text("file a.mp4\nduration 0.500000\n")
@@ -174,18 +182,34 @@ def test_rewrite_during_mux_cannot_poison_later_exports(tmp_path, monkeypatch):
     shared = tmp_path / "shared.mp4"
     shared.hardlink_to(chunk)
 
+    original = chunk.stat()
+    out.write_bytes(b"previous")
+    changed = False
+
     def mux(args, **kwargs):
-        # A writer changes the shared inode after hashing, then restores it before FFmpeg exits.
-        if not out.exists():
+        nonlocal changed
+        # The supplied listing tells FFmpeg which clip to read. Try to hide even the mtime change.
+        clip = args[args.index("-i") + 1].parent / "a.mp4"
+        if not changed:
             shared.write_bytes(b"two")
-        args[-1].write_bytes(chunk.read_bytes())
-        shared.write_bytes(b"one")
+        args[-1].write_bytes(clip.read_bytes())
+        if not changed:
+            if restore:
+                shared.write_bytes(b"one")
+            os.utime(shared, ns=(original.st_atime_ns, original.st_mtime_ns))
+            changed = True
 
     monkeypatch.setattr(media, "run", mux)
     cache = renderer.Cache(tmp_path)
     try:
-        renderer._mux(timeline, out, listing, audio, cache, b"build")
-        assert out.read_bytes() == b"two"
+        if restore:
+            renderer._mux(timeline, out, listing, audio, cache, b"build")
+            assert out.read_bytes() == b"one"
+        else:
+            with pytest.raises(renderer.Refused, match="changed"):
+                renderer._mux(timeline, out, listing, audio, cache, b"build")
+            assert out.read_bytes() == b"previous"
+            shared.write_bytes(b"one")
         renderer._mux(timeline, out, listing, audio, cache, b"build")
         assert out.read_bytes() == b"one"
     finally:
@@ -193,7 +217,7 @@ def test_rewrite_during_mux_cannot_poison_later_exports(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("change", ["rewrite", "gc"])
+@pytest.mark.parametrize("change", ["rewrite", "gc", "link"])
 def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, change):
     timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
     listing, chunk, audio, out = (tmp_path / name for name in ("list.txt", "a.mp4", "audio.m4a", "out.mp4"))
@@ -219,15 +243,17 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
 
         def change_after_read(path):
             result = digest(path)
-            if path == chunk and shared.exists():
-                if change == "gc":
+            if path == chunk and shared.exists() and not (tmp_path / "extra.mp4").exists():
+                if change == "link":
+                    (tmp_path / "extra.mp4").hardlink_to(shared)
+                elif change == "gc":
                     shared.unlink()
                 else:
                     shared.write_bytes(b"two")
             return result
 
         monkeypatch.setattr(media, "sha256", change_after_read)
-        if change == "gc":
+        if change in ("gc", "link"):
             export()
             assert out.read_bytes() == b"one"
         else:

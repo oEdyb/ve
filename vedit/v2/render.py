@@ -1244,25 +1244,31 @@ def _soundtrack(
     return encoded
 
 
-# Opening many short clips dominates concat. For large clips reading and copying the bytes can cost more than remuxing.
+# Only retain small exports. All final MP4s need input digests to distinguish rewrites from cache cleanup.
 DELIVERY_LIMIT = 128 << 20
 
 
 DeliveryInputs = dict[Path, tuple[tuple[int, ...], str]]
 
 
-def _delivery_key(t: CompiledTimeline, listing: Path, audio: Path, tools: bytes, inputs: DeliveryInputs) -> str | None:
+def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], DeliveryInputs]:
     listing_stamp = play_cache.file_stamp(listing)
     manifest = listing.read_bytes()
     chunks = [listing.parent / line[5:].decode() for line in manifest.splitlines() if line.startswith(b"file ")]
     stamps = {path: play_cache.file_stamp(path) for path in (audio, *chunks)}
-    size = stamps[audio][0] + sum(stamps[path][0] for path in chunks)
-    if size > min(DELIVERY_LIMIT, len(chunks) * 512 * 1024):
-        return None
     # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
-    inputs[listing] = listing_stamp, hashlib.sha256(manifest).hexdigest()
+    inputs: DeliveryInputs = {listing: (listing_stamp, hashlib.sha256(manifest).hexdigest())}
     for path, stamp in stamps.items():
         inputs[path] = stamp, media.sha256(path)
+    return manifest, chunks, inputs
+
+
+def _delivery_key(
+    t: CompiledTimeline, audio: Path, tools: bytes, manifest: bytes, chunks: list[Path], inputs: DeliveryInputs
+) -> str | None:
+    size = sum(stamp[0] for stamp, _ in inputs.values()) - len(manifest)
+    if size > min(DELIVERY_LIMIT, len(chunks) * 512 * 1024):
+        return None
     payload = (
         "delivery",
         CODE,
@@ -1308,14 +1314,50 @@ def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path
         os.close(directory)
 
 
+def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            listing,
+            "-i",
+            audio,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "copy",
+            "-video_track_timescale",
+            str(timescale),
+            "-c:a",
+            "copy",
+            # With copy this only sets the nominal rate in the header, as encoding here did.
+            *AAC_RATE,
+            "-movflags",
+            "+faststart",
+            tmp,
+        ],
+        timeout=7200,
+        nice=True,
+    )
+
+
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     try:
         inputs: DeliveryInputs = {}
         key = None
-        if cache and out.suffix == ".mp4":
+        if cache and out.suffix.lower() == ".mp4":
+            manifest, chunks, inputs = _delivery_inputs(listing, audio)
             with suppress(OSError):
-                key = _delivery_key(t, listing, audio, tools, inputs)
+                key = _delivery_key(t, audio, tools, manifest, chunks, inputs)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
             hit = False
@@ -1332,49 +1374,27 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 tmp.replace(out)
                 return
             tmp.unlink(missing_ok=True)
-        media.run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                listing,
-                "-i",
-                audio,
-                "-map",
-                "0:v",
-                "-map",
-                "1:a",
-                "-c:v",
-                "copy",
-                "-video_track_timescale",
-                str(t.doc.canvas.fps_num),
-                "-c:a",
-                "copy",
-                # With copy this only sets the nominal rate in the header, as encoding here did.
-                *AAC_RATE,
-                "-movflags",
-                "+faststart",
-                tmp,
-            ],
-            timeout=7200,
-            nice=True,
-        )
-        if path and key and cache:
-            entry = listing.parent / "delivery.mp4"
-            kind = None
-            with suppress(OSError):
+        timescale = t.doc.canvas.fps_num
+        _join(tmp, listing, audio, timescale)
+        if not _delivery_stable(inputs):
+            # A link count change and a temporary rewrite can leave identical bytes and timestamps except ctime.
+            # Discard the ambiguous result and retry once on private copies verified against the original digests.
+            tmp.unlink()
+            with TemporaryDirectory(dir=listing.parent) as work:
+                folder = Path(work)
+                for src, (_, digest) in inputs.items():
+                    copy = folder / src.name
+                    shutil.copyfile(src, copy)
+                    if media.sha256(copy) != digest:
+                        raise Refused("A mux input changed while rendering", "Render again")
+                _join(tmp, folder / listing.name, folder / audio.name, timescale)
+        elif path and key and cache:
+            with suppress(OSError, sqlite3.Error):
+                entry = listing.parent / "delivery.mp4"
                 path.parent.mkdir(exist_ok=True)
                 shutil.copyfile(tmp, entry)
                 kind = f"delivery:{media.sha256(tmp)}"
-            # Check even if the cache copy failed. A rewrite restored before FFmpeg exits still rules out reuse.
-            if _delivery_stable(inputs) and kind:
-                with suppress(OSError, sqlite3.Error):
-                    _publish_delivery(cache, key, kind, entry, path)
+                _publish_delivery(cache, key, kind, entry, path)
         tmp.replace(out)
     finally:
         tmp.unlink(missing_ok=True)
