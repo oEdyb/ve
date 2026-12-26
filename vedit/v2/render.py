@@ -1281,10 +1281,11 @@ def _delivery_stamp(info: os.stat_result) -> tuple[int, ...]:
 
 
 @contextmanager
-def _delivery_file(path: Path) -> Generator[tuple[BufferedReader, tuple[int, ...]]]:
+def _delivery_file(path: Path, *, directory: int | None = None) -> Generator[tuple[BufferedReader, tuple[int, ...]]]:
     # Check the open descriptor, since the path can change between a stat and an open.
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        fd = os.open(path, flags) if directory is None else os.open(path.name, flags, dir_fd=directory)
     except OSError as exc:
         if exc.errno in _CHANGED_INPUT_ERRORS:
             raise Refused("A mux input changed while rendering", "Render again") from exc
@@ -1438,6 +1439,19 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
     )
 
 
+@contextmanager
+def _cached_delivery(path: Path, size: int) -> Generator[BufferedReader]:
+    # O_NOFOLLOW on the file alone would still follow a redirected delivery directory.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with _delivery_file(path, directory=directory) as (source, stamp):
+            if stamp[0] != size:
+                raise Refused("Cached export changed size", "Render again")
+            yield source
+    finally:
+        os.close(directory)
+
+
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
     with TemporaryDirectory(dir=out.parent) as staging:
         tmp = Path(staging) / f"output{out.suffix}"
@@ -1452,8 +1466,9 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             verified_stamp = None
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
             with suppress(OSError, sqlite3.Error, Refused):
-                if cache.reusable(key, path):
-                    with _delivery_file(path) as (source, _), tmp.open("x+b") as target:
+                row = cache.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+                if row:
+                    with _cached_delivery(path, row[0]) as source, tmp.open("x+b") as target:
                         shutil.copyfileobj(source, target, 1 << 20)
                         target.seek(0)
                         stamp = _delivery_stamp(os.fstat(target.fileno()))
