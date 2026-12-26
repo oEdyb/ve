@@ -4,10 +4,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 
 import msgspec
@@ -492,8 +493,9 @@ def test_a_cached_curve_that_is_not_a_plain_file_is_decoded_again(project, tmp_p
     reader.start()
     reader.join(10)
     if reader.is_alive():
-        with open(target, "wb"):  # Let the stuck reader go.
-            pass
+        if kind == "fifo":
+            with suppress(OSError):  # Release a blocked reader without waiting for one.
+                os.close(os.open(target, os.O_WRONLY | os.O_NONBLOCK))
         reader.join(5)
         pytest.fail("the state request hung on the pipe")
     assert answers[0]["signals_pending"]
@@ -510,22 +512,45 @@ def test_a_cached_curve_that_cannot_be_opened_is_not_decoded_over(project, monke
     before = target.read_bytes()
     decoded = []
     monkeypatch.setattr(signals, "_decode", lambda *a: decoded.append(a) or [0.0])
-    if error == "permission":
-        target.chmod(0)
-        if os.access(target, os.R_OK):
-            pytest.skip("running with permission to read anything")
-    else:
-        real = os.open
+    try:
+        if error == "permission":
+            target.chmod(0)
+            if os.access(target, os.R_OK):
+                pytest.skip("running with permission to read anything")
+        else:
+            real = os.open
 
-        def exhausted(path, *args, **kwargs):
-            if str(path) == str(target):
-                raise OSError(errno.EMFILE, "Too many open files")
-            return real(path, *args, **kwargs)
+            def exhausted(path, *args, **kwargs):
+                if str(path) == str(target):
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return real(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, "open", exhausted)
-    worker = signals.CurveWorker(project, threading.Event())
-    state = stage_state(project, curves=worker)
-    until(lambda: not worker.threads)
-    monkeypatch.undo()
-    target.chmod(0o644)
+            monkeypatch.setattr(os, "open", exhausted)
+        worker = signals.CurveWorker(project, threading.Event())
+        state = stage_state(project, curves=worker)
+        until(lambda: not worker.threads)
+        monkeypatch.undo()
+    finally:
+        target.chmod(0o644)
     assert "signals_pending" not in state and decoded == [] and target.read_bytes() == before
+
+
+def test_unsupported_open_is_a_cache_miss_only_for_a_socket(tmp_path, monkeypatch):
+    # Simulate the macOS socket error on a real socket and on a regular file.
+    monkeypatch.chdir(tmp_path)
+    entry = tmp_path / "curve"
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind("curve")
+
+        def unsupported(*args, **kwargs):
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", unsupported)
+            with pytest.raises(FileNotFoundError):
+                signals._read_cached(entry)
+            entry.unlink()
+            entry.write_bytes(b"[]")
+            with pytest.raises(OSError) as exc:
+                signals._read_cached(entry)
+            assert exc.value.errno == errno.EOPNOTSUPP
