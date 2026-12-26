@@ -277,6 +277,7 @@ let versions = ["main"];
 let log = { entries: [], head_rev: null };
 let pendingLog = null;
 let diff = null;
+let pendingDiff = null;
 let decoded = null;      // newest curves the server has announced
 let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
 let selected = null;     // comment id
@@ -400,6 +401,8 @@ class Pane {
   veil(...nodes) { this.cover.replaceChildren(...nodes); }
   wait(text) { this.veil(el("div", "spin"), el("div", "", text)); }
   fail(res, retry) {
+    // A failed refresh can leave the same picture and its comparison on screen.
+    if (A && !this.S) resetDiff();
     if (this.epoch !== reconnects) { this.load(); return; } // lost with the old connection
     this.say(res.error || "failed", "warn");
     if (!this.video) this.veil(el("div", "err", res.error || "failed"), el("div", "fix", res.fix || ""), button("Retry", () => (this.loading ? this.load() : retry())));
@@ -458,7 +461,12 @@ class Pane {
     this.frame.classList.toggle("live", !!this.S?.is_current);
     const keep = this.video && this.shown === target; // same target: keep the old picture until the new one can play
     if (!data.ok) {
-      if (!keep) { this.drop(); this.S = null; this.clearNotes(); drawAll(); }
+      if (!keep) {
+        this.drop();
+        this.S = null;
+        this.clearNotes();
+        drawAll();
+      }
       this.fail(data, () => this.load());
       return;
     }
@@ -717,8 +725,7 @@ function retarget(pane, target) {
   pane.notesToken++;
   pane.frame.classList.remove("live");
   if (pane === active) selected = null;
-  diff = null;
-  $("diff").textContent = "comparing";
+  resetDiff();
   syncUrl();
   pane.load();
 }
@@ -762,7 +769,7 @@ function closeCompare() {
   A.destroy();
   A = null;
   solo = false;
-  diff = null;
+  resetDiff();
   $("app").classList.remove("compare");
   $("b-compare").classList.remove("on");
   syncUrl();
@@ -789,13 +796,33 @@ async function loadLog() {
   panes().forEach(drawPicker);
 }
 
+function resetDiff() {
+  pendingDiff?.abort();
+  pendingDiff = null;
+  diff = null;
+  $("diff").title = "";
+  $("diff").textContent = "diff unavailable";
+}
+
 async function loadDiff() {
-  const token = (loadDiff.token = (loadDiff.token || 0) + 1);
-  if (!A?.S || !B.S) return;
-  const data = await api("/api/diff?" + new URLSearchParams({ a: name(A.target), b: name(B.target) }));
-  if (token !== loadDiff.token || !A) return;
-  diff = data.ok ? data : null;
+  if (!A?.S || !B.S || A.retargeting || B.retargeting) return;
+  resetDiff();
+  const call = pendingDiff = new AbortController();
+  const timer = setTimeout(() => call.abort(), PATIENCE_MS);
+  $("diff").textContent = "comparing";
+  const query = new URLSearchParams({ a: name(A.target), b: name(B.target) });
+  const data = await api("/api/diff?" + query, "GET", undefined, call.signal);
+  clearTimeout(timer);
+  if (call !== pendingDiff || !A) return;
+  pendingDiff = null;
   const box = $("diff");
+  // Live targets can advance between loading the picture and reading the diff.
+  const matches = (side, state) => state && side.rev === state.rev && side.key === state.key && branch(side.alt) === branch(state.alt);
+  if (data.ok && (!matches(data.a, A.S) || !matches(data.b, B.S))) {
+    box.textContent = "diff unavailable";
+    return;
+  }
+  diff = data.ok ? data : null;
   box.title = data.ok ? "" : [data.error, data.fix].filter(Boolean).join(" · ");
   if (!data.ok) { box.textContent = "diff unavailable"; return; }
   const d = data.duration_delta_s;
@@ -1379,7 +1406,8 @@ function jump(dir) {
   if (!S) return;
   const frame = Math.floor(T * S.fps + 1e-4);
   if (A) {
-    const spans = diff?.changed_spans || [];
+    if (!diff) return toast(pendingDiff ? "comparing" : "diff unavailable");
+    const spans = diff.changed_spans;
     const own = spans.filter((s) => s.side === "both" || s.side === active.side.toLowerCase());
     const starts = [...new Set((own.length ? own : spans).map((s) => Math.floor(s.start_s * S.fps + 1e-4)))];
     const to = dir > 0 ? starts.find((f) => f > frame) : starts.findLast((f) => f < frame);
@@ -1485,6 +1513,7 @@ function connect() {
     lost = false;
     reconnects++;
     for (const p of panes()) p.reconnected();
+    if (A && !diff) loadDiff();
   });
 }
 
