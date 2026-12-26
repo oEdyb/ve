@@ -1,5 +1,6 @@
 """Reusing a completed mux must give the same bytes as a fresh export."""
 
+import io
 import os
 import signal
 import socket
@@ -249,7 +250,7 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
                 if change == "link":
                     (tmp_path / "extra.mp4").hardlink_to(shared)
                 elif change == "gc":
-                    shared.unlink()
+                    evict_link(shared, chunk)
                 else:
                     shared.write_bytes(b"two")
             return result
@@ -264,6 +265,13 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
             assert out.read_bytes() == b"previous"
     finally:
         cache.db.close()
+
+
+def evict_link(link, remaining):
+    link.unlink()
+    # Coarse clocks may still report the original ctime. Force the same retry without changing bytes.
+    stamp = remaining.stat()
+    os.utime(remaining, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
 
 
 @pytest.mark.parametrize("links", [True, False])
@@ -290,7 +298,7 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
 
     def join(tmp, manifest, sound, timescale):
         if manifest == listing:
-            shared.unlink()  # Concurrent eviction changes ctime, forcing the private retry.
+            evict_link(shared, first)
         else:
             assert not (manifest.parent / "first.mp4").samefile(first)
             first.write_bytes(b"bad")
@@ -302,6 +310,7 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
 
     if not links:
         monkeypatch.setattr(os, "link", unsupported)
+    monkeypatch.setattr(media, "sha256", lambda _: pytest.fail("Reopened a private retry copy"))
     monkeypatch.setattr(renderer, "_copy_delivery_input", limited_copy)
     monkeypatch.setattr(renderer, "_join", join)
     cache = renderer.Cache(tmp_path)
@@ -332,7 +341,7 @@ def test_retry_rechecks_input_replaced_after_first_copy(tmp_path, monkeypatch, r
     copy = renderer._copy_delivery_input
 
     def replace_repeat(src, dst):
-        result = copy(src, dst)
+        digest = copy(src, dst)
         if src == first:
             revised = tmp_path / "revised.mp4"
             if replacement == "fifo":
@@ -343,11 +352,11 @@ def test_retry_rechecks_input_replaced_after_first_copy(tmp_path, monkeypatch, r
                 revised.symlink_to(tmp_path / "missing")
             elif replacement == "missing":
                 again.unlink()
-                return result
+                return digest
             elif replacement == "directory":
                 again.unlink()
                 again.mkdir()
-                return result
+                return digest
             elif replacement == "socket":
                 with socket.socket(socket.AF_UNIX) as sock:
                     monkeypatch.chdir(tmp_path)
@@ -355,11 +364,11 @@ def test_retry_rechecks_input_replaced_after_first_copy(tmp_path, monkeypatch, r
             else:
                 revised.write_bytes(replacement)
             revised.replace(again)
-        return result
+        return digest
 
     def join(tmp, manifest, sound, timescale):
         if manifest == listing:
-            shared.unlink()  # Force a retry without changing the video inputs yet.
+            evict_link(shared, audio)
         tmp.write_bytes((manifest.parent / first.name).read_bytes() + (manifest.parent / again.name).read_bytes())
 
     monkeypatch.setattr(renderer, "_copy_delivery_input", replace_repeat)
@@ -429,3 +438,19 @@ def test_delivery_stamp_describes_the_file_actually_hashed(tmp_path, monkeypatch
     monkeypatch.setattr(renderer, "_delivery_digest", replace_before_open)
     _, _, inputs = renderer._delivery_inputs(listing, audio)
     assert inputs[clip] == (renderer.play_cache.file_stamp(clip), media.sha256(clip))
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_retry_copy_aborts_on_failed_write(tmp_path, monkeypatch, short):
+    src = tmp_path / "source.mp4"
+    src.write_bytes(b"clip")
+
+    class FailedWrite(io.BytesIO):
+        def write(self, data):
+            if short:
+                return len(data) - 1
+            raise OSError("disk full")
+
+    monkeypatch.setattr(type(src), "open", lambda *args: FailedWrite())
+    with pytest.raises(OSError):
+        renderer._copy_delivery_input(src, tmp_path / "copy.mp4")

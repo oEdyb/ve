@@ -1295,9 +1295,14 @@ def _delivery_digest(path: Path) -> DeliveryIdentity:
         return stamp, hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _copy_delivery_input(src: Path, dst: Path) -> None:
+def _copy_delivery_input(src: Path, dst: Path) -> str:
+    digest = hashlib.sha256()
     with _delivery_file(src) as (stream, _), dst.open("xb") as target:
-        shutil.copyfileobj(stream, target, 1 << 20)
+        while block := stream.read(1 << 20):
+            if target.write(block) != len(block):
+                raise OSError("Short write copying a mux input")
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], DeliveryInputs]:
@@ -1446,8 +1451,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                         with suppress(OSError):
                             copy.hardlink_to(previous)
                             continue
-                    _copy_delivery_input(src, copy)
-                    if media.sha256(copy) != identity[1]:
+                    if _copy_delivery_input(src, copy) != identity[1]:
                         raise Refused("A mux input changed while rendering", "Render again")
                     verified[identity] = copy
                 _join(tmp, folder / listing.name, folder / audio.name, timescale)
