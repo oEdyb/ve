@@ -532,7 +532,15 @@ def test_chunk_keys_do_not_repeat_font_searches_across_a_dense_timeline(doc, mon
     font_rules._faces.cache_clear()
     monkeypatch.setattr(font_rules, "_inventory", lambda: inventory)
     cuts = tuple(CutItem(f"k{i}", "c0", "0s", "1s") for i in range(129))
-    texts = tuple(parse_op(f"text {i}s {chr(0x4E00 + i)} dur=1s") for i in range(129))
+
+    class CountedTrack(tuple):
+        hashes = 0
+
+        def __hash__(self):
+            self.hashes += 1
+            return super().__hash__()
+
+    texts = CountedTrack(parse_op(f"text {i}s {chr(0x4E00 + i)} dur=1s") for i in range(129))
     timeline = compile_timeline(replace(doc, cuts=cuts, tracks=Tracks(texts=texts)), {})
     monkeypatch.setattr(font_rules, "_match", match)
     font_rules._font.cache_clear()
@@ -541,9 +549,35 @@ def test_chunk_keys_do_not_repeat_font_searches_across_a_dense_timeline(doc, mon
             for shot in timeline.shots:
                 render._chunk_key(timeline, shot, False, "h264", "libx264")
         assert len(calls) == (0 if inventory else 129)
+        assert texts.hashes <= 1
     finally:
         font_rules._faces.cache_clear()
         font_rules._font.cache_clear()
+
+
+def test_fallback_reuses_reloaded_tracks_and_evicts_the_least_recent(monkeypatch):
+    from vedit.v2 import font_rules
+
+    calls = []
+
+    def select(text):
+        calls.append(text)
+        return __file__
+
+    monkeypatch.setattr(font_rules, "_inventory", lambda: None)
+    monkeypatch.setattr(font_rules, "font_path", select)
+    tracks = [(parse_op(f"text 0s title{i} dur=1s"),) for i in range(9)]
+    font_rules._faces.cache_clear()
+    try:
+        for track in tracks[:8]:
+            font_rules.caption_stamp(track)
+        font_rules.caption_stamp(tuple(list(tracks[0])))
+        font_rules.caption_stamp(tracks[8])
+        font_rules.caption_stamp(tracks[0])
+        font_rules.caption_stamp(tracks[1])
+        assert calls == [*(f"title{i}" for i in range(9)), "title1"]
+    finally:
+        font_rules._faces.cache_clear()
 
 
 def test_font_inventory_tracks_locale_and_replaced_files(tmp_path, monkeypatch):
