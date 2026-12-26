@@ -573,3 +573,18 @@ def test_cached_curves_survive_a_new_device_number(project, monkeypatch):
     monkeypatch.setattr(signals, "_decode", lambda *a: decoded.append(a) or [0.0])
     state = stage_state(project, curves=signals.CurveWorker(project, threading.Event()))
     assert "signals_pending" not in state and decoded == []
+
+
+def test_a_redirected_cache_leaves_the_stage_open_without_curves(project, tmp_path):
+    """The cache refuses a linked .ve/cache. The stage must still open, without curves and without writing there."""
+    stage_state(project)
+    elsewhere = tmp_path / "elsewhere"
+    shutil.move(project / ".ve/cache", elsewhere)
+    (project / ".ve/cache").symlink_to(elsewhere)
+    before = sorted(p.name for p in elsewhere.iterdir())
+    worker = signals.CurveWorker(project, threading.Event())
+    for state in (stage_state(project), stage_state(project, curves=worker)):
+        assert state["signals"] == dict(bucket_s=state["signals"]["bucket_s"], audio=[], motion=[])
+        assert "signals_pending" not in state
+    until(lambda: not worker.threads)
+    assert sorted(p.name for p in elsewhere.iterdir()) == before

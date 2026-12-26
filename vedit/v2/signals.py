@@ -18,7 +18,7 @@ import numpy as np
 
 from vedit import media
 
-from .cache import Cache, file_stamp, persistent_stamp
+from .cache import Cache, RedirectedCache, file_stamp, persistent_stamp
 from .core.map import Signals
 from .core.schema import SourceTrack
 from .core.timeline import CompiledTimeline, Shot, audio_sources, audio_window
@@ -211,7 +211,11 @@ def analyze_timeline(
     audio = [0.0] * count
     motion = [0.0] * count
     seen = {"audio": False, "motion": False}
-    cache = Cache(root)
+    try:
+        cache = Cache(root)
+    except RedirectedCache:
+        # The cache refuses a linked folder. Show the stage without curves rather than fail it; renders explain the refusal.
+        return Signals(bucket_s=step, audio=[], motion=[])
     curves: dict[tuple[str, str, int | None], list[float] | None] = {}
 
     def add(shot: Shot, src: SourceTrack, kind: str, out: list[float], left: float, right: float) -> None:
