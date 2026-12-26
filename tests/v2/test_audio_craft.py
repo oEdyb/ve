@@ -825,7 +825,7 @@ def test_partial_audio_with_redirected_cache(tmp_path, monkeypatch, mute):
 
 
 @pytest.mark.parametrize("compute", [False, True])
-@pytest.mark.parametrize("redirect", ["file", "cache", ".ve", "directory"])
+@pytest.mark.parametrize("redirect", ["file", "cache", ".ve", "directory", "oversized"])
 def test_join_analysis_ignores_redirected_metrics(tmp_path, compute, redirect):
     from vedit.v2.audio_analysis import analyze
 
@@ -841,14 +841,20 @@ def test_join_analysis_ignores_redirected_metrics(tmp_path, compute, redirect):
     (path,) = cache.glob("join-*.json")
     outside = tmp_path / "outside"
     outside.mkdir()
-    if redirect == "directory":
+    bogus = b'{"voice_step_db":99,"room_step_db":null,"pre_onset_db":null,"system_cut_db":null}'
+    if redirect == "oversized":
+        # Valid JSON even at the boundary, so truncating to the first 4096 bytes would accept false evidence.
+        path.write_bytes(bogus.ljust(4096))
+        assert analyze(timeline, {}, tmp_path, False)[0]["j1"].voice_step_db == 99
+        path.write_bytes(bogus.ljust(4097))
+    elif redirect == "directory":
         path.unlink()
         path.mkdir()
     else:
         target = path if redirect == "file" else cache if redirect == "cache" else cache.parent
         foreign = outside / path.relative_to(target.parent)
         foreign.parent.mkdir(parents=True, exist_ok=True)
-        foreign.write_text('{"voice_step_db":99,"room_step_db":null,"pre_onset_db":null,"system_cut_db":null}')
+        foreign.write_bytes(bogus)
         target.rename(tmp_path / "saved")
         target.symlink_to(outside / target.name)
     before = {p: p.read_bytes() for p in outside.rglob("*") if p.is_file()}

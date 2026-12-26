@@ -20,6 +20,8 @@ from .core.ops import duration, effect_slot, gain_db, options
 from .core.schema import Finding, Refused
 from .core.timeline import CompiledTimeline
 
+MAX_JOIN_BYTES = 4096
+
 
 class Metrics(msgspec.Struct, frozen=True):
     voice_step_db: float | None
@@ -113,7 +115,9 @@ def _read_join(directory: int | None, name: str) -> Metrics | None:
         try:
             if S_ISREG(os.fstat(fd).st_mode):
                 with os.fdopen(fd, "rb", closefd=False) as stream:
-                    return msgspec.json.decode(stream.read(), type=Metrics)
+                    raw = stream.read(MAX_JOIN_BYTES + 1)
+                    if len(raw) <= MAX_JOIN_BYTES:
+                        return msgspec.json.decode(raw, type=Metrics)
         finally:
             os.close(fd)
     return None
