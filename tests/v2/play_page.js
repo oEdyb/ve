@@ -91,7 +91,7 @@ const html = fs.readFileSync(process.argv[2], "utf8");
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
 // Stub automatic drawing, keeping the real tick for explicit timeline checks.
 const page = vm.runInContext(
-  script.replace("const params =", "const renderTick = tick; drawAll = drawPicker = drawStatus = drawNotes = tick = () => {};\nconst params =") +
+  script.replace("const params =", "const renderTick = tick, renderNotes = drawNotes; drawAll = drawPicker = drawStatus = drawNotes = tick = () => {};\nconst params =") +
     "\n({ get A() { return A; }, get B() { return B; }, retarget, openCompare })",
   context,
 );
@@ -118,7 +118,125 @@ const renders = () => sent("/api/render");
 const answer = async (request, data, ok) => { request.reply(data, ok); await settle(); };
 const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
 
+async function openComments() {
+  await open();
+  const comments = ["c1", "c2", "c3", "c4"].map((id, i) => ({
+    id, status: i === 3 ? "resolved" : "open", frame: i * 30, time_s: i, replies: [], text: id,
+  }));
+  page.B.notes = { comments };
+  const rows = document.getElementById("rows");
+  rows.contains = () => false;
+  rows.querySelector = (selector) => {
+    const row = rows.children.find((r) => selector.includes(`[data-id="${r.dataset.id}"]`));
+    if (row) {
+      row.replaceWith = (next) => { rows.children[rows.children.indexOf(row)] = next; };
+      row.scrollIntoView = () => {};
+    }
+    return row;
+  };
+  const run = (code) => vm.runInContext(code, context);
+  const lane = document.getElementById("l-notes");
+  Object.defineProperty(lane, "innerHTML", {
+    set(html) {
+      lane.children = Array.from(html.matchAll(/class="note ([^"]*)"[^>]*data-note="([^"]+)"/g), ([, classes, id]) => {
+        const marker = new Element("div");
+        marker.dataset.note = id;
+        marker.classList.toggle("sel", classes.split(" ").includes("sel"));
+        return marker;
+      });
+    },
+  });
+  lane.querySelector = (selector) => lane.children.find((m) => selector === `[data-note="${m.dataset.note}"]`) ?? null;
+  run("B.notes.on = snapId(B.S); drawNotes = renderNotes; drawNotes(); selectNote('c1')");
+  const checkSelection = (...expected) => {
+    const rowIds = (predicate) => Array.from(rows.children).filter(predicate).map((r) => r.dataset.id);
+    assert.deepEqual(rowIds((r) => r.className.split(" ").includes("sel")), expected);
+    assert.deepEqual(rowIds((r) => r.children.some((child) => child.tag === "textarea")), expected);
+    assert.deepEqual(lane.children.filter((m) => m.classList.contains("sel")).map((m) => m.dataset.note), expected);
+  };
+  checkSelection("c1");
+  return { rows, comments, run, checkSelection };
+}
+
 const scenarios = {
+  async retarget_clears_comment_selection_even_if_reload_fails() {
+    const { run, checkSelection } = await openComments();
+    page.retarget(page.B, { alt: null, rev: null });
+    await drop(states().at(-1));
+    run("selectNote('c2')");
+    checkSelection("c2");
+    page.retarget(page.B, { alt: null, rev: null });
+    checkSelection();
+  },
+
+  async selecting_open_comment_while_saved_comments_reload() {
+    const { run, checkSelection } = await openComments();
+    run("selectNote('c4'); draft = { pane: B, snap: B.S, frame: 0, x: 0, y: 0 }; $('c-text').value = 'new'");
+    const saving = run("saveComment()");
+    await answer(sent("/api/comments").at(-1), { ok: true, comment: { id: "c5" } });
+    const refresh = sent("/api/comments").at(-1);
+    assert.equal(refresh.method, "GET");
+    assert.equal(ids["f-open"].classList.contains("on"), true);
+    run("selectNote('c2')");
+    checkSelection("c2");
+    await drop(refresh);
+    await saving;
+    checkSelection("c2");
+  },
+
+  async saving_on_inactive_pane_preserves_focused_resolved_reply() {
+    const { rows, run, checkSelection } = await openComments();
+    await page.openCompare({ alt: null, rev: 2 });
+    await answer(states().at(-1), snap(2, { current: false }));
+    run("draft = { pane: B, snap: B.S, frame: 0, x: 0, y: 0 }; $('c-text').value = 'new'");
+    const saving = run("saveComment()");
+    const post = sent("/api/comments").at(-1);
+    assert.equal(post.method, "POST");
+    run("activate(A); A.notes = { ...B.notes, on: snapId(A.S) }; drawNotes(); selectNote('c4')");
+    const box = rows.children[0].children.at(-1);
+    document.activeElement = box;
+    box.value = "unfinished reply";
+    box.oninput();
+    await answer(post, { ok: true, comment: { id: "c5" } });
+    assert.equal(ids["f-resolved"].classList.contains("on"), true);
+    await answer(sent("/api/comments").at(-1), { ok: true, comments: [] });
+    await saving;
+    checkSelection("c4");
+    assert.equal(rows.children[0].children.at(-1), box);
+    assert.equal(document.activeElement, box);
+    assert.equal(box.value, "unfinished reply");
+  },
+
+  async selecting_a_missing_row_restores_the_list() {
+    const { rows, run, checkSelection } = await openComments();
+    rows.children.splice(1, 1);
+    run("selectNote('c2')");
+    checkSelection("c2");
+  },
+
+  async comment_jumps_keep_unrelated_rows_and_restore_drafts() {
+    const { rows, comments, run } = await openComments();
+    const untouched = rows.children[2];
+    const box = rows.children[0].children.at(-1);
+    box.value = "draft";
+    box.oninput();
+    run("jump(1)");
+    assert.equal(run("frameAt(B.S, T)"), 30);
+    assert.equal(rows.children[2], untouched);
+    assert.equal(rows.children[0].children.at(-1).tag, "div");
+    assert.equal(rows.children[1].children.at(-1).tag, "textarea");
+    assert.equal(ids["l-notes"].querySelector('[data-note="c2"]').classList.contains("sel"), true);
+    run("jump(-1)");
+    assert.equal(run("frameAt(B.S, T)"), 0);
+    assert.equal(rows.children[0].children.at(-1).value, "draft");
+    assert.equal(ids["l-notes"].querySelector('[data-note="c2"]').classList.contains("sel"), false);
+    run("selectNote('c4'); selectNote('missing')");
+    assert.deepEqual(Array.from(rows.children, (r) => r.dataset.id), ["c4"]);
+    comments[0].text = "updated";
+    run("selectNote('c1')");
+    assert.equal(rows.children[0].children[1].textContent, "updated");
+  },
+
   async transport_only_schedules_while_playing() {
     await open();
     assert.equal(frames.size, 0);
