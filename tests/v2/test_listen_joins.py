@@ -194,8 +194,8 @@ def test_batched_packets_match_independent_seeks(tmp_path):
         assert dest.read_bytes() == reference.read_bytes()
 
 
-@pytest.mark.parametrize("file_url", [False, True])
-def test_packet_preserves_default_audio_stream(tmp_path, monkeypatch, file_url):
+@pytest.mark.parametrize("case", ["misleading_extension", "file_url", "replaced_before_open"])
+def test_packet_preserves_default_audio_stream(tmp_path, monkeypatch, case):
     # A misleading extension must not force selection of the silent first track.
     source = tmp_path / "video.wav"
     media.run(
@@ -226,11 +226,22 @@ def test_packet_preserves_default_audio_stream(tmp_path, monkeypatch, file_url):
             source,
         ]
     )
-    if file_url:
+    if case == "file_url":
         # FFmpeg strips file: and reads the two-track container, even when a literal WAV exists.
         monkeypatch.chdir(tmp_path)
         source = Path("file:video.wav")
         media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", tmp_path / source])
+    elif case == "replaced_before_open":
+        replacement = source.rename(tmp_path / "replacement.mkv")
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=d=1", source])
+        run = media.run
+
+        def replace_before_open(args):
+            if replacement.exists():
+                replacement.replace(source)
+            return run(args)
+
+        monkeypatch.setattr(media, "run", replace_before_open)
     outputs = [tmp_path / f"{i}.wav" for i in range(2)]
     inspect._write_packets([(source, 0, 0.5, dest) for dest in outputs])
     assert all(samples(str(dest)).any() for dest in outputs)
