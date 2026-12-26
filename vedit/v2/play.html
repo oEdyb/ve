@@ -426,7 +426,8 @@ class Pane {
 
   refresh(fp) {
     const ahead = this.loading;
-    if (!ahead) { if (this.fp !== fp) this.load(); return; }
+    // Restoring a missing project can announce the same bytes after a failed load.
+    if (!ahead) { if (this.failed || this.fp !== fp) this.load(); return; }
     this.announced = fp;
     setTimeout(() => { if (this.loading === ahead && this.announced) this.load(); }, PATIENCE_MS);
   }
