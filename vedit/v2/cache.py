@@ -4,11 +4,10 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
-from typing import TextIO
 
 from vedit import media
 
@@ -53,11 +52,6 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
     if not sep and not require_stamp:
         return True
     return kind == _artifact_kind(family, stat)
-
-
-def _open_stripe(path: Path) -> TextIO:
-    # A replaced stripe must not wait for a pipe reader before we can even try flock.
-    return open(path, "a", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY))
 
 
 class Cache:
@@ -179,14 +173,17 @@ class Cache:
         Without working locks it yields True unlocked, as if no other process ran. Keys sharing a stripe only wait for each other.
         """
         media.check_cancelled("chunk claim")
-        try:
-            folder = self.root / "locks"
-            folder.mkdir(exist_ok=True)
-            handle = _open_stripe(folder / f"{key[-2:]}.lock")
-        except OSError:
-            yield True
-            return
-        with handle:
+        with ExitStack() as stack:
+            try:
+                folder = self.root / "locks"
+                folder.mkdir(exist_ok=True)
+                # A replaced stripe must not wait for a pipe reader before we can even try flock.
+                path = folder / f"{key[-2:]}.lock"
+                extra = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
+                handle = stack.enter_context(open(path, "a", opener=lambda name, flags: os.open(name, flags | extra)))
+            except OSError:
+                yield True
+                return
             if not S_ISREG(os.fstat(handle.fileno()).st_mode):
                 yield True
                 return
