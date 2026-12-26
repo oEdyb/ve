@@ -185,3 +185,120 @@ def test_without_working_locks_renders_as_before(root, monkeypatch):
     found = []
     renderer.render(t, root / "a.mp4", proxy=True, backend="ffmpeg", project_dir=root, on_chunks=found.append)
     assert found[0]["rendered"] == SHOTS
+
+
+def test_second_encoder_failure_cancels_first_gpu_wait_and_retries_on_cpu(root, monkeypatch):
+    from threading import Event
+    from time import monotonic
+
+    from vedit import gpu
+
+    t = timeline(root / "source.mp4", SHOTS)
+    waiting = Event()
+    failed = Event()
+    span = renderer._span
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(gpu, "lease_dir", lambda: root)
+    monkeypatch.setattr(gpu, "_memory", lambda: None)
+    # Force different lock stripes so both lanes start, regardless of source timestamps.
+    key = renderer._chunk_key
+
+    def striped(t, shot, *args, **kwargs):
+        return key(t, shot, *args, **kwargs) + f"{shot.start_frame:02x}"
+
+    deadline = None
+
+    def blocked(*args):
+        nonlocal deadline
+        waiting.set()
+        assert failed.wait(3)
+        if deadline is None:
+            deadline = monotonic() + 3
+        assert monotonic() < deadline, "first lane still waiting after sibling failed"
+        return False
+
+    def encode(t, out, start, stop, proxy, encoder, *args, **kwargs):
+        if encoder == "h264_nvenc":
+            if start == 0:
+                media.run(["true"], need=gpu.Need("blocked", 1))
+                pytest.fail("cancelled worker launched a process")
+            assert waiting.wait(3)
+            failed.set()
+            raise media.ToolFailed("encoder failed")
+        return span(t, out, start, stop, proxy, encoder, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_chunk_key", striped)
+    monkeypatch.setattr(renderer, "_span", encode)
+    monkeypatch.setattr(gpu, "fits", blocked)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    counts = []
+    parent = media.Owner()
+    with parent.owns():
+        renderer.render(t, root / "fallback.mp4", True, backend="ffmpeg", on_chunks=counts.append)
+    assert not parent.cancelled and not parent.pgids
+    assert failed.is_set() and counts == [dict(total=SHOTS, rendered=SHOTS, reused=0)]
+    assert not list(root.glob("wait-*.json")) and not list(root.glob("lease-*.json"))
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
+    renderer.render(t, root / "serial/out.mp4", True, backend="ffmpeg")
+    assert md5(root / "fallback.mp4") == md5(root / "serial/out.mp4")
+
+
+@pytest.mark.parametrize("state", ["running", "queued"])
+def test_preview_cancel_reaches_parallel_gpu_chunks(root, monkeypatch, state):
+    from threading import Event
+    from time import monotonic
+
+    from vedit import gpu
+
+    parent = media.Owner()
+    t = timeline(root / "source.mp4", 6)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(gpu, "lease_dir", lambda: root)
+    monkeypatch.setattr(gpu, "_memory", lambda: None)
+    queued = Event()
+    finished = Event()
+    read, write = os.pipe()
+    deadline = None
+
+    def fits(*args):
+        if state == "running":
+            return True
+        queued.set()
+        if deadline is not None:
+            assert monotonic() < deadline, "superseded preview still requesting GPU"
+        return False
+
+    def encode(t, out, start, stop, proxy, encoder, *args, **kwargs):
+        nonlocal deadline
+        assert encoder == "h264_nvenc", "cancelled preview retried on CPU"
+        if start == 0:
+            tool = [sys.executable, "-c", f"import os,time; os.write({write}, b'!'); time.sleep(4)"]
+            try:
+                media.run(tool, pass_fds=(write,), need=gpu.Need("preview", 1, 1))
+            finally:
+                finished.set()
+            pytest.fail("superseded preview ran to completion")
+        if state == "running":
+            assert select.select([read], [], [], 3)[0]
+        else:
+            assert queued.wait(3)
+        deadline = monotonic() + 2
+        parent.cancel()
+        # Do not let a sibling exception cancel the pool on the parent’s behalf.
+        assert finished.wait(2), "parent cancellation did not stop active worker"
+        media.run(["true"])
+        pytest.fail("cancelled sibling started another tool")
+
+    monkeypatch.setattr(gpu, "fits", fits)
+    monkeypatch.setattr(renderer, "_span", encode)
+    try:
+        with parent.owns(), pytest.raises(media.ToolStopped):
+            renderer.render(t, root / "preview.mp4", True, backend="ffmpeg")
+        assert deadline is not None and monotonic() < deadline
+        assert not parent.pgids and not (root / "preview.mp4").exists()
+        assert not list(root.glob("wait-*.json")) and not list(root.glob("lease-*.json"))
+    finally:
+        os.close(read)
+        os.close(write)

@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from threading import Barrier, Lock
 
 import pytest
 
@@ -37,14 +38,14 @@ def chunks(tmp_path, timeline, monkeypatch):
 
     monkeypatch.setattr(renderer, "_span", span)
 
-    def run():
+    def run(inputs=None, encoder="libx264"):
         cache = Cache(tmp_path)
         commits = []
         cache.db.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
         folder = tmp_path / f"work{len(list(tmp_path.glob('work*')))}"
         folder.mkdir()
         try:
-            listing, rendered, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "libx264")
+            listing, rendered, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", encoder, inputs)
         finally:
             cache.db.close()
         names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
@@ -370,3 +371,107 @@ def test_legacy_unstamped_rows_rebuild_once_without_failing_verify(tmp_path):
         assert cache.verify() == ["legacy"]
     finally:
         cache.db.close()
+
+
+def test_cold_nvenc_overlaps_two_chunks_and_muxes_in_order(tmp_path, timeline, monkeypatch):
+    monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
+    # Different lock stripes so this tests scheduling independently of claim contention.
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    gate = Barrier(2, timeout=3)
+    lock = Lock()
+    active = peak = 0
+
+    def span(t, out, start, *args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+        if start in (0, 20):
+            gate.wait()
+        out.write_bytes(b"chunk %d" % start)
+        with lock:
+            active -= 1
+
+    monkeypatch.setattr(renderer, "_span", span)
+    cache = Cache(tmp_path)
+    try:
+        for misses in (SHOTS, 0):
+            folder = tmp_path / str(misses)
+            folder.mkdir()
+            listing, count, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "h264_nvenc")
+            assert count == misses
+            names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
+            assert [(folder / name).read_bytes() for name in names] == expected(timeline)
+            assert peak == 2
+    finally:
+        cache.db.close()
+
+
+def test_parallel_chunks_refuse_changed_input_before_publication(tmp_path, timeline, monkeypatch):
+    monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    gate = Barrier(2, timeout=3, action=lambda: (tmp_path / "source.mp4").write_bytes(b"replacement"))
+
+    def span(t, out, *args, **kwargs):
+        out.write_bytes(b"stale")
+        gate.wait()
+
+    monkeypatch.setattr(renderer, "_span", span)
+    cache = Cache(tmp_path)
+    try:
+        with pytest.raises(renderer.Refused, match="input changed"):
+            renderer._chunks(timeline, timeline.shots, cache, tmp_path, True, "h264", "h264_nvenc")
+        assert not list((cache.root / "chunks").glob("*.mp4"))
+        assert not (tmp_path / "list.txt").exists()
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+def test_cold_chunks_discover_inputs_once(timeline, chunks, monkeypatch, supplied, encoder):
+    inputs = renderer.input_stamps(timeline) if supplied else None
+    scans = []
+    discover = renderer.play_cache.asset_refs
+
+    def counted(doc):
+        scans.append(doc)
+        return discover(doc)
+
+    monkeypatch.setattr(renderer.play_cache, "asset_refs", counted)
+    assert chunks(inputs, encoder)[0] == SHOTS
+    assert len(scans) == 1
+
+
+@pytest.mark.parametrize(
+    ("encoder", "change"),
+    [(encoder, change) for encoder in ("libx264", "h264_nvenc") for change in ("empty", "partial", "stale")] + [("libx264", "link")],
+)
+def test_chunk_checks_all_inputs_before_each_commit(tmp_path, timeline, chunks, monkeypatch, change, encoder):
+    target = tmp_path / "target"
+    target.touch()
+    link = tmp_path / "other.mp4"
+    link.symlink_to(target)
+    timeline.doc.sources["other"] = SourceTrack("other", "screen", str(link))
+    inputs = renderer.input_stamps(timeline)
+    if change == "empty":
+        inputs.clear()
+    elif change == "partial":
+        del inputs[str(link)]
+    elif change == "stale":
+        target.write_bytes(b"changed")
+    else:
+        span = renderer._span
+
+        def swap(*args, **kwargs):
+            span(*args, **kwargs)
+            if len(chunks.spans) == 2:
+                replacement = tmp_path / "replacement"
+                replacement.symlink_to(target)
+                replacement.replace(link)
+
+        monkeypatch.setattr(renderer, "_span", swap)
+
+    with pytest.raises(renderer.Refused, match="An input changed"):
+        chunks(inputs, encoder)
+    assert len(used(tmp_path)) == (1 if change == "link" else 0)

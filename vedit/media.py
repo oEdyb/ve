@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from fractions import Fraction
@@ -87,12 +87,12 @@ class Owner:
         self.cancelled = False
 
     @contextmanager
-    def owns(self) -> Generator[None]:
-        token = _OWNER.set(self)
+    def owns(self, *, parents: tuple[Owner, ...] = ()) -> Generator[None]:
+        token = _OWNERS.set((*parents, self))
         try:
             yield
         finally:
-            _OWNER.reset(token)
+            _OWNERS.reset(token)
 
     def cancel(self) -> None:
         """Kill the running tools. One that is just starting sees the flag when it registers and dies there."""
@@ -102,7 +102,7 @@ class Owner:
         _kill(groups)
 
 
-_OWNER: ContextVar[Owner | None] = ContextVar("media_owner", default=None)
+_OWNERS: ContextVar[tuple[Owner, ...]] = ContextVar("media_owners", default=())
 
 
 def literal_protocol_path(name: str) -> bool:
@@ -142,11 +142,17 @@ def run(
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [str(a) for a in args]
     wanted = need or gpu_need(argv)
-    owner = _OWNER.get()
+    owners = _OWNERS.get()
+
+    def check_cancelled() -> None:
+        if any(owner.cancelled for owner in owners):
+            raise ToolStopped(f"{argv[0]} cancelled")
+
+    check_cancelled()
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
-        gpu.lease(wanted) if wanted else nullcontext(),
+        gpu.lease(wanted, check_cancelled=check_cancelled) if wanted else nullcontext(),
         subprocess.Popen(
             argv,
             # A file descriptor connects the tool to a pipe or file the caller holds.
@@ -162,10 +168,9 @@ def run(
         try:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.add(proc.pid)
-                if owner:
+                for owner in owners:
                     owner.pgids.add(proc.pid)
-                    if owner.cancelled:
-                        raise ToolStopped(f"{argv[0]} cancelled")
+                check_cancelled()
             output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
@@ -179,7 +184,7 @@ def run(
         finally:
             with _LIVE_LOCK:
                 _LIVE_PGIDS.discard(proc.pid)
-                if owner:
+                for owner in owners:
                     owner.pgids.discard(proc.pid)
         done = subprocess.CompletedProcess(argv, proc.wait(), output, errors)
     if done.returncode:
@@ -193,20 +198,28 @@ def _cpus() -> int:
     return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
-def parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
+def parallel(work: Callable[[T], R], items: Iterable[T], *, fail_fast: bool = False) -> list[R]:
     """Run CPU tool jobs a few at a time. Results and the first error come in item order, as in a loop.
 
+    With fail_fast, propagate the first completed failure even if an earlier job is waiting for GPU room.
     GPU jobs still queue in vedit.gpu, because each one goes through run().
     """
+    # Threads start with an empty context. Register each tool with both the caller and
+    # this pool so a failed sibling can stop its peers without cancelling the caller.
+    parents = _OWNERS.get()
     tools = Owner()
 
     def job(item: T) -> R:
-        with tools.owns():
+        with tools.owns(parents=parents):
             return work(item)
 
     with ThreadPoolExecutor(min(MAX_WORKERS, _cpus())) as pool:
         try:
-            return [future.result() for future in [pool.submit(job, item) for item in items]]
+            futures = [pool.submit(job, item) for item in items]
+            if fail_fast:
+                for future in as_completed(futures):
+                    future.result()
+            return [future.result() for future in futures]
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             tools.cancel()
