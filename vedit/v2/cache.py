@@ -61,6 +61,7 @@ class Cache:
         # The folder this cache opened, through any symlinked project or global root. Eviction removes only inside it.
         found = self.root.stat()
         self._root_id = found.st_dev, found.st_ino
+        self._root_real = self.root.resolve()
         self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
         try:
             self.db.executescript("""
@@ -187,18 +188,34 @@ class Cache:
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
 
-    def _stored_root(self, path: Path) -> Path:
-        """The folder in a stored entry path that is this cache's root, whichever alias registered it.
+    def _pinned_root(self, folder: Path, flags: int = 0) -> int:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | flags)
+        found = os.fstat(fd)
+        if (found.st_dev, found.st_ino) == self._root_id:
+            return fd
+        os.close(fd)
+        raise OSError(errno.ESTALE, "Not this cache's folder", str(folder))
 
-        A project opened through a symlink stores paths under that spelling. Match by the root's identity,
-        shallowest first: a folder inside the cache that links back to the root also matches, and starting
-        there would skip the no-follow walk below it. Only the root may be reached through symlinks.
+    def _open_root(self, path: Path) -> tuple[int, Path]:
+        """Open this cache's root where a stored entry path names it, by the identity recorded at open.
+
+        The root's own spelling and its resolved path may pass through symlinked project or global folders.
+        Either one that no longer opens the root fails closed, with no further search. A project or global
+        root opened under another alias stored paths under that spelling. Search those top-down for a real
+        folder that is the root, skipping only symlinks: a link inside the cache back to the root never
+        counts, and any other error fails closed. So does a spelling whose last folder, the root itself, is
+        a link. Folders below the root are walked without following symlinks.
         """
+        for anchor in (self.root.absolute(), self._root_real):
+            if path.is_relative_to(anchor):
+                return self._pinned_root(anchor), anchor
         for folder in reversed(path.parents):
-            # Fail closed: skipping an unreadable folder could match a link below the root instead.
-            found = os.stat(folder)
-            if (found.st_dev, found.st_ino) == self._root_id:
-                return folder
+            try:
+                return self._pinned_root(folder, os.O_NOFOLLOW), folder
+            except OSError as error:
+                # ESTALE: another real folder, such as one above the root. ELOOP or ENOTDIR: a symlinked alias.
+                if error.errno not in (errno.ESTALE, errno.ELOOP, errno.ENOTDIR):
+                    raise
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
 
     def _unlink_inside(self, path: Path) -> None:
@@ -208,14 +225,11 @@ class Cache:
         """
         if ".." in path.parts:
             raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
-        anchor = self._stored_root(path)
-        parts = path.relative_to(anchor).parts
-        folder = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
+        folder, anchor = self._open_root(path)
         try:
-            # The root or a folder above it can be swapped before it is opened.
-            pinned = os.fstat(folder)
-            if (pinned.st_dev, pinned.st_ino) != self._root_id:
-                raise OSError(errno.ESTALE, "Cache folder changed during cleanup", str(anchor))
+            parts = path.relative_to(anchor).parts
+            if not parts:
+                raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
             for name in parts[:-1]:
                 try:
                     inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)

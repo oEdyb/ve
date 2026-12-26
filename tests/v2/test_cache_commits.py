@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import sys
 from threading import Barrier, Lock
 
 import pytest
@@ -619,18 +618,127 @@ def test_eviction_fails_closed_when_the_cache_root_cannot_be_read(tmp_path, monk
         entry.parent.symlink_to(".")  # A link in the cache root to the root itself.
         unrelated = cache.root / entry.name
         unrelated.write_bytes(b"keep me")
-        real = os.stat
+        real = os.open
         failed: list[str] = []
 
-        def stat(path, *args, **kwargs):
-            # Fail once where cleanup looks for the root in the stored path, after the resolve checks passed.
-            if path == cache.root and not failed and sys._getframe(1).f_code.co_name == "_stored_root":
+        def opener(path, *args, **kwargs):
+            # Fail once where cleanup opens the root, after the resolve checks passed.
+            if str(path) == str(cache.root) and "dir_fd" not in kwargs and not failed:
                 failed.append(str(path))
                 raise OSError(5, "Transient I/O error", str(path))
             return real(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, "stat", stat)
+        monkeypatch.setattr(os, "open", opener)
         assert cache.evict_lru(0) == []
         assert failed and unrelated.read_bytes() == b"keep me"
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
+
+
+def _linked_back(tmp_path, cache):
+    """Register an entry, then make a folder named like its parent link back to the original root."""
+    entry = cache.soundtrack("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"old")
+    cache.register("old", "audio:old", entry)
+    unrelated = cache.root / entry.name
+    unrelated.write_bytes(b"keep me")
+    return entry, unrelated
+
+
+def test_eviction_refuses_a_swapped_root_that_links_back_to_the_original(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    cache = Cache(tmp_path)
+    entry, _ = _linked_back(tmp_path, cache)
+    original = tmp_path / "original"
+    unrelated = original / entry.name
+    real = Path.resolve
+    fired: list[str] = []
+
+    def resolve(self, *args, **kwargs):
+        resolved = real(self, *args, **kwargs)
+        if self == entry and not fired:
+            # Another directory takes the root's place. Its audio folder links to the moved original root.
+            cache.root.rename(original)
+            (cache.root / "audio").parent.mkdir()
+            (cache.root / "audio").symlink_to(original)
+            fired.append("swap")
+        return resolved
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    try:
+        assert cache.evict_lru(0) == []
+    except sqlite3.Error:
+        pass  # A removal would then fail to commit, as the database moved with the root.
+    finally:
+        cache.db.close()
+    assert fired and unrelated.read_bytes() == b"keep me"
+
+
+@pytest.mark.parametrize("alias", ["other folder", "symlinked cache"])
+def test_eviction_refuses_an_alias_whose_cache_is_not_this_root(tmp_path, alias):
+    cache = Cache(tmp_path / "project")
+    entry, unrelated = _linked_back(tmp_path, cache)
+    spoof = tmp_path / "alias/.ve/cache"
+    if alias == "other folder":
+        # A real folder named like a cache, whose audio folder links back to this root.
+        spoof.mkdir(parents=True)
+        (spoof / "audio").symlink_to(cache.root)
+    else:
+        spoof.parent.mkdir(parents=True)
+        spoof.symlink_to(cache.root / "audio")
+        (cache.root / "audio" / "audio").symlink_to(cache.root)
+    stored = spoof / "audio" / entry.name
+    cache.db.execute("UPDATE artifacts SET path=? WHERE key='old'", (str(stored),))
+    cache.db.commit()
+    try:
+        assert cache.evict_lru(0) == []
+        assert unrelated.read_bytes() == b"keep me"
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("registered", ["alias", "real"])
+def test_gc_evicts_the_oldest_entry_across_global_root_aliases(tmp_path, registered):
+    real = tmp_path / "disk"
+    (real / "ve").mkdir(parents=True)
+    alias = tmp_path / "linked"
+    alias.symlink_to(real)
+    first, later = (alias, real) if registered == "alias" else (real, alias)
+    cache = Cache(tmp_path, global_dir=first / "ve")
+    paths = [cache.chunk(key) for key in ("old", "new")]
+    paths[0].parent.mkdir()
+    for path in paths:
+        path.write_bytes(b"abc")
+        cache.register(path.stem, "audio:test", path)
+    cache.db.close()
+    cache = Cache(tmp_path, global_dir=later / "ve")
+    try:
+        assert cache.evict_lru(3) == ["old"]
+        assert not (real / "ve/chunks/old.mp4").exists()
+        assert (real / "ve/chunks/new.mp4").read_bytes() == b"abc"
+    finally:
+        cache.db.close()
+
+
+def test_entries_under_a_symlinked_global_root_spelling_stay_listed_from_its_target(tmp_path):
+    # Accepting the link itself as the root would also accept links inside the cache back to the root.
+    real = tmp_path / "ve"
+    real.mkdir()
+    alias = tmp_path / "linked"
+    alias.symlink_to(real)
+    cache = Cache(tmp_path, global_dir=alias)
+    entry = cache.chunk("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"abc")
+    cache.register("old", "audio:test", entry)
+    cache.db.close()
+    cache = Cache(tmp_path, global_dir=real)
+    try:
+        assert cache.evict_lru(0) == []
+        assert entry.exists() and cache.verify() == []
     finally:
         cache.db.close()
