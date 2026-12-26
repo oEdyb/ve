@@ -143,11 +143,17 @@ textarea:focus { border-color: var(--cyan); }
 .cut.odd { background: rgba(255,255,255,0.07); }
 .cut.now { background: rgba(95,212,230,0.14); color: var(--text); }
 .cut em { font-style: normal; color: var(--amber); }
-.bar { position: absolute; height: 8px; border-radius: 1px; opacity: .85; }
-.bar:hover { opacity: 1; outline: 1px solid rgba(255,255,255,0.5); }
-.k-place { background: var(--cyan); } .k-text, .k-hook { background: #e6e1a9; } .k-hook { background: #f5d36a; }
-.k-zoom { background: var(--violet); } .k-cam, .k-layout { background: #6f8fb6; }
-.k-sfx { background: var(--emerald); } .k-music { background: rgba(79,209,161,0.45); } .k-mute, .k-duck, .k-audio-fx { background: rgba(79,209,161,0.25); }
+/* Keep the static bars in one stacking context per lane so moving the playhead
+   can reuse their paint. Per-bar opacity would create thousands of contexts. */
+#l-vis, #l-mot, #l-aud { isolation: isolate; }
+.bar { position: absolute; height: 8px; border-radius: 1px; background: var(--bar-color); opacity: .85; }
+@supports (background: color-mix(in srgb, red, transparent)) {
+  .bar { background: color-mix(in srgb, var(--bar-color) 85%, transparent); opacity: 1; }
+}
+.bar:hover { opacity: 1; background: var(--bar-color); outline: 1px solid rgba(255,255,255,0.5); }
+.k-place { --bar-color: var(--cyan); } .k-text, .k-hook { --bar-color: #e6e1a9; } .k-hook { --bar-color: #f5d36a; }
+.k-zoom { --bar-color: var(--violet); } .k-cam, .k-layout { --bar-color: #6f8fb6; }
+.k-sfx { --bar-color: var(--emerald); } .k-music { --bar-color: rgba(79,209,161,0.45); } .k-mute, .k-duck, .k-audio-fx { --bar-color: rgba(79,209,161,0.25); }
 .drought { position: absolute; top: 0; bottom: 0; pointer-events: none; background: repeating-linear-gradient(135deg, rgba(240,180,76,0.10) 0 2px, transparent 2px 7px); border-left: 1px solid rgba(240,180,76,0.35); border-right: 1px solid rgba(240,180,76,0.35); }
 .pin { position: absolute; top: 2px; width: 9px; height: 9px; transform: translateX(-50%) rotate(45deg); cursor: pointer; }
 .pin.hard { background: var(--rose); } .pin.advisory { background: var(--amber); }
