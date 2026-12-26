@@ -702,15 +702,26 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                 streams = probe(path).streams
             except (OSError, media.ToolFailed) as exc:
                 raise HardCheck("Unreadable render", "ve render --final") from exc
-            lufs, peak = _measure_render(path, streams, t)
+
+            def unchanged() -> bool:
+                try:
+                    after_out, size = file_stamp(path), _stamp(path)
+                except OSError:
+                    return False
+                return after_out == before_out and (record.get("size"), record.get("mtime_ns")) == size and _inputs_unchanged(record, t)
+
+            stale = HardCheck("Stale or missing render", "ve render --final")
+            try:
+                lufs, peak = _measure_render(path, streams, t)
+            except (HardCheck, media.ToolFailed) as exc:
+                # A scan of a file replaced under it can fail too. Name the replacement, not the scan.
+                if not unchanged():
+                    raise stale from exc
+                raise
+            if not unchanged():
+                raise stale
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
-            try:
-                after_out = file_stamp(path)
-            except OSError as exc:
-                raise HardCheck("Stale or missing render", "ve render --final") from exc
-            if after_out != before_out or (record.get("size"), record.get("mtime_ns")) != _stamp(path) or not _inputs_unchanged(record, t):
-                raise HardCheck("Stale or missing render", "ve render --final")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
         return success(doc, data, args.alt, (*jumps.values(), *camera_findings(t, root)), compiled=t)
     start = end = None

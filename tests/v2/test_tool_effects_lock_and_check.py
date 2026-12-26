@@ -421,6 +421,43 @@ def test_final_check_rejects_mid_scan_output_replacement(rendered, monkeypatch):
     assert res["error"] == "Stale or missing render"
 
 
+def test_final_check_blames_mid_scan_replacement_before_a_failed_scan(rendered, monkeypatch, project):
+    _, ve = rendered
+    replaced = threading.Event()
+    real_loudness = media.loudness
+
+    def mutate(path):
+        vals = real_loudness(path)
+        p = cli.Path(path)
+        p.write_bytes(p.read_bytes() + b"\x00")
+        replaced.set()
+        return vals
+
+    def broken(*_):
+        # A frame scan reading a file that changes under it can fail too.
+        assert replaced.wait(20)
+        raise Refused("bad grid", "")
+
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    monkeypatch.setattr(media, "loudness", mutate)
+    monkeypatch.setattr(cli, "grid", broken)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+    # An input replaced during the scans is stale too, not invalid.
+    monkeypatch.setattr(media, "loudness", real_loudness)
+    ve("render", "--final", "--backend", "ffmpeg")
+    source = project / "a.mp4"
+
+    def touch_source(path):
+        vals = real_loudness(path)
+        source.write_bytes(source.read_bytes())
+        replaced.set()
+        return vals
+
+    replaced.clear()
+    monkeypatch.setattr(media, "loudness", touch_source)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
 def test_unlocked_tool_conflicts_on_concurrent_section_or_audio_edits(ve, root):
     ve("do", 'section intro k1 title="Initial"')
     started, resume = root / "started", root / "resume"
