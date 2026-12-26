@@ -187,19 +187,30 @@ class Cache:
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
 
+    def _stored_root(self, path: Path) -> Path:
+        """The folder in a stored entry path that is this cache's root, whichever alias registered it.
+
+        A project opened through a symlink stores paths under that spelling. Match by the root's identity,
+        nearest first. Only the root may be reached through symlinks; folders below it are opened without following.
+        """
+        for folder in path.parents:
+            try:
+                found = os.stat(folder)
+            except OSError:
+                continue  # A folder below the root can already be gone.
+            if (found.st_dev, found.st_ino) == self._root_id:
+                return folder
+        raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
+
     def _unlink_inside(self, path: Path) -> None:
         """Remove a cache entry through descriptors pinned from the cache root.
 
         A folder swapped for a symlink after the check above must not redirect removal outside the cache.
         """
-        for anchor in (self.root.absolute(), self.root.resolve()):
-            if path.is_relative_to(anchor):
-                parts = path.relative_to(anchor).parts
-                break
-        else:
-            raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
-        if not parts or ".." in parts:
+        if ".." in path.parts:
             raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
+        anchor = self._stored_root(path)
+        parts = path.relative_to(anchor).parts
         folder = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
         try:
             # The root or a folder above it can be swapped before it is opened.
@@ -211,8 +222,8 @@ class Cache:
                     inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
                 except FileNotFoundError:
                     return  # Already gone with its folder, as unlink(missing_ok=True) treated it.
-                os.close(folder)
-                folder = inner
+                old, folder = folder, inner
+                os.close(old)
             with suppress(FileNotFoundError):
                 # Unlinking never follows the final name, so a symlink entry loses only the link.
                 os.unlink(parts[-1], dir_fd=folder)

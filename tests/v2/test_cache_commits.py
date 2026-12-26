@@ -498,14 +498,17 @@ def test_eviction_never_follows_a_folder_swapped_in_after_the_check(tmp_path, mo
             # Another process swaps the folder between the containment check and the removal.
             entry.parent.rename(entry.parent.with_name("audio.moved"))
             entry.parent.symlink_to(outside)
+            fired.append(cleanup)
         return resolved
 
+    fired: list[str] = []
     monkeypatch.setattr(Path, "resolve", resolve)
     try:
         if cleanup == "retention":
             cache.keep_recent("audio:", 0)
         else:
             assert cache.evict_lru(0) == []
+        assert fired == [cleanup]
         assert unrelated.read_bytes() == b"keep me"
         assert cache.status()["count"] == 1
     finally:
@@ -530,8 +533,10 @@ def test_eviction_refuses_a_cache_root_swapped_before_it_is_pinned(tmp_path, mon
         if path == cache.root and not folder.is_symlink():
             folder.rename(tmp_path / "moved")
             folder.symlink_to(outside)
+            fired.append(swapped)
         return real(path, *args, **kwargs)
 
+    fired: list[str] = []
     monkeypatch.setattr(os, "open", swap)
     try:
         cache.evict_lru(0)
@@ -539,6 +544,7 @@ def test_eviction_refuses_a_cache_root_swapped_before_it_is_pinned(tmp_path, mon
         pass  # The database moved with the swapped folder.
     finally:
         cache.db.close()
+    assert fired == [swapped]
     assert unrelated.read_bytes() == b"keep me"
 
 
@@ -553,5 +559,29 @@ def test_eviction_forgets_an_entry_whose_folder_is_gone(tmp_path):
         # A stale row would keep counting against the budget and evict valid entries.
         assert cache.evict_lru(0) == ["old"]
         assert cache.status() == {"count": 0, "size_bytes": 0}
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("registered", ["alias", "real"])
+def test_gc_evicts_the_oldest_entry_across_project_aliases(tmp_path, registered):
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    first, later = (alias, real) if registered == "alias" else (real, alias)
+    cache = Cache(first)
+    paths = [cache.soundtrack(key) for key in ("old", "new")]
+    paths[0].parent.mkdir()
+    for path in paths:
+        path.write_bytes(b"abc")
+        cache.register(path.stem, "audio:test", path)
+    cache.db.close()
+    # The same project opened through its other spelling.
+    cache = Cache(later)
+    try:
+        assert cache.evict_lru(3) == ["old"]
+        assert not (real / ".ve/cache/audio/old.m4a").exists()
+        assert (real / ".ve/cache/audio/new.m4a").read_bytes() == b"abc"
     finally:
         cache.db.close()
