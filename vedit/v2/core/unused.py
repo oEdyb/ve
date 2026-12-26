@@ -60,7 +60,8 @@ def unused_gaps(t: CompiledTimeline, min_s: float = 2.0) -> tuple[list[UnusedGap
             if cursor < a:
                 left = tuple(ends.get(cursor, ()))
                 right = tuple(starts.get(a, ()))
-                exact = tuple(joins[k] for k in left if k in joins and joins[k].before in right)
+                right_ids = set(right) if len(left) > 1 else right
+                exact = tuple(joins[k] for k in left if k in joins and joins[k].before in right_ids)
                 gaps.append(UnusedGap(key, src.offset_s + cursor / fps, src.offset_s + a / fps, cursor, a, left, right, exact))
             cursor = max(cursor, b)
     return filter_duration(gaps, min_s)

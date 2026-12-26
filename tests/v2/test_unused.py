@@ -167,3 +167,19 @@ def test_unused_groups_shots_once_across_sources():
         ("c2", 0, 10, (), ()),
     ]
     assert shots.passes <= 2
+
+
+def test_repeated_gap_joins_do_not_scan_every_right_id():
+    class CutId(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            CutId.comparisons += 1
+            return super().__eq__(other)
+
+    t = timeline(("c0", 0, 2), ("c0", 5, 6))
+    shots = tuple(replace(t.shots[i % 2], id=CutId(f"k{i}")) for i in range(100))
+    gaps, _ = unused_gaps(replace(t, shots=shots))
+    assert [j.join for j in gaps[0].joins] == [f"j{i}" for i in range(1, 100, 2)]
+    assert CutId.comparisons <= len(shots)

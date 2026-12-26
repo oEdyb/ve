@@ -260,3 +260,35 @@ def test_transition_bounds_share_one_scan_and_preserve_document_joins():
             transition_bounds(t, parse_op(f"transition {target} dip"))
     assert transition_bounds(t, parse_op("transition k5 fade-out")) == (108, 120, 120)
     assert scans <= 2
+
+
+def test_map_bins_pins_once_in_document_order():
+    from vedit.v2.core.map import timeline_map
+    from vedit.v2.core.schema import Op
+
+    class Pins(tuple):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    t = compile_timeline(project("keep c0@0s c0@31s"), {})
+    edge = round(15 * t.fps)
+    pins = Pins(
+        [
+            (Op("text", (), "later"), edge, edge * 2),
+            (Op("cam", (), "across"), edge - 1, edge + 1),
+            (Op("zoom", (), "early"), 0, edge),
+            (Op("music", (), "bed"), 0, t.frames),
+            (Op("hook", (), "outside"), t.frames, t.frames + 1),
+            *((Op("text", (), str(i)), edge * 2, t.frames) for i in range(101)),
+        ]
+    )
+    mapped = timeline_map(replace(t, pins=pins))
+    assert [(w["visuals"], w["zooms"], w["music"]) for w in mapped["windows"]] == [
+        (["across"], ["early"], ["bed"]),
+        (["later", "across"], [], ["bed"]),
+        ([str(i) for i in range(100)], [], ["bed"]),
+    ]
+    assert pins.scans == 1
