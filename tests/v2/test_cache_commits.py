@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import sys
 from threading import Barrier, Lock
 
 import pytest
@@ -602,5 +603,34 @@ def test_eviction_ignores_a_folder_linked_back_to_the_cache_root(tmp_path):
         cache.evict_lru(0)
         assert unrelated.read_bytes() == b"keep me"
         assert cache.verify() == ["old"]
+    finally:
+        cache.db.close()
+
+
+def test_eviction_fails_closed_when_the_cache_root_cannot_be_read(tmp_path, monkeypatch):
+    cache = Cache(tmp_path)
+    try:
+        entry = cache.soundtrack("old")
+        entry.parent.mkdir()
+        entry.write_bytes(b"old")
+        cache.register("old", "audio:old", entry)
+        entry.unlink()
+        entry.parent.rmdir()
+        entry.parent.symlink_to(".")  # A link in the cache root to the root itself.
+        unrelated = cache.root / entry.name
+        unrelated.write_bytes(b"keep me")
+        real = os.stat
+        failed: list[str] = []
+
+        def stat(path, *args, **kwargs):
+            # Fail once where cleanup looks for the root in the stored path, after the resolve checks passed.
+            if path == cache.root and not failed and sys._getframe(1).f_code.co_name == "_stored_root":
+                failed.append(str(path))
+                raise OSError(5, "Transient I/O error", str(path))
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+        assert cache.evict_lru(0) == []
+        assert failed and unrelated.read_bytes() == b"keep me"
     finally:
         cache.db.close()

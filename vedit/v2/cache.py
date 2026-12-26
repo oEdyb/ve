@@ -195,10 +195,8 @@ class Cache:
         there would skip the no-follow walk below it. Only the root may be reached through symlinks.
         """
         for folder in reversed(path.parents):
-            try:
-                found = os.stat(folder)
-            except OSError:
-                continue  # A folder below the root can already be gone.
+            # Fail closed: skipping an unreadable folder could match a link below the root instead.
+            found = os.stat(folder)
             if (found.st_dev, found.st_ino) == self._root_id:
                 return folder
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
