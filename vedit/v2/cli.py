@@ -35,7 +35,7 @@ from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, Versi
 from .core.swarm import LANES, check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
-from .probe import Stream, grid, probe
+from .probe import grid, probe
 from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, read_project_bytes, save
 from .tools.registry import Result, ToolCtx, ToolServices, ToolSpec, discover
@@ -527,8 +527,12 @@ def _inputs_unchanged(record: dict[str, object], t: CompiledTimeline) -> bool:
     return isinstance(stored, dict) and stored == {name: stamp and list(stamp) for name, stamp in current.items()}
 
 
-def _measure_render(path: Path, streams: list[Stream], t: CompiledTimeline) -> tuple[float, float]:
+def _measure_render(path: Path, t: CompiledTimeline) -> tuple[float, float]:
     """Loudness and peak of a render whose streams and frames match the timeline."""
+    try:
+        streams = probe(path).streams
+    except (OSError, media.ToolFailed) as exc:
+        raise HardCheck("Unreadable render", "ve render --final") from exc
     invalid = HardCheck("Invalid rendered streams or frames", "ve render --final")
     canvas = t.doc.canvas
     video = next((v for v in streams if v.codec_type == "video"), None)
@@ -758,10 +762,6 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
             path, stamp = _checked_output(receipt, doc.rev, args.alt, t)
-            try:
-                streams = probe(path).streams
-            except (OSError, media.ToolFailed) as exc:
-                raise HardCheck("Unreadable render", "ve render --final") from exc
 
             def check_again() -> None:
                 try:
@@ -772,7 +772,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                 raise HardCheck("Stale or missing render", "ve render --final")
 
             try:
-                lufs, peak = _measure_render(path, streams, t)
+                lufs, peak = _measure_render(path, t)
             except (HardCheck, media.ToolFailed, OSError, TimeoutExpired):
                 # A replacement during the scan takes precedence over a scan error.
                 check_again()
