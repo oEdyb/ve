@@ -475,3 +475,49 @@ def test_late_preview_skips_discarded_ramp_packets(tmp_path, monkeypatch):
     assert graphs[0].count("aeval=") == 2
     # Sample 97600 is inside packet 95. Both ramps must still process that packet.
     assert "asetnsamples=n=1024:p=0,atrim=start_sample=97280,aeval=" in graphs[0]
+
+
+def test_repeated_mutes_scan_once_but_choose_local_room(tmp_path, monkeypatch):
+    from vedit.v2 import audio_craft
+
+    doc = take(tmp_path)
+    # Two distinct 200 ms patches, each closest to a different mute.
+    data = np.full(4 * SR, 9000, dtype="<i2")
+    data[: SR // 5] = 60
+    data[-SR // 5 :] = -90
+    with wave.open(str(tmp_path / "c0.wav"), "wb") as w:
+        w.setparams((2, 2, SR, 0, "NONE", ""))
+        w.writeframes(data.repeat(2).tobytes())
+
+    scans = []
+    scan = audio_craft._patches
+
+    def record(levels, length):
+        scans.append(length)
+        return scan(levels, length)
+
+    monkeypatch.setattr(audio_craft, "_patches", record)
+    x = pcm(edit(doc, "mute 1s dur=200ms soft=0ms", "mute 3s dur=200ms soft=0ms"), tmp_path)
+    assert np.all(x[SR : SR + SR // 5] == 60 / 32768)
+    assert np.all(x[3 * SR : 3 * SR + SR // 5] == -90 / 32768)
+    assert scans == [20]
+
+
+def test_room_selection_keeps_overlap_and_tie_rules():
+    from vedit.v2.audio_craft import HOP, _patch_picker
+
+    levels = np.full(60, -10, dtype=np.float32)
+    for start in (0, 20, 40):
+        levels[start : start + 10] = -55
+    pick = _patch_picker(levels)
+    # Ignore the overlapping middle patch. Equal distances favor the earlier one.
+    assert pick(10 * HOP, 20, 30) == (0, 10 * HOP)
+    assert pick(9 * HOP, 21, 30) == (40 * HOP, 10 * HOP)
+    # When all patches overlap, use the closest one anyway.
+    assert pick(10 * HOP, 9, 50) == (0, 10 * HOP)
+    # Adaptive search ranks quietness first and permits overlap.
+    levels[levels == -55] = -32
+    levels[20:30] = -35
+    adaptive = _patch_picker(levels)
+    assert adaptive(10 * HOP, 20, 30) == (20 * HOP, 10 * HOP)
+    assert adaptive(10 * HOP, 40, 50) == (20 * HOP, 10 * HOP)
