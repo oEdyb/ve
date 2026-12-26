@@ -58,9 +58,8 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
     return np.fromfile(dest, dtype=np.float32)
 
 
-def patch(levels: FloatArray, need: int, start: float, end: float) -> tuple[int, int] | None:
+def _patches(levels: FloatArray, length: int) -> tuple[npt.NDArray[np.intp], int, bool] | None:
     """Sliding maxima in linear time using block prefix and suffix maxima."""
-    length = math.ceil(need / HOP)
     widths = dict.fromkeys((max(10, length), 50, 15, 10))
     valid = np.where(levels > -100, levels, np.inf)
     for adaptive in (False, True):
@@ -83,16 +82,33 @@ def patch(levels: FloatArray, need: int, start: float, end: float) -> tuple[int,
                 continue
             if adaptive:
                 quiet = quiet[peak[quiet] == peak[quiet].min()]
-            else:
-                outside = quiet[(quiet + width <= start) | (quiet >= end)]
-                if outside.size:
-                    quiet = outside
-            index = int(quiet[np.argmin(np.abs(quiet - start))])
-            return index * HOP, width * HOP
+            return quiet, width, adaptive
     silent = levels <= -100
     if silent.size and (silent.all() or (silent.size >= 10 and np.any(np.convolve(silent, np.ones(10)) == 10))):
         return None
     raise Refused("No non-silent room tone in this take", "Use a take with at least 100ms of quiet ambience")
+
+
+def _patch_picker(levels: FloatArray) -> Callable[[int, float, float], tuple[int, int] | None]:
+    # Only the required width affects the scan. Each mute still chooses its
+    # nearest patch independently, preferring one outside the muted interval.
+    @lru_cache(maxsize=4)
+    def candidates(length: int) -> tuple[npt.NDArray[np.intp], int, bool] | None:
+        return _patches(levels, length)
+
+    def pick(need: int, start: float, end: float) -> tuple[int, int] | None:
+        result = candidates(max(10, math.ceil(need / HOP)))
+        if result is None:
+            return None
+        quiet, width, adaptive = result
+        if not adaptive:
+            outside = quiet[(quiet + width <= start) | (quiet >= end)]
+            if outside.size:
+                quiet = outside
+        index = int(quiet[np.argmin(np.abs(quiet - start))])
+        return index * HOP, width * HOP
+
+    return pick
 
 
 def fade(n: int) -> FloatArray:
@@ -106,8 +122,7 @@ def _decode_room(src: SourceTrack, offset: int, size: int) -> FloatArray:
     return np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
 
 
-def room(decode: Callable[[int, int], FloatArray], levels: FloatArray, need: int, start: float, end: float) -> FloatArray:
-    region = patch(levels, need, start, end)
+def room(decode: Callable[[int, int], FloatArray], region: tuple[int, int] | None, need: int) -> FloatArray:
     if region is None:
         return np.zeros((need, 2), dtype=np.float32)
     sound = decode(*region)
@@ -130,7 +145,7 @@ def room(decode: Callable[[int, int], FloatArray], levels: FloatArray, need: int
 
 def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[AppliedEffect], folder: Path, cache: Cache | None) -> Path:
     src = span.src
-    levels = envelope(src, folder, cache)
+    pick = _patch_picker(envelope(src, folder, cache))
     path = folder / f"{uuid4()}.pcm"
     seek = (lo - span.origin) * span.shot.speed / RATE
     media.run([*FF, "-ss", str(seek), "-i", src.media, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path], timeout=7200, nice=True)
@@ -165,7 +180,8 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Appl
                 section = mask[i - left : j - left]
                 np.maximum(section, g, out=section)
         scale = span.shot.speed / HOP
-        tone = room(decode, levels, right - left, (left - span.origin) * scale, (right - span.origin) * scale)
+        region = pick(right - left, (left - span.origin) * scale, (right - span.origin) * scale)
+        tone = room(decode, region, right - left)
         voice = audio[left - lo : right - lo]
         gain = mask[:, None]
         voice[:] = voice * np.sqrt(1 - gain**2) + tone * gain
