@@ -1,10 +1,11 @@
 """Write boundaries and optimistic concurrency on compiled program frames."""
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
-from itertools import product
 
 from msgspec.structs import replace
 
+from .index import Interval, merge
 from .ops import FIELDS, HELP, options, replay, track, versioned
 from .review import section_frames
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
@@ -141,16 +142,34 @@ def check_scope(
 
 
 def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
-    for (x, a, b), (y, c, d) in product(left, right):
+    by_field: dict[str, list[Pin]] = {}
+    for pin in right:
+        by_field.setdefault(FIELDS[pin[0].name], []).append(pin)
+
+    coverage: dict[str, list[Interval]] = {}
+    for x, a, b in left:
         field = FIELDS[x.name]
-        if field != FIELDS[y.name]:
+        candidates = by_field.get(field)
+        if not candidates:
             continue
-        if field == "audio_fx" and (x.name != y.name or {track(x), track(y)} == {"microphone", "system"}):
-            continue
-        if x.name == "audio-fx" and x.args[0] == y.args[0]:
-            raise Conflict(f"audio-fx target {x.args[0]} ({x.id}, {y.id})", TRACKS)
-        if max(a, c) < min(b, d):
-            raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
+        # Audio effects can conflict by target alone. For other lanes only the
+        # last merged span starting before b can reach into [a, b).
+        if field != "audio_fx":
+            if field not in coverage:
+                coverage[field] = merge((c, d) for _, c, d in candidates)
+            spans = coverage[field]
+            end = bisect_left(spans, (b,))
+            if not end or spans[end - 1][1] <= a or b <= a:
+                continue
+
+        # Preserve edit order in the first conflict reported to the caller.
+        for y, c, d in candidates:
+            if field == "audio_fx" and (x.name != y.name or {track(x), track(y)} == {"microphone", "system"}):
+                continue
+            if x.name == "audio-fx" and x.args[0] == y.args[0]:
+                raise Conflict(f"audio-fx target {x.args[0]} ({x.id}, {y.id})", TRACKS)
+            if max(a, c) < min(b, d):
+                raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
 
 
 def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets: Iterable[str], words: Words) -> None:

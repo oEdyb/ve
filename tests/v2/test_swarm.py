@@ -7,7 +7,8 @@ import pytest
 
 from vedit.v2 import cli, play
 from vedit.v2.core.ops import apply_batch, apply_ops, parse_op
-from vedit.v2.core.schema import AssetItem, CommitInfo, CutItem, Op, ProjectDoc, SourceTrack
+from vedit.v2.core.schema import AssetItem, CommitInfo, Conflict, CutItem, Op, ProjectDoc, SourceTrack
+from vedit.v2.core.swarm import collide
 from vedit.v2.store import load, save
 from vedit.v2.tools.registry import Result, ToolSpec
 
@@ -110,6 +111,47 @@ def test_run(ve, monkeypatch, tmp_path):
     ve("run", "matte", "--scope", "audio", error="REFUSED")
     ve("run", "matte", "--scope", "k2", error="REFUSED")
     ve("run", "matte", "--scope", "visuals,k1")
+
+
+def test_interleaved_captions_skip_disjoint_pairs():
+    comparisons = 0
+
+    class Frame(int):
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    def pins(offset):
+        for i in range(offset, 512, 2):
+            yield Op("text", (), f"t{i}"), Frame(i), Frame(i + 1)
+
+    # Alternating one-frame captions touch but never share a frame.
+    collide(pins(0), pins(1))
+    assert comparisons < 256 * 32
+
+
+def test_collision_reports_first_pair_in_edit_order():
+    left = [(Op("text", (), "gap"), 4, 6), (Op("hook", (), "hit"), 8, 10), (Op("text", (), "later"), 1, 3)]
+    right = [
+        (Op("zoom", (), "other"), 0, 10),
+        (Op("text", (), "first"), 9, 12),
+        (Op("text", (), "wide"), 6, 14),
+        (Op("text", (), "nested"), 7, 8),
+        (Op("text", (), "early"), 0, 4),
+    ]
+    with pytest.raises(Conflict) as exc:
+        collide(left, right)
+    assert str(exc.value) == "texts: hit [8,10) overlaps first [9,12)"
+
+
+def test_audio_target_conflict_even_without_overlap():
+    incoming = Op("audio-fx", ("k1", "gain=1", "track=system"), "new")
+    mic = Op("audio-fx", ("k1", "gain=2", "track=microphone"), "mic")
+    both = Op("audio-fx", ("k1", "gain=3"), "both")
+    with pytest.raises(Conflict) as exc:
+        collide([(incoming, 0, 3)], [(mic, 0, 3), (both, 5, 6)])
+    assert str(exc.value) == "audio-fx target k1 (new, both)"
 
 
 def test_merge(ve):
