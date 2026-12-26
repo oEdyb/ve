@@ -374,6 +374,8 @@ class Pane {
     this.fp = null;        // newest snapshot requested
     this.loading = null;   // AbortController of the state request in flight
     this.announced = null; // newest snapshot the server announced during it
+    this.files = undefined;     // stamp of the files the previews read, as the loaded state saw them
+    this.announcedFiles = undefined; // newest such stamp announced during the state request
     this.passing = 0;      // token of an older picture that may still appear while a newer state loads
     this.epoch = 0;        // reconnects seen by the newest load
     this.video = null;
@@ -448,11 +450,14 @@ class Pane {
     this.el.remove();
   }
 
-  refresh(fp) {
+  refresh(fp, files) {
     const ahead = this.loading;
+    // A file replaced under the same name leaves ve.json as it was, so only its stamp shows it.
+    const replaced = files !== undefined && this.files !== undefined && files !== this.files;
     // Restoring a missing project can announce the same bytes after a failed load.
-    if (!ahead) { if (this.failed || this.fp !== fp) this.load(); return; }
+    if (!ahead) { if (this.failed || this.fp !== fp || replaced) this.load(); return; }
     this.announced = fp;
+    if (files !== undefined) this.announcedFiles = files;
     setTimeout(() => { if (this.loading === ahead && this.announced) this.load(); }, PATIENCE_MS);
   }
 
@@ -471,6 +476,7 @@ class Pane {
     this.epoch = reconnects;
     this.passing = passing;
     this.announced = null;
+    this.announcedFiles = undefined;
     this.held = false;
     this.queued = null;
     const target = name(this.target);
@@ -479,7 +485,8 @@ class Pane {
     if (this.loading === call) this.loading = null;
     if (token !== this.token) return;
     // The project moved on meanwhile. A finished picture is still worth showing first, a render would be refused.
-    const behind = this.announced && this.announced !== data.fp;
+    const replaced = this.announcedFiles !== undefined && data.sources !== undefined && this.announcedFiles !== data.sources;
+    const behind = (this.announced && this.announced !== data.fp) || replaced;
     if (behind && !data.video_ready) { this.load(this.passing); return; }
     this.passing = 0;
     this.retargeting = false;
@@ -498,6 +505,7 @@ class Pane {
     this.target.alt = data.alt;
     this.shown = name(this.target);
     this.fp = data.fp;
+    this.files = data.sources;
     if (data.video_ready) {
       // The state retry succeeded. A later mount failure will set its own warning.
       if (this.failed) this.say("");
@@ -1556,9 +1564,9 @@ function connect() {
   es.addEventListener("comments", (ev) => freshNotes(JSON.parse(ev.data).generation));
   es.addEventListener("signals", (ev) => freshCurves(JSON.parse(ev.data).generation));
   es.addEventListener("rev", (ev) => {
-    const { fp, comments_generation, signals_generation } = JSON.parse(ev.data);
+    const { fp, sources: files, comments_generation, signals_generation } = JSON.parse(ev.data);
     loadLog();
-    for (const p of panes()) if (!p.target.rev) p.refresh(fp);
+    for (const p of panes()) if (!p.target.rev) p.refresh(fp, files);
     if (comments_generation !== undefined) freshNotes(comments_generation);
     if (signals_generation !== undefined) freshCurves(signals_generation);
   });

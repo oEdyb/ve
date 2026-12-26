@@ -1,5 +1,8 @@
+import contextlib
 import http.client
 import json
+import time
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from pathlib import Path
 
@@ -144,6 +147,69 @@ def test_events_push_rev(server, project: Path):
     payload2 = json.loads(second[1].removeprefix("data: "))
     assert payload2["rev"] == 3 and payload2["fp"] != fp1
     conn.close()
+
+
+@contextlib.contextmanager
+def _events(srv, timeout: float = 10.0) -> Iterator[Callable[[], dict]]:
+    """Open the event stream. Each call of the yielded function returns the next rev event's data, and fails if the
+    stream closes or `timeout` seconds pass first, however many other events and keepalives arrive meanwhile."""
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=timeout)
+    try:
+        conn.request("GET", "/events")
+        res = conn.getresponse()
+
+        def rev() -> dict:
+            deadline = time.monotonic() + timeout
+            lines: list[str] = []
+            while True:
+                raw = res.fp.readline()
+                assert time.monotonic() < deadline, "no rev event before the deadline"
+                assert raw, "event stream closed"
+                if raw in (b"\n", b"\r\n"):
+                    if lines[:1] == ["event: rev"]:
+                        return json.loads(lines[1].removeprefix("data: "))
+                    lines = []  # comments, decoded curves or a keepalive
+                elif not raw.startswith(b":"):
+                    lines.append(raw.decode().rstrip("\n"))
+
+        yield rev
+    finally:
+        conn.close()
+
+
+def _replace(path: Path) -> None:
+    """A new file under the same name. The project file itself does not change."""
+    (path.parent / "incoming").write_bytes(path.read_bytes() + b"\0")
+    (path.parent / "incoming").replace(path)
+
+
+def test_events_announce_a_replaced_source(server, project: Path):
+    with _events(server) as rev:
+        hello = rev()
+        _replace(project / "a.mp4")
+        replaced = rev()
+        assert replaced["fp"] == hello["fp"] and replaced["sources"] != hello["sources"]
+
+
+def test_live_state_carries_the_announced_source_stamp(server, project: Path):
+    state = json.loads(request(server, "GET", "/api/state")[2])
+    with _events(server) as rev:
+        assert rev()["sources"] == state["sources"]
+        _replace(project / "a.mp4")
+        assert rev()["sources"] != state["sources"]
+        assert json.loads(request(server, "GET", "/api/state")[2])["sources"] != state["sources"]
+    assert "sources" not in json.loads(request(server, "GET", "/api/state?rev=1")[2])
+
+
+def test_source_list_is_read_again_after_a_failed_read(project: Path):
+    sources = play._Sources(project)
+    fp = play._stamp(project)[0]
+    (project / "ve.json").rename(project / "away.json")  # for example mid-save on a slow disk
+    before = sources.stamp(fp)
+    (project / "away.json").rename(project / "ve.json")
+    after = sources.stamp(fp)
+    _replace(project / "a.mp4")
+    assert after != before and sources.stamp(fp) != after
 
 
 def test_finding_times_do_not_rescan_shots_and_pins(project, monkeypatch):

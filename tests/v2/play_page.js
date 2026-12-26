@@ -97,14 +97,15 @@ const page = vm.runInContext(
 );
 
 /* ---------- server ---------- */
-const snap = (rev, { ready = true, key = `k${rev}`, alt = null, current = true } = {}) => ({
-  rev, key, alt, fp: `f${rev}`, is_current: current, video_ready: ready, video_url: ready ? url(rev, key, alt) : null,
+const snap = (rev, { ready = true, key = `k${rev}`, alt = null, current = true, sources } = {}) => ({
+  rev, key, alt, fp: `f${rev}`, is_current: current, video_ready: ready, video_url: ready ? url(rev, key, alt) : null, sources,
   fps: 30, frames: 300, duration_s: 10, versions: ["main", "alt"], canvas: { width: 16, height: 9 },
 });
 const url = (rev, key = `k${rev}`, alt = null) => `/media/preview.mp4?key=${key}&rev=${rev}&alt=${alt || "main"}`;
 const rendered = (rev, alt) => ({ ok: true, rev, fp: `f${rev}`, key: `k${rev}`, video_url: url(rev, `k${rev}`, alt) });
 const wait = async () => { const due = timers.filter((t) => t.ms >= 10000); timers = []; for (const t of due) t.fn(); await settle(); };
 const drop = async (request) => { request.drop(); await settle(); };
+const files = (rev, sources) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}`, sources }) });
 const announce = (rev) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}` }) });
 const sent = (path) => requests.filter((r) => r.path === path);
 const diffs = () => sent("/api/diff");
@@ -785,6 +786,81 @@ const scenarios = {
     assert.equal(page.B.video, video);
     assert.equal(page.B.S.rev, 2);
     assert.deepEqual(media, [url(1)]);
+  },
+
+  async replaced_source_renders_the_live_picture_again() {
+    await open(1, { sources: "s1" });
+    files(1, "s1");
+    await settle();
+    assert.equal(states().length, 1);
+    files(1, "s2"); // same project file, a source file replaced under it
+    await settle();
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(1, { key: "k1b", ready: false, sources: "s2" }));
+    await answer(renders()[0], { ...rendered(1), key: "k1b", video_url: url(1, "k1b") });
+    assert.deepEqual(media, [url(1), url(1, "k1b")]);
+    files(1, "s2");
+    await settle();
+    assert.equal(states().length, 2);
+  },
+
+  async source_replaced_before_the_first_event_is_picked_up() {
+    await open(1, { sources: "s1" });
+    files(1, "s2"); // the stream opens after the state was read
+    await settle();
+    assert.equal(states().length, 2);
+  },
+
+  async source_replaced_while_the_first_state_loads_is_picked_up() {
+    files(1, "s2");
+    await open(1, { sources: "s1" });
+    assert.equal(page.B.S.rev, 1); // shown first
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(1, { sources: "s2" }));
+    assert.equal(states().length, 2);
+  },
+
+  async unchanged_sources_during_the_first_state_fetch_it_once() {
+    files(1, "s1");
+    await open(1, { sources: "s1" });
+    assert.equal(states().length, 1);
+  },
+
+  async source_replaced_while_disconnected_is_picked_up_on_reconnect() {
+    await open(1, { sources: "s1" });
+    files(1, "s1");
+    stream.emit("error");
+    stream.emit("open");
+    files(1, "s2");
+    await settle();
+    assert.equal(states().length, 2);
+  },
+
+  async replaced_source_reloads_only_the_live_side() {
+    await open(2, { sources: "s1" });
+    page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    const pinned = page.A.S;
+    files(2, "s1");
+    await settle();
+    const before = states().length;
+    files(2, "s2");
+    await settle();
+    assert.equal(states().length, before + 1);
+    assert.equal(states().at(-1).query.rev, undefined);
+    assert.equal(page.A.S, pinned);
+  },
+
+  async replaced_source_waits_for_an_open_comment_draft() {
+    await open(1, { sources: "s1" });
+    const { video } = page.B;
+    vm.runInContext("draft = { pane: B, snap: B.S, frame: 0, x: 0, y: 0 }", context);
+    files(1, "s2");
+    await settle();
+    await answer(states()[1], snap(1, { key: "k1b", ready: false, sources: "s2" }));
+    await answer(renders()[0], { ...rendered(1), key: "k1b", video_url: url(1, "k1b") });
+    assert.equal(page.B.video, video); // the picture under the draft stays
+    assert.ok(page.B.held);
   },
 
   async pruned_preview_is_rendered_and_loaded_again() {
