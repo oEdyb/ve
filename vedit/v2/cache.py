@@ -94,7 +94,8 @@ class Cache:
                 s = path.stat()
             except OSError:
                 return None
-            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
+            # The dev column stays for the shared schema, but a reboot can renumber st_dev.
+            return 0, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
 
         key = identity()
         if key is None:

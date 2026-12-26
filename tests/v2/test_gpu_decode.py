@@ -269,6 +269,7 @@ def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
 def test_gpu_decode_fixes_drop_old_nvenc_chunks_and_previews_only(monkeypatch):
     # Keys for a fixed timeline from before each GPU decode fix: unconverted frames, then CPU decoding of reported damage.
     monkeypatch.setattr(play_cache, "file_stamp", lambda path: (1, 2))
+    monkeypatch.setattr(renderer, "persistent_stamp", lambda path: (1, 2))
     doc = ProjectDoc(
         canvas=Canvas(320, 180),
         sources={"c0": SourceTrack("c0", "screen", "a.mp4", width=320, height=180, duration_s=3, sha256="ab")},

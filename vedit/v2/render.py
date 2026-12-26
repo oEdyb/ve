@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache
+from .cache import Cache, persistent_stamp
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -962,7 +962,8 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, play_cache.file_stamp(play_cache.opened_media(src.media)), src.offset_s, src.duration_s, src.width, src.height
+    # Saved keys must outlive a reboot, which can renumber st_dev.
+    return src.sha256, persistent_stamp(play_cache.opened_media(src.media)), src.offset_s, src.duration_s, src.width, src.height
 
 
 PIECE_S = 30
@@ -1128,10 +1129,10 @@ def _chunk_key(
             raw = t.doc.assets[name].path if name in t.doc.assets else name
             if media.literal_protocol_path(raw):
                 stamps.append("literal")  # Older chunks could contain the URL target instead.
-            stamps.append(play_cache.file_stamp(play_cache.opened_media(raw)))
+            stamps.append(persistent_stamp(play_cache.opened_media(raw)))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((play_cache.file_stamp(play_cache.opened_media(matte)), origin - start))
+            stamps.append((persistent_stamp(play_cache.opened_media(matte)), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
