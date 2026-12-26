@@ -422,3 +422,86 @@ def test_plate_name_ffmpeg_reads_as_a_url_reports_the_whole_render_error(tmp_pat
         whole(t, 0, t.frames, tmp_path / "whole.png")
     with pytest.raises(media.ToolFailed):
         inspect.look_span(t, 0, 40, tmp_path / "out")
+
+
+@pytest.mark.parametrize("rate", ["30", "30000/1001"])
+def test_source_sheet_decodes_shared_keyframe_once(tmp_path, monkeypatch, rate):
+    src = make_video(tmp_path / "long.mp4", rate, "-g", "2000", "-bf", "3", seconds=36)
+    t = project(tmp_path, [src])
+    target = "c0@6.13s-35.13s"
+    paste, pictures = Image.Image.paste, []
+
+    def capture(sheet, tile, *args, **kwargs):
+        pictures.append((tile.size, tile.mode, tile.tobytes()))
+        return paste(sheet, tile, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "paste", capture)
+    real, decodes = media.run, []
+
+    def record(args, **kwargs):
+        if args[0] == "ffmpeg":
+            decodes.append(args)
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", record)
+    actual = inspect.look_source(t, target, tmp_path / "batch")
+    assert len(decodes) == 1
+
+    def no_index(args, **kwargs):
+        if args[0] == "ffprobe":
+            raise media.ToolFailed("unavailable")
+        return record(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", no_index)
+    reference = inspect.look_source(t, target, tmp_path / "single")
+    assert len(pictures) == 58
+    assert pictures[:29] == pictures[29:]
+    assert len(decodes) == 1 + actual["tiles"]
+    assert Path(actual["path"]).read_bytes() == Path(reference["path"]).read_bytes()
+
+
+def test_source_batch_skips_different_keyframes(footage, monkeypatch):
+    real = media.run
+
+    def probe_only(args, **kwargs):
+        assert args[0] == "ffprobe"
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", probe_only)
+    assert inspect._source_batch(str(footage / "a30.mp4"), list(range(30)), "scale=256:144") is None
+
+
+def test_source_batch_missing_frame_retries_individual_seeks(tmp_path, monkeypatch):
+    src = make_video(tmp_path / "long.mp4", "30", "-g", "2000", seconds=25)
+    t = project(tmp_path, [src])
+    real, seeks, batches = media.run, [], []
+
+    def incomplete(args, **kwargs):
+        result = real(args, **kwargs)
+        if "-frame_pts" in args:
+            batches.append(args)
+            (Path(args[-1]).parent / "0.png").unlink()
+        elif args[0] == "ffmpeg":
+            seeks.append(float(args[args.index("-ss") + 1]))
+        return result
+
+    monkeypatch.setattr(media, "run", incomplete)
+    inspect.look_source(t, "c0", tmp_path)
+    assert len(batches) == 1
+    assert sorted(seeks) == list(range(25))
+
+
+def test_source_batch_does_not_retry_stopped_decode(tmp_path, monkeypatch):
+    src = make_video(tmp_path / "long.mp4", "30", "-g", "2000", seconds=25)
+    t = project(tmp_path, [src])
+    real = media.run
+
+    def stop(args, **kwargs):
+        if args[0] == "ffmpeg":
+            assert "-frame_pts" in args
+            raise media.ToolStopped("cancelled")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", stop)
+    with pytest.raises(media.ToolStopped, match="cancelled"):
+        inspect.look_source(t, "c0", tmp_path)
