@@ -1296,8 +1296,13 @@ def _delivery_digest(path: Path) -> DeliveryIdentity:
 
 
 def _copy_delivery_input(src: Path, dst: Path) -> str:
+    with dst.open("xb") as target:
+        return _write_delivery_input(src, target)
+
+
+def _write_delivery_input(src: Path, target: BinaryIO) -> str:
     digest = hashlib.sha256()
-    with _delivery_file(src) as (stream, _), dst.open("xb") as target:
+    with _delivery_file(src) as (stream, _):
         while block := stream.read(1 << 20):
             if target.write(block) != len(block):
                 raise OSError("Short write copying a mux input")
@@ -1353,24 +1358,42 @@ def _delivery_stable(inputs: DeliveryInputs) -> bool:
     return stable
 
 
-def _publish_delivery(cache: Cache, key: str, kind: str, entry: Path, path: Path) -> None:
-    # Serialize the rename and registration. Skip caching if locking fails or another writer is publishing.
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+def _remove_owned(directory: int, name: str, original: os.stat_result) -> None:
+    with suppress(FileNotFoundError):
+        if os.path.samestat(original, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+            os.unlink(name, dir_fd=directory)
+
+
+def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path) -> None:
+    # Pin both directories so a redirected cache cannot move publication or rollback to another folder.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as handles:
+        directory = os.open(path.parent, flags)
+        handles.callback(os.close, directory)
+        staging = os.open(entry.parent, flags)
+        handles.callback(os.close, staging)
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original = entry.stat()
-        entry.replace(path)
+        with ExitStack() as cleanup:
+            fd = os.open(entry.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=staging)
+            try:
+                original = os.fstat(fd)
+                cleanup.callback(_remove_owned, staging, entry.name, original)
+                with open(fd, "wb", closefd=False) as target:
+                    kind = f"delivery:{_write_delivery_input(tmp, target)}"
+            finally:
+                os.close(fd)
+            if not os.path.samestat(original, os.stat(entry.name, dir_fd=staging, follow_symlinks=False)):
+                return
+            os.replace(entry.name, path.name, src_dir_fd=staging, dst_dir_fd=directory)
+            cleanup.pop_all()  # The old name can already belong to another writer.
         try:
+            if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+                raise OSError("Delivery directory changed")
             cache.register(key, kind, path)
         except (OSError, sqlite3.Error):
-            # GC may already have removed it. Leave any replacement alone.
-            with suppress(FileNotFoundError):
-                if os.path.samestat(original, path.stat()):
-                    path.unlink()
+            _remove_owned(directory, path.name, original)
             raise
         cache.keep_recent("delivery:", 1)
-    finally:
-        os.close(directory)
 
 
 def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
@@ -1409,8 +1432,8 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
 
 
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
-    tmp = out.with_name(f"{uuid4()}{out.suffix}")
-    try:
+    with TemporaryDirectory(dir=out.parent) as staging:
+        tmp = Path(staging) / f"output{out.suffix}"
         inputs: DeliveryInputs = {}
         key = None
         if cache and out.suffix.lower() == ".mp4":
@@ -1419,17 +1442,23 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 key = _delivery_key(t, audio, tools, manifest, chunks, inputs)
         path = cache.root / "delivery" / f"{key}.mp4" if key and cache else None
         if path and key and cache:
-            hit = False
+            verified_stamp = None
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
-            with suppress(OSError, sqlite3.Error):
+            with suppress(OSError, sqlite3.Error, Refused):
                 if cache.reusable(key, path):
-                    shutil.copyfile(path, tmp)
-                    kind = f"delivery:{media.sha256(tmp)}"
+                    with _delivery_file(path) as (source, _), tmp.open("x+b") as target:
+                        shutil.copyfileobj(source, target, 1 << 20)
+                        target.seek(0)
+                        stamp = _delivery_stamp(os.fstat(target.fileno()))
+                        kind = f"delivery:{hashlib.file_digest(target, 'sha256').hexdigest()}"
                     if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
-                        hit = True
+                        verified_stamp = stamp
                         cache.touch([key])
-            if hit:
+            if verified_stamp is not None:
                 _delivery_stable(inputs)
+                # The name published by replace must still point to the descriptor we verified.
+                if _delivery_stamp(tmp.lstat()) != verified_stamp:
+                    raise Refused("The temporary export changed while rendering", "Render again")
                 tmp.replace(out)
                 return
             tmp.unlink(missing_ok=True)
@@ -1457,14 +1486,10 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
                 _join(tmp, folder / listing.name, folder / audio.name, timescale)
         elif path and key and cache:
             with suppress(OSError, sqlite3.Error):
-                entry = listing.parent / "delivery.mp4"
+                entry = listing.parent / f"delivery-{uuid4()}.mp4"
                 path.parent.mkdir(exist_ok=True)
-                shutil.copyfile(tmp, entry)
-                kind = f"delivery:{media.sha256(tmp)}"
-                _publish_delivery(cache, key, kind, entry, path)
+                _publish_delivery(cache, key, tmp, entry, path)
         tmp.replace(out)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 # Seconds a render waits for a chunk another process encodes, plus twice the piece's length.

@@ -454,3 +454,205 @@ def test_retry_copy_aborts_on_failed_write(tmp_path, monkeypatch, short):
     monkeypatch.setattr(type(src), "open", lambda *args: FailedWrite())
     with pytest.raises(OSError):
         renderer._copy_delivery_input(src, tmp_path / "copy.mp4")
+
+
+def test_redirected_cached_mp4_is_rebuilt(delivery):
+    cache, export, out, calls = delivery
+    export()
+    entry = cache.root / "delivery/test.mp4"
+    entry.unlink()
+    entry.symlink_to(out)  # Identical size and digest still don't make this a private cache file.
+    export()
+    assert len(calls) == 2
+    assert out.read_bytes() == b"finished"
+    assert not entry.is_symlink()
+
+
+def test_cache_write_never_overwrites_a_redirected_staging_file(delivery):
+    _, export, out, _ = delivery
+    other = out.parent / "other.mp4"
+    other.write_bytes(b"keep")
+    (out.parent / "delivery.mp4").symlink_to(other)
+    export()
+    assert other.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
+
+
+def test_cached_mp4_replaced_with_pipe_at_open_falls_back(delivery, monkeypatch):
+    cache, export, out, calls = delivery
+    export()
+    entry = cache.root / "delivery/test.mp4"
+    builtin_open = open
+    os_open = os.open
+    swapped = False
+
+    def swap(path):
+        nonlocal swapped
+        if not swapped and path == entry:
+            entry.unlink()
+            os.mkfifo(entry)
+            swapped = True
+
+    def open_file(path, *args, **kwargs):
+        swap(path)
+        return builtin_open(path, *args, **kwargs)
+
+    def open_fd(path, *args, **kwargs):
+        swap(path)
+        return os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", open_file)
+    monkeypatch.setattr(os, "open", open_fd)
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("Blocked opening a replaced cache file"))
+    try:
+        signal.alarm(2)
+        export()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert swapped and len(calls) == 2
+    assert out.read_bytes() == b"finished"
+
+
+def test_cache_hit_checks_written_bytes_before_publication(delivery, monkeypatch):
+    _, export, out, calls = delivery
+    export()
+
+    def corrupt(source, target, length):
+        data = source.read()
+        target.write(bytes(len(data)))
+
+    monkeypatch.setattr(renderer.shutil, "copyfileobj", corrupt)
+    export()
+    assert len(calls) == 2
+    assert out.read_bytes() == b"finished"
+
+
+def test_cache_hit_never_publishes_a_swapped_copy(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    export()
+    out.write_bytes(b"previous")
+    copy = renderer.shutil.copyfileobj
+
+    def swap(source, target, length):
+        copy(source, target, length)
+        replacement = out.parent / "replacement.mp4"
+        replacement.write_bytes(b"unverified")
+        replacement.replace(target.name)
+
+    monkeypatch.setattr(renderer.shutil, "copyfileobj", swap)
+    with pytest.raises(renderer.Refused, match="changed"):
+        export()
+    assert out.read_bytes() == b"previous"
+
+
+def test_output_name_collision_preserves_unowned_file(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    export()
+    monkeypatch.setattr(renderer, "uuid4", lambda: "collision")
+    unrelated = out.parent / "collision.mp4"
+    unrelated.write_bytes(b"keep")
+    export()
+    assert unrelated.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
+
+
+def test_failed_cache_publication_cleans_staging_and_can_retry(delivery, monkeypatch):
+    _, export, out, calls = delivery
+
+    def fail(*args):
+        raise OSError("directory busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "_publish_delivery", fail)
+        export()
+    assert out.read_bytes() == b"finished"
+    assert not list(out.parent.glob("delivery*.mp4"))
+    export()
+    export()
+    assert len(calls) == 2
+
+
+def test_cache_staging_collision_preserves_unowned_file(delivery, monkeypatch):
+    _, export, out, _ = delivery
+    monkeypatch.setattr(renderer, "uuid4", lambda: "collision")
+    unrelated = out.parent / "delivery-collision.mp4"
+    unrelated.write_bytes(b"keep")
+    export()
+    assert unrelated.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
+
+
+def test_cache_publication_rejects_redirected_directory(delivery):
+    cache, export, out, _ = delivery
+    other = out.parent / "other"
+    other.mkdir()
+    unrelated = other / "test.mp4"
+    unrelated.write_bytes(b"keep")
+    (cache.root / "delivery").symlink_to(other, target_is_directory=True)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert unrelated.read_bytes() == b"keep"
+    assert cache.status()["count"] == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_renamed_cache_stage_is_no_longer_owned(delivery, monkeypatch, fail):
+    cache, export, out, _ = delivery
+    monkeypatch.setattr(renderer, "uuid4", lambda: "stage")
+    stage = out.parent / "delivery-stage.mp4"
+    register = cache.register
+
+    def reuse_name(key, kind, path):
+        assert not stage.exists()
+        stage.write_bytes(b"other writer")
+        if fail:
+            raise sqlite3.OperationalError("disk full")
+        register(key, kind, path)
+
+    monkeypatch.setattr(cache, "register", reuse_name)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert stage.read_bytes() == b"other writer"
+    assert (cache.root / "delivery/test.mp4").exists() == (not fail)
+
+
+def test_cache_rollback_stays_in_open_directory(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    moved = cache.root / "moved"
+    other = out.parent / "other"
+    other.mkdir()
+
+    def redirect_and_fail(key, kind, path):
+        path.parent.rename(moved)
+        (other / path.name).hardlink_to(moved / path.name)
+        path.parent.symlink_to(other, target_is_directory=True)
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(cache, "register", redirect_and_fail)
+    export()
+    assert out.read_bytes() == b"finished"
+    assert (other / "test.mp4").read_bytes() == b"finished"
+    assert not (moved / "test.mp4").exists()
+
+
+def test_cache_wrapper_failure_releases_staging_file(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    opened = []
+    fdopen = os.fdopen
+
+    def fail(fd, mode, **kwargs):
+        if mode == "wb":
+            opened.append(fd)
+            raise OSError("wrapper failed")
+        return fdopen(fd, mode, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", fail)
+    monkeypatch.setattr(renderer, "open", fail, raising=False)
+    export()
+    [fd] = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert not list(out.parent.glob("delivery-*.mp4"))
+    assert cache.status()["count"] == 0
+    assert out.read_bytes() == b"finished"
