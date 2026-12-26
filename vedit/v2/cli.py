@@ -13,7 +13,7 @@ from functools import cache
 from itertools import islice
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import msgspec
@@ -40,6 +40,9 @@ from .snapshot import comment_snapshot
 from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, read_project_bytes, save
 from .tools.registry import Result, ToolCtx, ToolServices, ToolSpec, discover
 from .views import camera_findings, compare_view, inspect_view, missing_files, show, span_frames
+
+if TYPE_CHECKING:
+    from .render import Stamps
 
 
 def success(
@@ -515,18 +518,6 @@ def dispatch(args: Namespace) -> dict[str, object]:
         return execute(args, root, editing.close)
 
 
-def _inputs_unchanged(record: dict[str, object], t: CompiledTimeline) -> bool:
-    """The same revision can read replaced media. Receipts from before the inputs field cannot tell."""
-    if "inputs" not in record:
-        return True
-    from .render import input_stamps
-
-    stored = record["inputs"]
-    current = input_stamps(t)
-    # JSON stores each stamp as a list.
-    return isinstance(stored, dict) and stored == {name: stamp and list(stamp) for name, stamp in current.items()}
-
-
 def _measure_render(path: Path, t: CompiledTimeline) -> tuple[float, float]:
     """Loudness and peak of a render whose streams and frames match the timeline."""
     try:
@@ -625,7 +616,9 @@ class StaleRender(HardCheck):
         self.reason = reason
 
 
-def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimeline) -> tuple[Path, tuple[int, ...]]:
+def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimeline) -> tuple[Path, tuple[int, ...], "Stamps"]:
+    from .render import input_stamps
+
     try:
         # Both reads hold the locks and must reject replacement pipes without blocking.
         record = msgspec.json.decode(read_project_bytes(receipt), type=dict[str, object])
@@ -649,9 +642,11 @@ def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimelin
         or ("output" in record and record["output"] != list(saved_stamp(stamp)))
     ):
         raise StaleRender("Render file changed or was replaced", alt)
-    if not _inputs_unchanged(record, t):
+    # Legacy receipts cannot vouch for earlier media, but even then the inputs must stay stable across the scan.
+    current = input_stamps(t)
+    if "inputs" in record and record["inputs"] != {name: stamp and list(stamp) for name, stamp in current.items()}:
         raise StaleRender("Source media changed or is missing", alt)
-    return path, stamp
+    return path, stamp, current
 
 
 def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[str, object]:
@@ -761,11 +756,11 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             data.update(audio_analyzed=True, sound_jumps=len(jumps), analyzed_joins=len(records))
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
-            path, stamp = _checked_output(receipt, doc.rev, args.alt, t)
+            path, stamp, inputs = _checked_output(receipt, doc.rev, args.alt, t)
 
             def check_again() -> None:
                 try:
-                    if _checked_output(receipt, doc.rev, args.alt, t) == (path, stamp):
+                    if _checked_output(receipt, doc.rev, args.alt, t) == (path, stamp, inputs):
                         return
                 except StaleRender:
                     pass
