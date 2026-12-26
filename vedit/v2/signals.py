@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
+from typing import NamedTuple
 
 import msgspec
 import numpy as np
@@ -107,6 +108,14 @@ def cached_loud_peaks(
     return []
 
 
+def _stored_fingerprint(cache: Cache, path: Path) -> str | None:
+    """The fingerprint this file already has, without reading the file to make one."""
+    size, mtime_ns, dev, ino, ctime_ns = file_stamp(path)
+    query = "SELECT sha FROM fingerprints WHERE (dev,ino,size,mtime_ns,ctime_ns)=(?,?,?,?,?)"
+    row = cache.db.execute(query, (dev, ino, size, mtime_ns, ctime_ns)).fetchone()
+    return str(row[0]) if row else None
+
+
 def _curve(
     cache: Cache,
     root: Path,
@@ -115,13 +124,25 @@ def _curve(
     tile: int | None,
     *,
     missing: dict[str, Job] | None = None,
+    unhashed: set[Path] | None = None,
 ) -> list[float] | None:
-    """Read a curve, decoding it on a cache miss. With `missing`, record the miss there instead of decoding."""
+    """Read a curve, decoding it on a cache miss. With `missing`, record the miss there instead of decoding.
+
+    A source without a stored digest is looked up by hashing the whole file. With `unhashed`, record the file there instead.
+    """
     path = root / src.media
     if not path.is_file():
         return None
     try:
-        sha = _identity(path, src.sha256) if src.sha256 else cache.file_fingerprint(path)
+        if src.sha256:
+            sha = _identity(path, src.sha256)
+        elif unhashed is None:
+            sha = cache.file_fingerprint(path)
+        elif (stored := _stored_fingerprint(cache, path)) is not None:
+            sha = stored
+        else:
+            unhashed.add(path)
+            return None
         key = _signal_key(sha, kind, tile)
         file = cache.root / f"{key}.json"
         try:
@@ -156,7 +177,9 @@ def analyze_timeline(
     max_buckets: int = 240,
     curve: Callable[[Cache, Path, SourceTrack, str, int | None], list[float] | None] | None = None,
 ) -> Signals:
-    read = curve or _curve
+    """Integrate every curve on the program clock. Without `curve`, first decode the missing ones in parallel."""
+    if curve is None:
+        return measure_timeline(t, root, max_buckets).signals
     if t.frames <= 0:
         return Signals(bucket_s=0.5, audio=[], motion=[])
     duration = t.frames / t.fps
@@ -192,7 +215,7 @@ def analyze_timeline(
                 stop = min(last, base + TILE_BUCKETS) if tile is not None else last
                 key = (src.media, kind, tile)  # Two paths with one stored digest can hold different files.
                 if key not in curves:
-                    curves[key] = read(cache, root, src, kind, tile)
+                    curves[key] = curve(cache, root, src, kind, tile)
                 values = curves[key]
                 if values is not None:
                     seen[kind] = True
@@ -216,13 +239,67 @@ def analyze_timeline(
     )
 
 
+class Measured(NamedTuple):
+    """Signals and how many of their curves are in. While `done` is below `total`, a gap in the signals is not silence."""
+
+    signals: Signals
+    done: int
+    total: int
+
+
+def _scan(t: CompiledTimeline, root: Path, max_buckets: int) -> tuple[Measured, dict[str, Job], set[Path]]:
+    """Integrate the cached curves without reading any footage. Also return the curves to decode and the files to hash first."""
+    missing: dict[str, Job] = {}
+    unhashed: set[Path] = set()
+    done = total = 0
+
+    def read(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
+        nonlocal done, total
+        jobs: dict[str, Job] = {}
+        files: set[Path] = set()
+        values = _curve(cache, root, src, kind, tile, missing=jobs, unhashed=files)
+        missing.update(jobs)
+        unhashed.update(files)
+        total += 1
+        done += not (jobs or files)
+        return values
+
+    signals = analyze_timeline(t, root, max_buckets, read)
+    return Measured(signals, done, total), missing, unhashed
+
+
+def measure_timeline(
+    t: CompiledTimeline, root: Path, max_buckets: int = 240, *, budget_s: float | None = None, cache_only: bool = False
+) -> Measured:
+    """Decode the missing curves in parallel, then integrate. Every finished curve is cached, so the next call continues from there.
+
+    After `budget_s` nothing new starts, but what is already running finishes. With `cache_only`, no footage is read at all.
+    """
+    deadline = None if budget_s is None else time.monotonic() + budget_s
+    measured, missing, unhashed = _scan(t, root, max_buckets)
+    if cache_only or not (missing or unhashed):
+        return measured
+    if unhashed:
+        # Hash each file once here, rather than in every worker that decodes a part of it.
+        cache = Cache(root)
+        with contextlib.closing(cache.db):
+            for path in sorted(unhashed):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                with contextlib.suppress(OSError):
+                    cache.file_fingerprint(path)
+        _, missing, _ = _scan(t, root, max_buckets)
+    CurveWorker(root, threading.Event()).finish(missing, deadline)
+    return _scan(t, root, max_buckets)[0]
+
+
 def _worker_limit() -> int:
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     return max(1, min(4, cores // 2))  # Each motion decode uses two threads.
 
 
 class CurveWorker:
-    """Decode missing curves behind the stage, each one once however many pages ask."""
+    """Decode missing curves in parallel, each one once however many pages ask."""
 
     def __init__(self, root: Path, stop: threading.Event) -> None:
         self.root = root
@@ -264,6 +341,23 @@ class CurveWorker:
             motion=[] if missing["motion"] else signals["motion"],
         )
         return partial, generation
+
+    def finish(self, jobs: dict[str, Job], deadline: float | None = None) -> None:
+        """Decode these curves and wait for them. Past the deadline no new decode starts, but running ones finish and are cached."""
+        if not jobs or (deadline is not None and time.monotonic() >= deadline):
+            return
+        try:
+            self._request(jobs)
+            with self.lock:
+                live = [*self.threads]
+            for thread in live:
+                thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
+            self.stop.set()
+            for thread in live:
+                thread.join()
+        except BaseException:
+            self.close()
+            raise
 
     def _request(self, *groups: dict[str, Job]) -> None:
         with self.lock:

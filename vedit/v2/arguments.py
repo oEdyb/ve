@@ -1,6 +1,7 @@
 import argparse
+import shlex
 from pathlib import Path
-from typing import Never
+from typing import Any, Never
 
 from .core.schema import PRESETS, Refused, clean_msg, valid_agent
 
@@ -11,10 +12,34 @@ class Help(Exception):
 
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
-        raise Refused(message, "ve --help")
+        raise Refused(message, f"{self.prog} --help")
+
+    def parse_known_args(self, *args: Any, **kwargs: Any) -> tuple[Any, list[str]]:
+        # A subcommand normally hands its unknown options up to the top-level parser, which would point at the wrong help.
+        known, unknown = super().parse_known_args(*args, **kwargs)
+        if unknown:
+            self.error(f"unrecognized arguments: {' '.join(unknown)}")
+        return known, unknown
 
     def print_help(self, file: object = None) -> None:
         raise Help(self.format_help())
+
+
+def _check_target(args: argparse.Namespace) -> None:
+    """Refuse a target the show mode would ignore, so nobody reads the full listing as a filtered one."""
+    mode: str = args.mode
+    if args.target is None or mode in ("at", "comments", "joins", "unused"):
+        return
+    value = shlex.quote(args.target)
+    fix = {
+        "sections": f"ve review section {value}",
+        "digest": f"ve review section {value}",
+        "words": f"ve show words --search {value}",
+        "index": f"ve show index --search {value}",
+        "cuts": f"ve show cuts --span {value}",
+        "tracks": f"ve show tracks --span {value}",
+    }.get(mode, f"ve show {mode}")
+    raise Refused(f"ve show {mode} takes no target, got {args.target}", fix)
 
 
 def parse() -> argparse.Namespace:
@@ -66,6 +91,9 @@ def parse() -> argparse.Namespace:
     show.add_argument("--span")
     show.add_argument("--limit", type=int, help="Maximum rows to return")
     show.add_argument("--rev", type=int)
+    pace = show.add_mutually_exclusive_group()
+    pace.add_argument("--quick", action="store_true", help="Map from cached signals only, without decoding footage")
+    pace.add_argument("--wait", action="store_true", help="Map after decoding all footage, however long it takes")
     comment = verbs.add_parser("comment")
     modes = comment.add_subparsers(dest="mode", required=True)
     for mode in ("add", "reply", "resolve", "reopen"):
@@ -138,7 +166,7 @@ def parse() -> argparse.Namespace:
     for p in (edit, review, show, look, listen, play, render, export, check):
         p.add_argument("--alt")
     cache = verbs.add_parser("cache")
-    cache.add_argument("mode", choices=["status", "gc", "verify"])
+    cache.add_argument("mode", nargs="?", default="status", choices=["status", "gc", "verify"])
     cache.add_argument("--max-gb", type=float, default=10)
     for sub in verbs.choices.values():
         sub.add_argument("-C", "--project", type=Path, default=argparse.SUPPRESS)
@@ -153,8 +181,12 @@ def parse() -> argparse.Namespace:
     if args.verb == "review" and (args.mode or args.pack) and not args.name:
         raise Refused("Expected section name", "ve review section NAME")
     if args.verb in ("review", "show") and args.mode in ("index", "section", "digest", None) and args.limit is not None and args.limit < 1:
-        raise Refused("Expected positive limit", "ve review --help")
+        raise Refused("Expected positive limit", f"ve {args.verb} --help")
     if args.verb == "show":
+        _check_target(args)
+        if (args.quick or args.wait) and args.mode != "map":
+            flag = "--quick" if args.quick else "--wait"
+            raise Refused(f"{flag} requires map", f"ve show map {flag}")
         if (args.unused or args.kind or args.source) and args.mode != "index":
             raise Refused("Expected index mode", "ve show index")
         if args.analyze and args.mode != "joins":

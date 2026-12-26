@@ -68,12 +68,13 @@ def test_sparse_tiles_and_audio_cache(tmp_path, monkeypatch):
             return SimpleNamespace(stdout=np.ones(8000, np.float32).tobytes())
         inputs = args[: args.index("-i")]
         assert inputs[inputs.index("-threads") + 1] == "2"
-        seeks.append((float(inputs[inputs.index("-ss") + 1]), float(inputs[inputs.index("-t") + 1])))
-        return SimpleNamespace(stdout=b"".join(bytes([i * 2]) * (64 * 36) for i in range(120 + int(len(seeks) > 1))))
+        seek_s = float(inputs[inputs.index("-ss") + 1])
+        seeks.append((seek_s, float(inputs[inputs.index("-t") + 1])))
+        return SimpleNamespace(stdout=b"".join(bytes([i * 2]) * (64 * 36) for i in range(120 + int(seek_s > 0))))
 
     monkeypatch.setattr(media, "run", decode)
     assert analyze_timeline(t, tmp_path)["motion"] == [1, 1, 1, 1]
-    assert seeks == [(0, 30), (899.75, 30.25)]
+    assert sorted(seeks) == [(0, 30), (899.75, 30.25)]
     monkeypatch.setattr(media, "run", lambda *a, **kw: pytest.fail("decoded again"))
     assert analyze_timeline(t, tmp_path)["motion"] == [1, 1, 1, 1]
     assert cached_loud_peaks(tmp_path, src, 0, 1)[0]["pin"] == "c0@0.00s"
