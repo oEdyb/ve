@@ -1,8 +1,10 @@
+import errno
 import fcntl
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -176,11 +178,36 @@ class Cache:
         try:
             if not path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
                 return False
-            path.unlink(missing_ok=True)
+            self._unlink_inside(path)
         except (OSError, RuntimeError):
             return False
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
+
+    def _unlink_inside(self, path: Path) -> None:
+        """Remove a cache entry through descriptors pinned from the cache root.
+
+        A folder swapped for a symlink after the check above must not redirect removal outside the cache.
+        """
+        for anchor in (self.root.absolute(), self.root.resolve()):
+            if path.is_relative_to(anchor):
+                parts = path.relative_to(anchor).parts
+                break
+        else:
+            raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
+        if not parts or ".." in parts:
+            raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
+        folder = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for name in parts[:-1]:
+                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                os.close(folder)
+                folder = inner
+            with suppress(FileNotFoundError):
+                # Unlinking never follows the final name, so a symlink entry loses only the link.
+                os.unlink(parts[-1], dir_fd=folder)
+        finally:
+            os.close(folder)
 
     def keep_recent(self, kind: str, count: int) -> None:
         """Remove all but the count most recently used unpinned artifacts whose kind starts with kind."""

@@ -475,3 +475,38 @@ def test_chunk_checks_all_inputs_before_each_commit(tmp_path, timeline, chunks, 
     with pytest.raises(renderer.Refused, match="An input changed"):
         chunks(inputs, encoder)
     assert len(used(tmp_path)) == (1 if change == "link" else 0)
+
+
+@pytest.mark.parametrize("cleanup", ["retention", "gc"])
+def test_eviction_never_follows_a_folder_swapped_in_after_the_check(tmp_path, monkeypatch, cleanup):
+    from pathlib import Path
+
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    outside.mkdir()
+    unrelated = outside / "old.m4a"
+    unrelated.write_bytes(b"keep me")
+    cache = Cache(project)
+    entry = cache.soundtrack("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"old")
+    cache.register("old", "audio:old", entry)
+    real = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        resolved = real(self, *args, **kwargs)
+        if self == entry and not entry.parent.is_symlink():
+            # Another process swaps the folder between the containment check and the removal.
+            entry.parent.rename(entry.parent.with_name("audio.moved"))
+            entry.parent.symlink_to(outside)
+        return resolved
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    try:
+        if cleanup == "retention":
+            cache.keep_recent("audio:", 0)
+        else:
+            assert cache.evict_lru(0) == []
+        assert unrelated.read_bytes() == b"keep me"
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
