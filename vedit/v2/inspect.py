@@ -113,7 +113,7 @@ def _packet_audio(packets: list[_Packet], source: Path, start: float, duration: 
     return str(dest)
 
 
-def _write_packets(packets: list[_Packet]) -> None:
+def _write_packets(packets: list[_Packet], *, paired_audio: bool = False) -> None:
     def write(batch: list[_Packet]) -> None:
         nonlocal batch_size
         args: list[str | Path] = ["ffmpeg", "-v", "error", "-y", "-filter_threads", "1"]
@@ -126,6 +126,9 @@ def _write_packets(packets: list[_Packet]) -> None:
         for i, (_, _, duration, dest) in enumerate(batch):
             if len(batch) > 1:
                 args.extend(["-map", f"{i}:a:0", "-map_metadata", str(i), "-map_chapters", str(i)])
+            elif paired_audio:
+                # Match the mixer's [input:a] selection even when the camera marks another stream as default.
+                args.extend(["-map", "0:a:0"])
             args.extend(["-t", str(duration), "-vn", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", dest])
         try:
             media.run(args)
@@ -154,7 +157,7 @@ def _write_packets(packets: list[_Packet]) -> None:
         return head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:] == b"WAVE"
 
     # Independent seeks and resamplers, bounded open files. Only map streams
-    # explicitly for WAV so other containers keep automatic track selection.
+    # across inputs for WAV. Unpaired containers keep automatic track selection.
     # FFmpeg holds an input and output per clip alongside stdin, stdout and stderr.
     # Leave two extra descriptors free. An indeterminate limit keeps the usual cap.
     limit = os.sysconf("SC_OPEN_MAX")
@@ -284,7 +287,7 @@ def listen_joins(t: CompiledTimeline, folder: Path, target: str | None = None) -
                 row.update(dur_s=(last - first) / RATE, reel_start_s=reel.tell() / RATE)
                 reel.writeframes(wav.readframes(last - first))
             rows.append(row)
-        _write_packets(packets)
+        _write_packets(packets, paired_audio=bool(t.doc.over.get("paired_audio")))
 
     index = folder / "index.json"
     atomic(index, rows)
