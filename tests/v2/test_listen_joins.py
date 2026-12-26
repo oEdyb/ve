@@ -312,3 +312,18 @@ def test_packet_batch_exceeds_argument_limit(tmp_path):
     with patch.object(media, "run", side_effect=PermissionError()) as run, pytest.raises(PermissionError):
         inspect._write_packets(packets)
     assert run.call_count == 1
+
+
+@pytest.mark.parametrize("protocol", ["file", "concat"])
+def test_raw_join_keeps_explicit_local_source(tmp_path, monkeypatch, protocol):
+    monkeypatch.chdir(tmp_path)
+    local = f"./{protocol}:take.wav"
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=4", local])
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=d=4", "take.wav"])
+    doc = ProjectDoc(
+        sources={"s": SourceTrack("s", "screen", local, duration_s=4, audio=True)},
+        cuts=(CutItem("k1", "s", "0s", "1s"), CutItem("k2", "s", "2s", "3s")),
+    )
+    row = inspect.listen_joins(compile_timeline(doc, {}), tmp_path)["joins"][0]
+    assert samples(row["left_raw_wav"]).any()
+    assert samples(row["right_raw_wav"]).any()
