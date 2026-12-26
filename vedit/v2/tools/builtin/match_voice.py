@@ -1,4 +1,5 @@
 import math
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -8,7 +9,7 @@ from msgspec.structs import replace
 from vedit import media
 from vedit.v2.core.ops import effect_slot
 from vedit.v2.core.schema import Op, Refused
-from vedit.v2.core.timeline import audio_sources, source_mix
+from vedit.v2.core.timeline import Shot, audio_sources, source_mix
 from vedit.v2.inspect import audio_slice
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec
 
@@ -50,10 +51,18 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     t = replace(t, pins=tuple(pin for pin in t.pins if effect_slot(pin[0]) not in slots))
     levels: dict[str, dict[str, float]] = {}
     skipped: list[str] = []
-    with TemporaryDirectory() as folder:
-        for shot in t.shots:
+
+    def measure_shot(shot: Shot) -> dict[str, float] | None:
+        with TemporaryDirectory() as folder:
             clip = audio_slice(replace(t, shots=(shot,)), shot.start_frame / t.fps, shot.end_frame / t.fps, Path(folder))
-            level = measure(clip)
+            return measure(clip)
+
+    # Each worker holds decoded PCM and analysis arrays. Keep long takes serial
+    # and consume each run in timeline order so the first audible cut stays the reference.
+    for short, group in groupby(t.shots, key=lambda s: s.end_frame - s.start_frame <= 60 * t.fps):
+        shots = list(group)
+        results = media.parallel(measure_shot, shots) if short and len(shots) > 1 else map(measure_shot, shots)
+        for shot, level in zip(shots, results, strict=True):
             if level is not None:
                 levels[shot.id] = level
             else:

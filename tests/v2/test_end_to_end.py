@@ -564,3 +564,40 @@ def test_schema_teaches_trim_and_text_duration(cli, tmp_path):
     cli("do", "edge k1 end c0@1.5s", "text 0s Hello dur=1s")
     assert len(load(tmp_path).cuts) == 1
     assert cli("show", "at", "0.5s")["active"][0]["to_f"] == 30
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_match_voice_overlaps_short_cuts_in_timeline_order(cli, monkeypatch, fail):
+    from threading import Event
+
+    from vedit.v2 import inspect
+    from vedit.v2.core.schema import Refused
+
+    cli("init", video("a.mp4"), video("b.mp4", 0.5), "--preset", "short")
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    second_done = Event()
+    render_slice = inspect.audio_slice
+    clips = []
+
+    def out_of_order(t, start, end, folder):
+        clip = render_slice(t, start, end, folder)
+        clips.append(clip)
+        if t.shots[0].id == "k1":
+            assert second_done.wait(timeout=5)
+        else:
+            second_done.set()
+        if fail:
+            raise Refused(f"Failed {t.shots[0].id}", "Retry")
+        return clip
+
+    monkeypatch.setattr(inspect, "audio_slice", out_of_order)
+    before = Path("ve.json").read_bytes()
+    if fail:
+        assert cli("run", "match-voice", code=2)["error"] == "Failed k1"
+    else:
+        result = cli("run", "match-voice", "--dry")
+        assert result["reference"] == "k1"
+        assert list(result["clips"]) == ["k1", "k2"]
+        assert result["clips"]["k2"]["gain_db"] == pytest.approx(6.02, abs=0.15)
+    assert Path("ve.json").read_bytes() == before
+    assert len(clips) == 2 and not any(p.exists() for p in clips)
