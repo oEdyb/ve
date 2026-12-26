@@ -79,16 +79,22 @@ def test_partial_envelope(doc, tmp_path):
     assert pcm(58, 63) == pcm(0, 120)[58 * 6400 : 63 * 6400]
 
 
+@pytest.mark.parametrize("gain", [False, True])
 @pytest.mark.parametrize("channels", [1, 2])
 @pytest.mark.parametrize("start", [3.123456, 4.995])
-def test_late_pcm_preview_seeks_and_keeps_fade_clock(doc, tmp_path, monkeypatch, channels, start):
+def test_late_pcm_preview_seeks_and_keeps_fade_clock(doc, tmp_path, monkeypatch, channels, start, gain):
     from vedit.v2 import render as renderer
+    from vedit.v2.core.ops import apply_ops, parse_op
     from vedit.v2.inspect import audio_slice
 
     path = tmp_path / "take.wav"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=8:seed=17", "-ac", str(channels), path])
     source = replace(doc.sources["sys"], path=str(path), offset_s=0.01235)
-    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "1s", "6s"),)), {})
+    doc = replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "1s", "6s"),))
+    if gain:
+        gains = [parse_op("audio-fx k1 gain=-3dB"), parse_op("audio-fx k1 gain=2dB layer=match")]
+        doc = apply_ops(replace(doc, state="ingested"), gains)[0]
+    t = compile_timeline(doc, {})
     seeks = []
     original = renderer._input
 
@@ -123,7 +129,7 @@ def test_seek_requires_complete_native_pcm(tmp_path):
     assert not _seekable_pcm(tmp_path / "missing.wav", 1)
 
 
-@pytest.mark.parametrize("speed, effect", [(1.5, False), (1, True)])
+@pytest.mark.parametrize("speed, effect", [(1.5, None), (1, "audio-fx 2s gain=-3 dur=1s"), (1, "audio-fx k1 gain=-3 ramp=3s")])
 def test_preview_keeps_history_for_tempo_and_gain(doc, tmp_path, monkeypatch, speed, effect):
     from vedit.v2 import render as renderer
     from vedit.v2.core.ops import apply_ops, parse_op
@@ -134,7 +140,7 @@ def test_preview_keeps_history_for_tempo_and_gain(doc, tmp_path, monkeypatch, sp
     source = replace(doc.sources["sys"], path=str(path))
     doc = replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s", speed=speed),))
     if effect:
-        doc = apply_ops(replace(doc, state="ingested"), [parse_op("audio-fx 2s gain=-3 dur=1s")])[0]
+        doc = apply_ops(replace(doc, state="ingested"), [parse_op(effect)])[0]
     monkeypatch.setattr(renderer, "_seekable_pcm", lambda *_: pytest.fail("Stateful audio must keep the original input"))
     audio_slice(compile_timeline(doc, {}), 2.5, 3.5, tmp_path)
 

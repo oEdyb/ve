@@ -423,10 +423,10 @@ def _mix(
         a, b = program or (first, last)
         muted_from, muted_to = max(a, lo), min(b, hi)
         # A late preview of a long take otherwise decodes every sample before the requested range.
-        # Keep the original clock for fades. Timed effects and tempo changes depend on packet boundaries or history.
+        # Constant gains need no history. Keep the original clock for fades and preserve packet boundaries for timed effects.
         skip = 0
         pinned = None
-        if pcm is not None and left - lo >= RATE and shot.speed == 1 and not plan.effects:
+        if pcm is not None and left - lo >= RATE and shot.speed == 1 and not any(_timed(e, span) for e in plan.effects):
             pinned = pcm.pin(Path(src.media), right - span.origin)
         if pinned is not None:
             # Leave a partial packet for atrim so fades see the same packet timestamps as a full decode.
