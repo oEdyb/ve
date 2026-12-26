@@ -13,14 +13,16 @@ from .core.comments import Change, Comment, CommentBook, Words
 from .core.schema import Finding, Refused
 from .core.timeline import CompiledTimeline
 from .snapshot import comment_snapshot
-from .store import atomic, now_utc
+from .store import atomic, now_utc, read_project_bytes
 
 
 def load_book(root: Path) -> CommentBook:
     try:
-        book = msgspec.json.decode((root / ".ve/comments.json").read_bytes(), type=CommentBook)
+        book = msgspec.json.decode(read_project_bytes(root / ".ve/comments.json"), type=CommentBook)
     except FileNotFoundError:
         return CommentBook()
+    except (OSError, Refused) as e:
+        raise Refused("Cannot read comments.json", "Restore .ve/comments.json from backup") from e
     except msgspec.DecodeError as e:
         raise Refused("Corrupt comments.json", "Restore .ve/comments.json from backup") from e
     if book.v != 1:
