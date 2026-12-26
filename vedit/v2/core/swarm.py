@@ -141,13 +141,23 @@ def check_scope(
                 raise Refused(f"Out of scope: edit ripples {cid}", "ve show cuts")
 
 
+def _check_pair(field: str, left: Pin, right: Pin) -> None:
+    x, a, b = left
+    y, c, d = right
+    if x.name == "audio-fx" and x.args[0] == y.args[0]:
+        raise Conflict(f"audio-fx target {x.args[0]} ({x.id}, {y.id})", TRACKS)
+    if max(a, c) < min(b, d):
+        raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
+
+
 def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
     by_field: dict[str, list[Pin]] = {}
     for pin in right:
         by_field.setdefault(FIELDS[pin[0].name], []).append(pin)
 
     coverage: dict[tuple[str, str, str], tuple[list[Pin], list[Interval], set[str]]] = {}
-    for x, a, b in left:
+    for incoming in left:
+        x, a, b = incoming
         field = FIELDS[x.name]
         candidates = by_field.get(field)
         if not candidates:
@@ -161,22 +171,21 @@ def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
                 for pin in candidates:
                     other_lane, other_target, other_track = effect_slot(pin[0])
                     if lane == other_lane and {track, other_track} != {"microphone", "system"}:
+                        _check_pair(field, incoming, pin)
                         compatible.append(pin)
                         targets.add(other_target)
                 candidates = compatible
             coverage[key] = candidates, merge((c, d) for _, c, d in candidates), targets
+            if field == "audio_fx":
+                continue
         candidates, spans, targets = coverage[key]
         same_target = x.name == "audio-fx" and target in targets
         end = bisect_left(spans, (b,))
         if not same_target and (not end or spans[end - 1][1] <= a or b <= a):
             continue
 
-        # Preserve edit order in the first conflict reported to the caller.
-        for y, c, d in candidates:
-            if same_target and target == y.args[0]:
-                raise Conflict(f"audio-fx target {target} ({x.id}, {y.id})", TRACKS)
-            if max(a, c) < min(b, d):
-                raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
+        for pin in candidates:
+            _check_pair(field, incoming, pin)
 
 
 def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets: Iterable[str], words: Words) -> None:
