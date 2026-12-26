@@ -262,3 +262,50 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
             assert out.read_bytes() == b"previous"
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, links):
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    listing, audio, out = (tmp_path / name for name in ("list.txt", "audio.m4a", "out.mp4"))
+    audio.write_bytes(b"audio")
+    first = tmp_path / "first.mp4"
+    first.write_bytes(b"one")
+    (tmp_path / "again.mp4").hardlink_to(first)
+    (tmp_path / "other.mp4").write_bytes(b"two")
+    listing.write_text("".join(f"file {name}.mp4\nduration 0.500000\n" for name in ("first", "other", "again")))
+    shared = tmp_path / "shared.mp4"
+    shared.hardlink_to(first)
+    copy = renderer.shutil.copyfile
+    copied = []
+
+    def limited_copy(src, dst):
+        if src.suffix == ".mp4":
+            if links and len(copied) == 2:
+                raise OSError(28, "No space left on device")
+            copied.append(src)
+        return copy(src, dst)
+
+    def join(tmp, manifest, sound, timescale):
+        if manifest == listing:
+            shared.unlink()  # Concurrent eviction changes ctime, forcing the private retry.
+        else:
+            assert not (manifest.parent / "first.mp4").samefile(first)
+            first.write_bytes(b"bad")
+        clips = [manifest.parent / line[5:] for line in manifest.read_text().splitlines() if line.startswith("file ")]
+        tmp.write_bytes(b"".join(clip.read_bytes() for clip in clips))
+
+    def unsupported(*args):
+        raise OSError("Hardlinks unavailable")
+
+    if not links:
+        monkeypatch.setattr(os, "link", unsupported)
+    monkeypatch.setattr(renderer.shutil, "copyfile", limited_copy)
+    monkeypatch.setattr(renderer, "_join", join)
+    cache = renderer.Cache(tmp_path)
+    try:
+        renderer._mux(timeline, out, listing, audio, cache, b"build")
+        assert out.read_bytes() == b"onetwoone"
+        assert len(copied) == (2 if links else 3)
+    finally:
+        cache.db.close()
