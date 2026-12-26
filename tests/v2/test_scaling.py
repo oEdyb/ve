@@ -356,3 +356,24 @@ def test_index_span_maps_each_shot_once(monkeypatch, tmp_path):
     result = views.show(t, args, {}, tmp_path)
     assert [(e.start, e.end) for e in result["events"]] == [(2, 2.1), (10.4, 10.6)]
     assert len(calls) <= 2 * len(t.shots)
+
+
+def test_video_span_visits_only_active_screen_plates(monkeypatch):
+    from vedit.v2 import render
+
+    n = 80
+    t = pinned(*[(f"p{i}", "place", i, i + 1, "depth=screen") for i in reversed(range(n))], lengths=(20,) * 4)
+    visits = 0
+    original = render.screen_plate
+
+    def counted(op):
+        nonlocal visits
+        visits += 1
+        return original(op)
+
+    monkeypatch.setattr(render, "screen_plate", counted)
+    monkeypatch.setattr(render, "plate_input", lambda *_: ("plate.png", 0, 1, "null"))
+    filters = []
+    render._video_span(t, 0, n, 100, 100, "30", filters, lambda *_: 1, lambda *_: 0, render._CursorFocus())
+    assert [f for f in filters if f.startswith("[1:v]")] == [f"[1:v]null[screen{i}_{n - i - 1}]" for i in range(n)]
+    assert visits <= 2 * n
