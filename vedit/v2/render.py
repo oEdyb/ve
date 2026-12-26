@@ -1249,28 +1249,30 @@ def _soundtrack(
     tools = tools or _tools()
     key = _audio_key(t, start, stop, tools)
     path = cache.soundtrack(key or "")
-    if key and cache.reusable(key, path):
-        cached = folder / "cached.m4a"
-        # A concurrent gc may remove the entry between these steps.
-        with suppress(FileNotFoundError):
-            cached.hardlink_to(path)
-            # Stream copy would carry damaged audio into the export. The kind column holds the hash, so older ve reads the same index.
-            kind = f"audio:{media.sha256(cached)}"
-            if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
-                cache.register(key, kind, path)
-                return cached
+    # Cache reads and publication are optional. A failed link or a changed entry must still allow a fresh mix.
+    with suppress(OSError, sqlite3.Error):
+        if key and cache.reusable(key, path):
+            cached = folder / "cached.m4a"
+            os.link(path, cached, follow_symlinks=False)
+            with suppress(OSError, sqlite3.Error, Refused):
+                # Stream copy would carry damaged audio into the export. The kind column holds the hash.
+                kind = f"audio:{_delivery_digest(cached)[1]}"
+                if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
+                    cache.register(key, kind, path)
+                    return cached
+            cached.unlink()
     master, encoded = folder / "master.wav", folder / "master.m4a"
     _span(t, master, start, stop, proxy, "", project_dir=root)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
-        path.parent.mkdir(exist_ok=True)
-        entry = folder / "entry.m4a"
-        entry.hardlink_to(encoded)
-        entry.replace(path)
-        with suppress(FileNotFoundError):
+        with suppress(OSError, sqlite3.Error):
+            path.parent.mkdir(exist_ok=True)
+            entry = folder / "entry.m4a"
+            entry.hardlink_to(encoded)
+            entry.replace(path)
             cache.register(key, f"audio:{media.sha256(encoded)}", path)
-        cache.keep_recent("audio:", SOUNDTRACKS)
+            cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
 

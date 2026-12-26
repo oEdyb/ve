@@ -14,7 +14,8 @@ from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
 from vedit.v2.core.timeline import compile_timeline
 
 
-def test_repeat_delivery(tmp_path, monkeypatch):
+@pytest.fixture
+def video_export(tmp_path, monkeypatch):
     source = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-c:v", "libx264", source])
     monkeypatch.setattr(renderer, "_encoders", lambda _: ["libx264"])
@@ -36,6 +37,88 @@ def test_repeat_delivery(tmp_path, monkeypatch):
         )
         return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg").read_bytes()
 
+    return export, calls
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "fifo", "directory"])
+def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, monkeypatch, replacement):
+    export, _ = video_export
+    good = export([1, 2])
+    [track] = (tmp_path / ".ve/cache/audio").glob("*.m4a")
+    original = tmp_path / "original.m4a"
+    reusable = renderer.Cache.reusable
+
+    def redirect(cache, key, path):
+        found = reusable(cache, key, path)
+        if path == track and found:
+            path.rename(original)
+            if replacement == "fifo":
+                os.mkfifo(path)
+            elif replacement == "directory":
+                path.mkdir()
+            else:
+                path.symlink_to(original)
+        return found
+
+    link = os.link
+
+    def follow_by_default(src, dst, **kwargs):
+        # Some systems follow the source symlink unless explicitly told otherwise.
+        if src == track and kwargs.get("follow_symlinks", True):
+            src = track.resolve()
+        return link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", follow_by_default)
+    monkeypatch.setattr(renderer.Cache, "reusable", redirect)
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("Blocked reading the cached soundtrack"))
+    try:
+        signal.alarm(30)
+        assert export([1, 2]) == good
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    if replacement == "directory":
+        assert track.is_dir()
+    else:
+        assert track.is_file() and not track.is_symlink()
+        assert track.read_bytes() == original.read_bytes()
+
+
+@pytest.mark.parametrize("failure", ["link", "register"])
+def test_soundtrack_cache_failure_still_delivers_fresh_audio(video_export, tmp_path, monkeypatch, failure):
+    export, _ = video_export
+    good = export([1, 2])
+    [track] = (tmp_path / ".ve/cache/audio").glob("*.m4a")
+    link = os.link
+    register = renderer.Cache.register
+    span = renderer._span
+    mixes = []
+
+    def protected_link(src, dst, **kwargs):
+        if src == track and failure == "link":
+            raise PermissionError("protected hardlink")
+        return link(src, dst, **kwargs)
+
+    def unavailable(cache, key, kind, path, *args, **kwargs):
+        if path == track and failure == "register":
+            raise sqlite3.OperationalError("database busy")
+        return register(cache, key, kind, path, *args, **kwargs)
+
+    def mix(t, out, *args, **kwargs):
+        if out.suffix == ".wav":
+            assert not (out.parent / "cached.m4a").exists()
+            mixes.append(out)
+        return span(t, out, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", protected_link)
+    monkeypatch.setattr(renderer.Cache, "register", unavailable)
+    monkeypatch.setattr(renderer, "_span", mix)
+    assert export([1, 2]) == good
+    assert len(mixes) == 1
+
+
+def test_repeat_delivery(video_export, tmp_path, monkeypatch):
+    export, calls = video_export
     good = export([1, 2])
     (tmp_path / "out.mp4").write_bytes(b"edited")
     assert export([1, 2]) == good
@@ -669,3 +752,22 @@ def test_cache_wrapper_failure_releases_staging_file(delivery, monkeypatch):
     assert not list(out.parent.glob("delivery-*.mp4"))
     assert cache.status()["count"] == 0
     assert out.read_bytes() == b"finished"
+
+
+def test_soundtrack_eviction_skips_symlink_loop(tmp_path):
+    cache = renderer.Cache(tmp_path)
+    try:
+        loop = cache.soundtrack("old")
+        loop.parent.mkdir()
+        loop.write_bytes(b"old")
+        cache.register("old", "audio:old", loop)
+        loop.unlink()
+        loop.symlink_to(loop.name)
+        other = cache.soundtrack("other")
+        other.write_bytes(b"other")
+        cache.register("other", "audio:other", other)
+        cache.keep_recent("audio:", 0)
+        assert loop.is_symlink() and not other.exists()
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
