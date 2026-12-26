@@ -11,6 +11,8 @@ from stat import S_ISREG
 
 from vedit import media
 
+_PIN_SUFFIX_LENGTH = 16
+
 
 def file_stamp(path: Path) -> tuple[int, ...]:
     """A replacement or rewrite can preserve both size and modification time."""
@@ -64,10 +66,11 @@ class Cache:
         self._root_real = self.root.resolve()
         self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
         try:
-            self.db.executescript("""
+            self.db.executescript(f"""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
     CREATE TABLE IF NOT EXISTS artifacts(key TEXT PRIMARY KEY,kind,path TEXT UNIQUE,size_bytes,last_used_at,pinned);
     CREATE INDEX IF NOT EXISTS pinned_artifact_paths ON artifacts(path) WHERE pinned=1;
+    CREATE INDEX IF NOT EXISTS pinned_artifact_suffixes ON artifacts(substr(path,-{_PIN_SUFFIX_LENGTH})) WHERE pinned=1;
     CREATE TABLE IF NOT EXISTS grids(dev,ino,size,mtime_ns,ctime_ns,rate,ticks,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns,rate));
     """)
         except BaseException:
@@ -128,8 +131,17 @@ class Cache:
     def _legacy_pin(self, stored: Path) -> bool:
         # Old rows may use another project alias. Only resolve possible matches,
         # and never use a resolved legacy path as a deletion target.
-        for (raw,) in self.db.execute("SELECT path FROM artifacts WHERE pinned=1"):
-            if raw.endswith("/" + stored.name):
+        # Hash-based names have a selective suffix independent of the project alias.
+        # Short names need the original scan because the index includes part of the folder.
+        suffix = "/" + stored.name
+        if len(suffix) >= _PIN_SUFFIX_LENGTH:
+            rows = self.db.execute(
+                f"SELECT path FROM artifacts WHERE pinned=1 AND substr(path,-{_PIN_SUFFIX_LENGTH})=?", (suffix[-_PIN_SUFFIX_LENGTH:],)
+            )
+        else:
+            rows = self.db.execute("SELECT path FROM artifacts INDEXED BY pinned_artifact_paths WHERE pinned=1")
+        for (raw,) in rows:
+            if raw.endswith(suffix):
                 try:
                     if Path(raw).resolve(strict=True) == stored:
                         return True
