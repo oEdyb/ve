@@ -1299,7 +1299,7 @@ def _soundtrack(
                 # Stream copy would carry damaged audio into the export. The kind column holds the hash.
                 kind = f"audio:{_delivery_digest(cached)[1]}"
                 if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
-                    cache.register(key, kind, path)
+                    cache.register(key, kind, path, published=cached.lstat())
                     return cached
             cached.unlink()
     master, encoded = folder / "master.wav", folder / "master.m4a"
@@ -1314,7 +1314,7 @@ def _soundtrack(
                 os.replace(entry, path.name, dst_dir_fd=directory)
                 if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
                     return encoded
-                cache.register(key, f"audio:{media.sha256(encoded)}", path)
+                cache.register(key, f"audio:{media.sha256(encoded)}", path, published=encoded.lstat())
             cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
@@ -1436,13 +1436,13 @@ def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with ExitStack() as cleanup:
             fd = os.open(entry.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=staging)
-            try:
-                original = os.fstat(fd)
-                cleanup.callback(_remove_owned, staging, entry.name, original)
-                with open(fd, "wb", closefd=False) as target:
-                    kind = f"delivery:{_write_delivery_input(tmp, target)}"
-            finally:
-                os.close(fd)
+            # Keep the inode alive through registration, even if a concurrent writer replaces the published name.
+            handles.callback(os.close, fd)
+            original = os.fstat(fd)
+            cleanup.callback(_remove_owned, staging, entry.name, original)
+            with open(fd, "wb", closefd=False) as target:
+                kind = f"delivery:{_write_delivery_input(tmp, target)}"
+            published = os.fstat(fd)
             if not os.path.samestat(original, os.stat(entry.name, dir_fd=staging, follow_symlinks=False)):
                 return
             os.replace(entry.name, path.name, src_dir_fd=staging, dst_dir_fd=directory)
@@ -1450,7 +1450,7 @@ def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path
         try:
             if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
                 raise OSError("Delivery directory changed")
-            cache.register(key, kind, path)
+            cache.register(key, kind, path, published=published)
         except (OSError, sqlite3.Error):
             _remove_owned(directory, path.name, original)
             raise
