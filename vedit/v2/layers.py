@@ -222,6 +222,14 @@ def matte_for(t: CompiledTimeline, key: str, lo: int, hi: int) -> tuple[str, int
     raise Refused("No cutout alpha covering span", fix)
 
 
+def _window_sum(windows: list[str]) -> str:
+    """Balance the sum so long caption runs stay below FFmpeg's expression depth limit."""
+    if len(windows) == 1:
+        return windows[0]
+    middle = len(windows) // 2
+    return f"({_window_sum(windows[:middle])}+{_window_sum(windows[middle:])})"
+
+
 def picture(
     t: CompiledTimeline,
     start: float,
@@ -283,7 +291,7 @@ def picture(
                 output = f"[mid{j}]"
                 hi = right
                 cursor += 1
-            enable = f"enable='{'+'.join(windows)}'"
+            enable = f"enable='{_window_sum(windows)}'"
             seek, chain = _frames(t, Path(matte), round(max(0, start - a)), round(min(stop, hi) - a), rate)
             args.extend([*(["-ss", str(seek)] if seek else []), "-i", matte])
             filters.append(

@@ -1,5 +1,6 @@
 import struct
 
+import numpy as np
 import pytest
 from msgspec.structs import replace
 
@@ -249,3 +250,25 @@ def test_disjoint_captions_share_moving_matte_without_changing_frames(doc, tmp_p
         assets[f"m{i}"] = replace(assets["subject"], path=str(path))
         separate.append(parse_op(f"text f{lo} Word{i} depth=behind matte=m{i} to=f{hi}"))
     assert grouped == frames(replace(layered, tracks=Tracks(texts=tuple(separate))), tmp_path, 3, 34)
+
+
+def test_long_caption_run_with_gaps_renders_one_matte(doc, tmp_path, commands):
+    base = clip(tmp_path / "long.mkv", "-vf", "drawbox=color=black:t=fill", "-c:v", "ffv1", seconds=8)
+    matte = clip(tmp_path / "alpha.mkv", "-vf", "format=gray,geq=lum='255*gte(X,80)'", "-c:v", "ffv1", seconds=8)
+    texts = tuple(parse_op(f"text f{i} Word depth=behind matte=subject to=f{i + 1}") for i in range(0, 240, 2))
+    layered = replace(
+        doc,
+        sources={"c0": replace(doc.sources["c0"], path=str(base), duration_s=8)},
+        cuts=(CutItem("k1", "c0", "0s", "8s"),),
+        assets={"subject": AssetItem(str(matte), "alpha", "", "0-240")},
+        tracks=Tracks(texts=texts),
+    )
+    out = render(compile_timeline(layered, {}), tmp_path / "run.mkv", start=0, end=240, backend="ffmpeg")
+    pixels = media.run(["ffmpeg", "-v", "error", "-i", out, "-an", "-pix_fmt", "gray", "-f", "rawvideo", "-"]).stdout
+    frames_gray = np.frombuffer(pixels, dtype=np.uint8).reshape(240, 90, 160)
+    # The matte hides the right half of each word. Odd frames are gaps.
+    assert (frames_gray[::2, :, :80].max(axis=(1, 2)) > 160).all()
+    assert frames_gray[:, :, 82:].max() < 80
+    assert frames_gray[1::2].max() < 80
+    cmd = next(cmd for cmd in commands if "-/filter_complex" in cmd and str(matte) in cmd)
+    assert cmd.count(str(matte)) == 1
