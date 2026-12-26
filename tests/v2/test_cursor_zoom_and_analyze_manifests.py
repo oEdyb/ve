@@ -32,16 +32,38 @@ def screens(tmp_path: Path) -> ToolCtx:
 
 
 def test_ambiguous_retry_selects_a_screen_after_camera(screens: ToolCtx, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(Refused, match="c1, c2") as exc:
+    with pytest.raises(Refused, match="c1, c2") as dry_exc:
         cursor_zoom.run(screens, {"file": "my clicks.json"})
+    dry_retry = shlex.split(dry_exc.value.fix)
+    assert "--dry" in dry_retry and "source=c1" in dry_retry
+
+    live = ToolCtx(screens.root, False, screens.doc, screens.compiled)
+    with pytest.raises(Refused, match="c1, c2") as exc:
+        cursor_zoom.run(live, {"file": "my clicks.json"})
     retry = shlex.split(exc.value.fix)
-    assert retry[:3] == ["ve", "run", "cursor-zoom"]
+    assert retry[:3] == ["ve", "run", "cursor-zoom"] and "--dry" not in retry
     assert "source=c1" in retry and "file=my clicks.json" in retry
     save(screens.root, replace(screens.doc, rev=1, state="ingested"), CommitInfo("init", "2026-01-01T00:00:00Z"))
     monkeypatch.chdir(screens.root)
     monkeypatch.setattr(sys, "argv", retry)
     dispatch(parse())
     assert len(load(screens.root).tracks.zooms) == 1
+
+    # CLI retry preserves safety flags such as --dry, --scope and -C.
+    monkeypatch.chdir(screens.root.parent)
+    monkeypatch.setattr(
+        sys, "argv", ["ve", "-C", str(screens.root), "run", "cursor-zoom", "file=my clicks.json", "--dry", "--scope", "visuals"]
+    )
+    with pytest.raises(Refused) as cli_exc:
+        dispatch(parse())
+    cli_retry = shlex.split(cli_exc.value.fix)
+    assert (
+        "-C" in cli_retry
+        and str(screens.root) in cli_retry
+        and "--dry" in cli_retry
+        and "--scope" in cli_retry
+        and "source=c1" in cli_retry
+    )
 
 
 @pytest.mark.parametrize("target", [None, "k3", "2s-9s"])
@@ -130,3 +152,16 @@ def test_analysis_digest_reuse_and_dry_run(project: Path, monkeypatch: pytest.Mo
     assert analyze(project, monkeypatch) == first
     assert stamp(manifest) == original_stamp
     assert list(manifest.parent.glob("index-*.json")) == [manifest]
+
+
+def test_analysis_manifest_falls_back_when_hardlinks_fail(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (project / "events.json").write_text('[{"start":1,"end":2,"kind":"scene","text":"exfat"}]')
+
+    def no_hardlink(self: Path, target: Path) -> None:
+        raise PermissionError("hardlinks unsupported")
+
+    monkeypatch.setattr(Path, "hardlink_to", no_hardlink)
+    doc = analyze(project, monkeypatch)
+    index_path = doc.sources["c0"].index_path
+    assert index_path and Path(index_path).is_file()
+    assert read_indexes(doc)["c0"].events[0].text == "exfat"

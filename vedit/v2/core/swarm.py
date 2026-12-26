@@ -36,7 +36,7 @@ def _asset_span(raw: str, t: CompiledTimeline, words: Words) -> tuple[int, int] 
 def _referenced_assets(ops: Iterable[Op]) -> set[str]:
     refs: set[str] = set()
     for op in ops:
-        if op.name == "place":
+        if op.name in ("place", "music", "sfx"):
             refs.add(op.args[1])
         matte = options(op.args).get("matte")
         if matte:
@@ -160,6 +160,10 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
     for key in set(assets) | _referenced_assets(ops):
         if base.assets.get(key) != head.assets.get(key):
             raise Conflict(f"Changed asset {key}", TRACKS)
+    old_sections = {s.name: s for s in base.sections}
+    new_sections = {s.name: s for s in head.sections}
+    old_beats = {b.id: b for b in base.beats}
+    new_beats = {b.id: b for b in head.beats}
     old, new = items(base), items(head)
     changed = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
     incoming: list[Pin] = []
@@ -169,10 +173,31 @@ def check_merge(base: ProjectDoc, head: ProjectDoc, ops: tuple[Op, ...], assets:
     for op in ops:
         if op.name in CUTS | {"words", "promote", "merge"}:
             raise Conflict(f"Cannot rebase {op.name}", HELP)
-        if op.name == "remove":
-            if op.args[0] in changed:
-                raise Conflict(f"Changed item {op.args[0]}", TRACKS)
-            incoming.extend(p for p in current.pins if p[0].id == op.args[0])
+        if op.name == "section":
+            if old_sections.get(op.args[0]) != new_sections.get(op.args[0]):
+                raise Conflict(f"Changed section {op.args[0]}", "ve show sections")
+        elif op.name == "index":
+            if base.sections != head.sections:
+                raise Conflict("Changed sections", "ve show sections")
+        elif op.name == "beat":
+            if base.beats != head.beats:
+                raise Conflict("Changed beats", "ve show beats")
+        elif op.name == "accept":
+            if base.accepted != head.accepted:
+                raise Conflict("Changed accepted findings", "ve show findings")
+        elif op.name == "remove":
+            target = op.args[0]
+            if target.startswith("section:"):
+                name = target[8:]
+                if old_sections.get(name) != new_sections.get(name):
+                    raise Conflict(f"Changed section {name}", "ve show sections")
+            elif target in old_beats or target in new_beats:
+                if old_beats.get(target) != new_beats.get(target):
+                    raise Conflict(f"Changed beat {target}", "ve show beats")
+            else:
+                if target in changed:
+                    raise Conflict(f"Changed item {target}", TRACKS)
+                incoming.extend(p for p in current.pins if p[0].id == target)
         elif op.name in FIELDS:
             fields.setdefault(FIELDS[op.name], []).append(replace(op, id=op.name))
     # Compile the batch in isolation so even idempotent writes are checked.

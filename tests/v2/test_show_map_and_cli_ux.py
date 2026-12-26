@@ -108,7 +108,7 @@ def test_parallel_decoding_matches_one_at_a_time(tmp_path: Path, decodes: Decode
     root = tmp_path / "serial"
     assert parallel == analyze_timeline(program(root, "x"), root, curve=serial)
     decodes.calls.clear()
-    assert measure_timeline(t, tmp_path / "parallel") == (parallel, CURVES, CURVES) and not decodes.calls
+    assert measure_timeline(t, tmp_path / "parallel") == (parallel, CURVES, CURVES, (), 0) and not decodes.calls
 
 
 def test_budget_stops_new_decodes_and_keeps_finished_ones(tmp_path: Path, decodes: Decodes) -> None:
@@ -116,12 +116,13 @@ def test_budget_stops_new_decodes_and_keeps_finished_ones(tmp_path: Path, decode
     decodes.go.clear()
     release = threading.Timer(0.6, decodes.go.set)
     release.start()
-    _, done, total = measure_timeline(t, tmp_path, budget_s=0.2)
+    measured = measure_timeline(t, tmp_path, budget_s=0.2)
     release.join()
     # Every worker was still on its first curve when the budget ran out.
-    assert (done, total) == (4, CURVES) and len(decodes.calls) == 4 and not decodes.active
-    assert measure_timeline(t, tmp_path, cache_only=True)[1:] == (4, CURVES)
-    assert measure_timeline(t, tmp_path)[1:] == (CURVES, CURVES)
+    assert (measured.done, measured.total, measured.failed, measured.pending) == (4, CURVES, (), 4)
+    assert len(decodes.calls) == 4 and not decodes.active
+    assert measure_timeline(t, tmp_path, cache_only=True)[1:3] == (4, CURVES)
+    assert measure_timeline(t, tmp_path)[1:3] == (CURVES, CURVES)
     assert len(decodes.calls) == len(set(decodes.calls)) == CURVES
 
 
@@ -135,11 +136,11 @@ def test_cache_only_never_reads_footage_without_a_digest(tmp_path: Path, decodes
         return real(path)
 
     monkeypatch.setattr(media, "sha256", sha256)
-    assert measure_timeline(t, tmp_path, cache_only=True)[1:] == (0, CURVES)
-    assert measure_timeline(t, tmp_path, budget_s=0)[1:] == (0, CURVES)
+    assert measure_timeline(t, tmp_path, cache_only=True)[1:3] == (0, CURVES)
+    assert measure_timeline(t, tmp_path, budget_s=0)[1:3] == (0, CURVES)
     assert not hashed and not decodes.calls
     full = measure_timeline(t, tmp_path)
-    assert full[1:] == (CURVES, CURVES) and hashed == ["a.mp4", "b.mp4"]
+    assert full[1:3] == (CURVES, CURVES) and hashed == ["a.mp4", "b.mp4"]
     assert measure_timeline(t, tmp_path, cache_only=True) == full
     assert len(hashed) == 2 and len(decodes.calls) == CURVES
 
@@ -197,9 +198,26 @@ def test_a_stopped_decoder_leaves_the_map_pending(cli: Run, project: Path, monke
         raise media.ToolStopped("stopped")
 
     monkeypatch.setattr(signals, "_decode", stopped)
-    for flags in ((), ("--wait",)):
+    data = cli("show", "map")
+    assert data["signals_pending"] == dict(done=0, total=2) and "beats" not in data and data["next"] == "ve show map --wait"
+    waited = cli("show", "map", "--wait")
+    assert waited["signals_pending"] == dict(done=0, total=2) and "beats" not in waited and "next" not in waited
+
+
+def test_failed_decode_reports_failure_instead_of_false_silence(cli: Run, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cold(project)
+    real = signals._decode
+
+    def fail_audio(path: Path, tile: int | None, duration: float) -> list[float]:
+        if tile is None:
+            raise media.ToolFailed("corrupt audio")
+        return real(path, tile, duration)
+
+    monkeypatch.setattr(signals, "_decode", fail_audio)
+    for flags in ((), ("--wait",), ("--quick",)):
         data = cli("show", "map", *flags)
-        assert data["signals_pending"] == dict(done=0, total=2) and "beats" not in data
+        assert data["signals_failed"] == ["c0"]
+        assert "beats" not in data and "signals_pending" not in data and "next" not in data
 
 
 def test_map_flags_only_fit_map(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -245,27 +245,35 @@ class Measured(NamedTuple):
     signals: Signals
     done: int
     total: int
+    failed: tuple[str, ...] = ()
+    pending: int = 0
 
 
 def _scan(t: CompiledTimeline, root: Path, max_buckets: int) -> tuple[Measured, dict[str, Job], set[Path]]:
     """Integrate the cached curves without reading any footage. Also return the curves to decode and the files to hash first."""
     missing: dict[str, Job] = {}
     unhashed: set[Path] = set()
-    done = total = 0
+    failed: list[str] = []
+    done = total = pending = 0
 
     def read(cache: Cache, root: Path, src: SourceTrack, kind: str, tile: int | None) -> list[float] | None:
-        nonlocal done, total
+        nonlocal done, total, pending
         jobs: dict[str, Job] = {}
         files: set[Path] = set()
         values = _curve(cache, root, src, kind, tile, missing=jobs, unhashed=files)
         missing.update(jobs)
         unhashed.update(files)
         total += 1
-        done += not (jobs or files)
+        if jobs or files:
+            pending += 1
+        elif values is not None:
+            done += 1
+        else:
+            failed.append(src.id)
         return values
 
     signals = analyze_timeline(t, root, max_buckets, read)
-    return Measured(signals, done, total), missing, unhashed
+    return Measured(signals, done, total, tuple(dict.fromkeys(failed)), pending), missing, unhashed
 
 
 def measure_timeline(

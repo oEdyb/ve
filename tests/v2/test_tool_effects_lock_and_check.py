@@ -117,8 +117,27 @@ def test_declared_and_legacy_effects_are_accepted(ve, root, effect):
 
 
 def test_checks_cannot_mutate_even_when_declared(ve, root):
-    plugin(root, "audit", OUTPUTS["timeline"], ', kind="check", effects=("timeline",)')
+    plugin(root, "bad_check", OUTPUTS["timeline"], ', kind="check", effects=("timeline",)')
+    tools = ve("tools", TRUST)
+    assert "bad_check" not in {t["name"] for t in tools["data"]["tools"]}
+    assert any(f["code"] == "BROKEN_TOOL" and "Checks cannot declare mutating effects" in f["msg"] for f in tools["findings"])
+    plugin(root, "audit", OUTPUTS["timeline"], ', kind="check"')
     assert ve("run", "audit", "size=1", TRUST, code=2)["error"] == "Checks cannot mutate projects"
+
+
+def test_promote_requires_index_and_assets_effects(ve, root):
+    ve("do", "version try1")
+    ve("do", "--alt", "try1", "text k1 Alt")
+    plugin(root, "promoter", 'Result({}, (Op("promote", ("try1",)),))', ', effects=("timeline",)')
+    res = ve("run", "promoter", "size=1", TRUST, code=2)
+    assert res["error"] == "promoter returned undeclared effects: assets, index"
+
+
+def test_tool_param_hint_preserves_project_dir_with_trust(ve, root, monkeypatch):
+    plugin(root, "needs", "Result({})")
+    monkeypatch.chdir(root.parent)
+    res = ve("run", "needs", TRUST, code=2)
+    assert f"-C {root}" in res["fix"] and "--trust-project-tools" in res["fix"]
 
 
 # Help
@@ -385,3 +404,67 @@ def test_final_check_refuses_bad_streams_before_scanning(rendered, monkeypatch):
         assert ve("check", "--final", code=4)["error"] == INVALID
     monkeypatch.setattr(cli, "probe", lambda path: (info := probe(path), info.streams.pop())[0])
     assert ve("check", "--final", code=4)["error"] == INVALID
+
+
+def test_final_check_rejects_mid_scan_output_replacement(rendered, monkeypatch):
+    out, ve = rendered
+    real_loudness = media.loudness
+
+    def mutate_during_scan(path):
+        vals = real_loudness(path)
+        p = cli.Path(path)
+        p.write_bytes(p.read_bytes() + b"\x00")
+        return vals
+
+    monkeypatch.setattr(media, "loudness", mutate_during_scan)
+    res = ve("check", "--final", code=4)
+    assert res["error"] == "Stale or missing render"
+
+
+def test_unlocked_tool_conflicts_on_concurrent_section_or_audio_edits(ve, root):
+    ve("do", 'section intro k1 title="Initial"')
+    started, resume = root / "started", root / "resume"
+    wait_hook = (
+        f"from pathlib import Path\n"
+        f"    Path({str(started)!r}).write_text('1')\n"
+        f"    while not Path({str(resume)!r}).exists(): time.sleep(0.01)"
+    )
+    plugin(root, "sec_tool", 'Result({}, (Op("section", ("intro", "k1", "title=Stale")),))', before=wait_hook)
+
+    def run_bg(name):
+        return subprocess.run(
+            [sys.executable, "-m", "vedit.v2.cli", "-C", str(root), "run", name, "size=1", TRUST],
+            capture_output=True,
+            text=True,
+        )
+
+    holder: list[subprocess.CompletedProcess[str]] = []
+    t = threading.Thread(target=lambda: holder.append(run_bg("sec_tool")))
+    t.start()
+    deadline = time.monotonic() + 15
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert started.exists()
+    ve("do", 'section intro k1-k2 title="Human"')
+    resume.write_text("1")
+    t.join(15)
+    assert holder and holder[0].returncode == 2
+    assert json.loads(holder[0].stdout)["code"] == "CONFLICT"
+    assert load(root).sections[0].title == "Human"
+
+    # Also test concurrent voice gain change vs unlocked audio tool (e.g. music-bed).
+    started.unlink()
+    resume.unlink()
+    plugin(root, "bed_tool", 'Result({}, (Op("music", ("k1", "song.wav", "gain=-20dB")),))', before=wait_hook)
+    holder.clear()
+    t2 = threading.Thread(target=lambda: holder.append(run_bg("bed_tool")))
+    t2.start()
+    deadline = time.monotonic() + 15
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert started.exists()
+    ve("do", "audio-fx k1 gain=6dB track=microphone")
+    resume.write_text("1")
+    t2.join(15)
+    assert holder and holder[0].returncode == 2
+    assert json.loads(holder[0].stdout)["code"] == "CONFLICT"

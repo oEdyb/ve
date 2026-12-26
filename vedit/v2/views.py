@@ -264,11 +264,20 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
         case "map":
             from .signals import measure_timeline
 
-            signals, done, total = measure_timeline(t, root, budget_s=None if args.wait else MAP_BUDGET_S, cache_only=args.quick)
+            signals, done, total, failed, pending = measure_timeline(
+                t, root, budget_s=None if args.wait else MAP_BUDGET_S, cache_only=args.quick
+            )
             if done == total:
                 return timeline_map(t, limit, signals)
-            # Leave beats out until every curve is in. An empty list would read as "no pacing problems".
-            return dict(**timeline_map(t, limit), signals_pending=dict(done=done, total=total), next="ve show map --wait")
+            # Leave beats out until every curve is in. An empty list or failed curve would read as silence.
+            out = timeline_map(t, limit)
+            if failed:
+                out["signals_failed"] = list(failed)
+            if pending:
+                out["signals_pending"] = dict(done=done, total=total)
+            if pending and not args.wait:
+                out["next"] = "ve show map --wait"
+            return out
         case "schema":
             return dict(
                 layouts=LAYOUTS,

@@ -22,7 +22,7 @@ from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
 from . import comments, play_cache
 from .arguments import Help, parse
-from .cache import Cache
+from .cache import Cache, file_stamp
 from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
@@ -30,7 +30,7 @@ from .core.ops import apply_batch, apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.review import digest, review_section, visible_indexes
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
-from .core.swarm import check_merge, check_scope, integrate, items
+from .core.swarm import LANES, check_merge, check_scope, integrate, items
 from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import Stream, grid, probe
@@ -144,8 +144,17 @@ def write(
     else:
         head = versioned(doc, alt)
     if snapshot is not None and snapshot.rev not in (doc.rev, args.rev):
+        snap_head = versioned(snapshot, alt)
         try:
-            check_merge(versioned(snapshot, alt), head, ops, result.assets, read_words(head))
+            check_merge(snap_head, head, ops, result.assets, read_words(head))
+            if snap_head.sections != head.sections:
+                raise Conflict("Changed sections", "ve show sections")
+            if any(o.name in LANES["audio"] for o in ops) and (
+                snap_head.tracks.audio_fx,
+                snap_head.tracks.music,
+                snap_head.tracks.sfx,
+            ) != (head.tracks.audio_fx, head.tracks.music, head.tracks.sfx):
+                raise Conflict("Changed audio tracks", "ve show tracks")
         except Conflict as e:
             raise Conflict(f"Project changed while the tool ran: {e}", shlex.join(["ve", *sys.argv[1:]])) from e
         if merged_from is None:
@@ -284,8 +293,16 @@ def tool_help(argv: list[str]) -> str | None:
     return "\n".join(lines)
 
 
-def tool_params(tool: ToolSpec, args: Namespace) -> dict[str, str]:
-    fix = shlex.join(["ve", "run", tool.name, "--help", *(["--trust-project-tools"] if args.trust_project_tools else [])])
+def _project_flag(root: Path, args: Namespace) -> list[str]:
+    caller_cwd = getattr(args, "_caller_cwd", None)
+    if args.trust_project_tools or (caller_cwd is not None and root != caller_cwd):
+        return ["-C", str(root)]
+    return []
+
+
+def tool_params(tool: ToolSpec, args: Namespace, root: Path) -> dict[str, str]:
+    head = ["-C", str(root)] if args.trust_project_tools else []
+    fix = shlex.join(["ve", *head, "run", tool.name, "--help", *(["--trust-project-tools"] if args.trust_project_tools else [])])
     valid = f"Valid parameters: {', '.join(tool.params)}" if tool.params else f"{tool.name} takes no parameters"
     params: dict[str, str] = {}
     for pair in args.params:
@@ -304,9 +321,10 @@ def check_effects(tool: ToolSpec, result: Result) -> None:
         raise Refused("Checks cannot mutate projects", "ve tools")
     if tool.effects is None:
         return
+    promotes = any(o.name == "promote" for o in result.ops)
     produced = dict(
-        assets=bool(result.assets),
-        index=any(o.name == "index" for o in result.ops),
+        assets=bool(result.assets) or promotes,
+        index=promotes or any(o.name == "index" for o in result.ops),
         timeline=any(o.name != "index" for o in result.ops),
         artifacts=bool(result.artifacts),
     )
@@ -314,18 +332,50 @@ def check_effects(tool: ToolSpec, result: Result) -> None:
         raise Refused(f"{tool.name} returned undeclared effects: {', '.join(undeclared)}", "ve tools")
 
 
+def _preserve_run_flags(fix: str, tool_name: str, args: Namespace, root: Path) -> str:
+    prefix = f"ve run {tool_name} "
+    if not fix.startswith(prefix):
+        return fix
+    try:
+        tokens = shlex.split(fix)
+    except ValueError:
+        return fix
+    extra: list[str] = []
+    if args.dry and "--dry" not in tokens:
+        extra.append("--dry")
+    if args.by and "--by" not in tokens:
+        extra += ["--by", args.by]
+    if args.rev is not None and "--rev" not in tokens:
+        extra += ["--rev", str(args.rev)]
+    if args.merge and "--merge" not in tokens:
+        extra.append("--merge")
+    if args.scope and "--scope" not in tokens:
+        for scope in args.scope:
+            extra += ["--scope", scope]
+    if args.trust_project_tools and "--trust-project-tools" not in tokens:
+        extra.append("--trust-project-tools")
+    head_flags = _project_flag(root, args) if "-C" not in tokens and "--project" not in tokens else []
+    return shlex.join(["ve", *head_flags, *tokens[1:], *extra])
+
+
 def run_tool(root: Path, args: Namespace) -> dict[str, object]:
     head_header(root)  # Report a missing project before anything about the tool.
     issues: list[Finding] = []
     tool = find_tool(root, args.name, args.trust_project_tools, issues)
-    params = tool_params(tool, args)
+    params = tool_params(tool, args, root)
     # A tool can run for an hour, so edits must not wait for it. Two runs of the same tool still take turns,
     # because they may write the same files. Always take this before the edit lock.
     with locked(root, f"run-{tool.name}.lock"):
         with locked(root):
             doc = load(root)
             check_rev(root, doc, args)
-        return _run_tool(root, doc, args, tool, params, issues)
+        try:
+            return _run_tool(root, doc, args, tool, params, issues)
+        except Refused as exc:
+            preserved = _preserve_run_flags(exc.fix, tool.name, args, root)
+            if preserved != exc.fix:
+                raise type(exc)(str(exc), preserved) from exc
+            raise
 
 
 def _run_tool(
@@ -369,6 +419,7 @@ def _run_tool(
 
 
 def dispatch(args: Namespace) -> dict[str, object]:
+    args._caller_cwd = Path.cwd().resolve()
     root = args.project.resolve()
     with contextlib.ExitStack() as stack:
         # Renders and their final check exclude each other. Always take this before the edit lock.
@@ -625,12 +676,19 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             ):
                 raise HardCheck("Stale or missing render", "ve render --final")
             try:
+                before_out = file_stamp(path)
                 streams = probe(path).streams
-            except media.ToolFailed as exc:
+            except (OSError, media.ToolFailed) as exc:
                 raise HardCheck("Unreadable render", "ve render --final") from exc
             lufs, peak = _measure_render(path, streams, t)
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
+            try:
+                after_out = file_stamp(path)
+            except OSError as exc:
+                raise HardCheck("Stale or missing render", "ve render --final") from exc
+            if after_out != before_out or (record.get("size"), record.get("mtime_ns")) != _stamp(path) or not _inputs_unchanged(record, t):
+                raise HardCheck("Stale or missing render", "ve render --final")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
         return success(doc, data, args.alt, (*jumps.values(), *camera_findings(t, root)), compiled=t)
     start = end = None

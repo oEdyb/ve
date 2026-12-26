@@ -80,7 +80,14 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
     if explicit_file and source is None:
         screen_sources = sorted({s.source for s in eligible if ctx.doc.sources[s.source].role == "screen"})
         if len(screen_sources) > 1:
-            retry = ["ve", "run", "cursor-zoom", *(f"{key}={value}" for key, value in params.items()), f"source={screen_sources[0]}"]
+            retry = [
+                "ve",
+                "run",
+                "cursor-zoom",
+                *(f"{key}={value}" for key, value in params.items()),
+                f"source={screen_sources[0]}",
+                *(["--dry"] if ctx.dry else []),
+            ]
             raise Refused(
                 f"Multiple screen sources ({', '.join(screen_sources)}) match. Specify source=<screen ID>",
                 shlex.join(retry),

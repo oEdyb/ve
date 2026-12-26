@@ -4,7 +4,6 @@ import hashlib
 import math
 import os
 from bisect import bisect_left, bisect_right
-from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -188,14 +187,24 @@ def _write_manifest(root: Path, src: SourceTrack, events: tuple[IndexEvent, ...]
     path = root / ".ve/cache" / f"index-{src.id}-{digest[:16]}.json"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=path.parent) as tmp:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
             tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
+        try:
             # Publish only complete bytes, without replacing a concurrent writer's manifest.
-            with suppress(FileExistsError):
-                path.hardlink_to(tmp.name)
+            try:
+                path.hardlink_to(tmp_path)
                 return path
+            except FileExistsError:
+                pass
+            except OSError:
+                if not path.exists():
+                    tmp_path.replace(path)
+                    return path
+        finally:
+            tmp_path.unlink(missing_ok=True)
     if path.read_bytes() != payload:
         raise Refused(f"Conflicting analysis manifest {path}", "Check the cached manifest against project history")
     return path

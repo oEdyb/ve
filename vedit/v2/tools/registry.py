@@ -77,6 +77,8 @@ def discover(root: Path, trust: bool = False, findings: list[Finding] | None = N
                     raise ValueError(f"Invalid tool kind {tool.kind}")
                 if not valid_effects(tool.effects):
                     raise ValueError(f"Invalid effects {tool.effects!r}, expected a tuple of {', '.join(get_args(Effect))}")
+                if tool.kind == "check" and tool.effects and any(e != "artifacts" for e in tool.effects):
+                    raise ValueError(f"Checks cannot declare mutating effects {tool.effects!r}")
                 if tool.api_version != 1:
                     raise ValueError(f"Unsupported api_version {tool.api_version}")
                 tools[tool.name] = tool
