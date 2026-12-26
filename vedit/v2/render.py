@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache, RedirectedCache
+from .cache import Cache, RedirectedCache, private_work
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -823,13 +823,11 @@ def _encode(
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
     root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
-    scratch = out.parent if render_cache is not None or chunk else root / ".ve/cache" if root else None
-    if scratch:
-        scratch.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=scratch) as folder, _PcmInputs(seek_pcm) as pcm:
+    with TemporaryDirectory(dir=out.parent) as folder, _PcmInputs(seek_pcm) as pcm:
         cache = render_cache
         if cache is None and root and audio and any(o.name == "mute" for o, _, _ in t.pins):
-            cache = Cache(root)
+            with suppress(RedirectedCache):
+                cache = Cache(root)
         try:
             samples, windows, duck_music = (
                 _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None, None)
@@ -1725,13 +1723,7 @@ def _chunked(
         shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        # Keep the private render inputs outside .ve, even if its directories change after Cache opens.
-        # Prefer the project filesystem for hard links. Cross-device cache writes are optional.
-        try:
-            work = stack.enter_context(TemporaryDirectory(dir=root, prefix=".ve-render-"))
-        except OSError:
-            work = stack.enter_context(TemporaryDirectory())
-        folder = Path(work)
+        folder = stack.enter_context(private_work(root))
         try:
             cache = Cache(root)
         except RedirectedCache:

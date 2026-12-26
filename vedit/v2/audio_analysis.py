@@ -1,7 +1,10 @@
 """Join evidence on effective audio windows. Cache measurements separately from editorial IDs."""
 
 import hashlib
+import os
+import sqlite3
 from bisect import bisect_left
+from contextlib import suppress
 from pathlib import Path
 from statistics import median
 
@@ -15,7 +18,6 @@ from .core.flow import Words
 from .core.ops import duration, effect_slot, gain_db, options
 from .core.schema import Finding, Refused
 from .core.timeline import CompiledTimeline
-from .store import atomic
 
 
 class Metrics(msgspec.Struct, frozen=True):
@@ -147,8 +149,14 @@ def analyze(
             record = Metrics(
                 delta(va, vb), delta(ra, rb), delta(floor, max(pre)) if pre else None, round(max(system), 2) if system else None
             )
-            atomic(path, record)
-            cache.register(key, "join", path)
+            # The cache can move during the audio scan. Publish only to the original directory.
+            with suppress(OSError, sqlite3.Error), cache.root_directory() as directory, cache.private_work() as work:
+                tmp = work / path.name
+                tmp.write_bytes(msgspec.json.encode(record))
+                published = tmp.lstat()
+                os.replace(tmp, path.name, dst_dir_fd=directory)
+                if os.path.samestat(os.fstat(directory), folder.lstat()):
+                    cache.register(key, "join", path, published=published)
         step = record.voice_step_db
         if step is not None and abs(step) >= 5:
             manual = ("audio-fx", right.id, "microphone")

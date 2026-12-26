@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from vedit import media
@@ -35,8 +36,8 @@ def persistent_stamp(path: Path) -> tuple[int, ...]:
 def _artifact_kind(kind: str, stat: stat_result) -> str:
     # Preserve the shared SQLite schema. Hardlinking a chunk for muxing changes ctime on every reuse.
     # Omit st_dev, which changes across reboots on filesystems such as Btrfs.
-    if kind == "chunk":
-        return f"chunk:{stat.st_ino}:{stat.st_mtime_ns}"
+    if kind in ("chunk", "room"):
+        return f"{kind}:{stat.st_ino}:{stat.st_mtime_ns}"
     if kind == "cfr":
         return f"cfr:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
     return kind
@@ -51,11 +52,22 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
     if not S_ISREG(stat.st_mode) or stat.st_size != size:
         return False
     family, sep, _ = kind.partition(":")
-    if family not in ("chunk", "cfr"):
+    if family not in ("chunk", "room", "cfr"):
         return True
     if not sep and not require_stamp:
         return True
     return kind == _artifact_kind(family, stat)
+
+
+@contextmanager
+def private_work(root: Path | None) -> Generator[Path]:
+    """Prefer the project filesystem for hard links, but never stage under the cache."""
+    with ExitStack() as stack:
+        try:
+            work = stack.enter_context(TemporaryDirectory(dir=root, prefix=".ve-render-"))
+        except OSError:
+            work = stack.enter_context(TemporaryDirectory())
+        yield Path(work)
 
 
 class RedirectedCache(Refused):
@@ -90,6 +102,9 @@ class Cache:
         except BaseException:
             self.db.close()
             raise
+
+    def private_work(self):
+        return private_work(self._project_dir)
 
     def _check_index(self, folder: int) -> None:
         # The project alias can still name the original directory after SQLite's resolved parent was replaced.
@@ -312,7 +327,7 @@ class Cache:
         try:
             os.link(path.name, link, src_dir_fd=directory, follow_symlinks=False)
         except OSError as exc:
-            if exc.errno in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EISDIR, errno.ENOTDIR):
+            if exc.errno in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EISDIR, errno.ENOTDIR, errno.EOPNOTSUPP, errno.EMLINK):
                 return False
             raise
         with suppress(OSError, sqlite3.Error):

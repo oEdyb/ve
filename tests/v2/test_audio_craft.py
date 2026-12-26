@@ -356,7 +356,7 @@ def test_splice_only_near_preview(tmp_path, monkeypatch):
     original = renderer.splice
 
     def capture(span, lo, hi, chain, mutes, folder, cache, **kwargs):
-        folders.append(folder.parent)
+        folders.append(folder)
         return original(span, lo, hi, chain, mutes, folder, cache, **kwargs)
 
     monkeypatch.setattr(renderer, "splice", capture)
@@ -364,7 +364,9 @@ def test_splice_only_near_preview(tmp_path, monkeypatch):
     pcm(doc, tmp_path, 0, 30)
     assert not folders
     pcm(doc, tmp_path, 45, 60)
-    assert folders == [tmp_path / ".ve/cache"]
+    # Splice once, beside the output. A redirected cache must never receive temporary audio.
+    (scratch,) = folders
+    assert scratch.parent == tmp_path and not scratch.exists()
 
 
 def test_incoming_system_ramp(tmp_path):
@@ -734,3 +736,89 @@ def test_quiet_voice_ducks_music_and_respects_override(tmp_path):
     for option, delta in (("", -10), ("threshold=-35dB", 0)):
         sound = pcm(edit(base, f"duck 0s track=music {option}"), tmp_path)
         assert tone(sound, 1500, 1) - tone(sound, 1500, 3.9) == pytest.approx(delta, abs=0.1)
+
+
+@pytest.mark.parametrize("damage", ["unregistered", "truncated", "symlink", "overwrite", "intact"])
+def test_quiet_track_verifies_room_cache(tmp_path, damage, monkeypatch):
+    from types import SimpleNamespace
+
+    from vedit.v2.audio_craft import feature_key
+    from vedit.v2.cache import Cache
+    from vedit.v2.tools.builtin.analyze import quiet_track
+
+    doc = take(tmp_path)
+    ctx = SimpleNamespace(root=tmp_path, doc=doc, compiled=compile_timeline(doc, {}))
+    src = doc.sources["c0"]
+    key = feature_key(src)
+    expected, _ = quiet_track(ctx, src)
+    assert len(expected) == 400
+    cache = Cache(tmp_path)
+    path = cache.root / f"room-{key}.f32"
+    with cache.db:
+        cache.db.execute("UPDATE artifacts SET last_used_at=0 WHERE key=?", (key,))
+        if damage == "unregistered":
+            cache.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
+    if damage == "symlink":
+        other = tmp_path / "other"
+        other.write_bytes(bytes(expected.nbytes))
+        path.unlink()
+        path.symlink_to(other)
+    elif damage == "intact":
+        monkeypatch.setattr(media, "run", lambda *a, **kw: pytest.fail("recomputed a valid hit"))
+    else:
+        path.write_bytes(bytes(4 if damage == "truncated" else expected.nbytes))
+    actual, _ = quiet_track(ctx, src)
+    np.testing.assert_array_equal(actual, expected)
+    assert cache.db.execute("SELECT last_used_at FROM artifacts WHERE key=?", (key,)).fetchone()[0] > 0
+    cache.db.close()
+
+
+@pytest.mark.parametrize("caller", ["quiet", "join"])
+def test_analysis_cache_swap_keeps_measurements_private(tmp_path, monkeypatch, caller):
+    from types import SimpleNamespace
+
+    from vedit.v2 import audio_analysis
+    from vedit.v2.cache import Cache
+    from vedit.v2.tools.builtin.analyze import quiet_track
+
+    doc = edit(take(tmp_path), "mute 1s dur=500ms")
+    doc = replace(doc, cuts=(replace(doc.cuts[0], end="1s"), replace(doc.cuts[0], id="k2", start="2s")))
+    timeline = compile_timeline(doc, {})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original = Cache.__init__
+
+    def swap(cache, *args, **kwargs):
+        original(cache, *args, **kwargs)
+        cache.root.rename(tmp_path / "saved")
+        cache.root.symlink_to(outside)
+
+    monkeypatch.setattr(Cache, "__init__", swap)
+    if caller == "quiet":
+        ctx = SimpleNamespace(root=tmp_path, doc=doc, compiled=timeline)
+        assert len(quiet_track(ctx, doc.sources["c0"])[0]) == 400
+    else:
+        assert "j1" in audio_analysis.analyze(timeline, {}, tmp_path, True)[0]
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("mute", [False, True])
+def test_partial_audio_with_redirected_cache(tmp_path, monkeypatch, mute):
+    doc = take(tmp_path)
+    if mute:
+        doc = edit(doc, "mute 1s dur=500ms")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / ".ve").mkdir()
+    (tmp_path / ".ve/cache").symlink_to(outside)
+    run = media.run
+
+    def check(*args, **kwargs):
+        assert not list(outside.iterdir())
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(media, "run", check)
+    x = pcm(doc, tmp_path, 27, 54)
+    amplitude = 0.003 if mute else 0.2
+    assert level(x[4800:24000]) == pytest.approx(20 * np.log10(amplitude / np.sqrt(2)), abs=0.6)
+    assert not list(outside.iterdir())
