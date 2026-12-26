@@ -4,6 +4,7 @@ import errno
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -329,5 +330,37 @@ def test_cross_device_publication_leaves_only_private_inputs(tmp_path, timeline,
         assert _render(tmp_path, timeline, cache, "libx264") == _expected(timeline)
         assert len(attempts) == SHOTS and not any(path.exists() for path in attempts)
         assert cache.status()["count"] == 0
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_gpu_workers_refuse_a_replaced_index_inside_original_folder(tmp_path, timeline, monkeypatch, when):
+    cache = Cache(tmp_path)
+    other = Cache(tmp_path / "other")
+    other.db.close()
+    foreign = other.root / "index.sqlite"
+    index = cache.root / "index.sqlite"
+    replacement = tmp_path / "replacement"
+    replacement.hardlink_to(foreign)
+    connect = sqlite3.connect
+    lock = threading.Lock()
+
+    def swap(*args, **kwargs):
+        with lock:
+            if replacement.exists():
+                replacement.replace(index)
+        return connect(*args, **kwargs)
+
+    if when == "before":
+        replacement.replace(index)
+    else:
+        monkeypatch.setattr(sqlite3, "connect", swap)
+    try:
+        with pytest.raises(renderer.RedirectedCache):
+            _render(tmp_path, timeline, cache, "h264_nvenc")
+        assert not replacement.exists()
+        with closing(connect(foreign)) as db:
+            assert db.execute("SELECT count(*) FROM artifacts").fetchone() == (0,)
     finally:
         cache.db.close()
