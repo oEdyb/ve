@@ -469,6 +469,41 @@ const scenarios = {
     assert.equal(vm.runInContext("Math.floor(T * 30)", context), 60);
   },
 
+  async mounting_rendered_video_keeps_the_completed_comparison() {
+    await open(3, { ready: false });
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false, ready: false }));
+    await answer(diffs().at(-1), comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    await answer(renders()[0], rendered(3));
+    assert.ok(page.B.video);
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    assert.equal(diffs().length, 1);
+    vm.runInContext("jump(1)", context);
+    assert.equal(vm.runInContext("Math.floor(T * 30)", context), 60);
+  },
+
+  async mounting_ready_video_keeps_the_pending_comparison() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    assert.equal(diffs().length, 1);
+    await answer(diffs()[0], comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
+  async mounting_rendered_video_retries_a_failed_comparison() {
+    await open(3, { ready: false });
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false, ready: false }));
+    await drop(diffs()[0]);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    await answer(renders()[0], rendered(3));
+    assert.equal(diffs().length, 2);
+    await answer(diffs()[1], comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
   async compare_panes_render_independently() {
     await open(1);
     page.openCompare({ alt: "alt", rev: null });
