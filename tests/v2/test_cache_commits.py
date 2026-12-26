@@ -530,7 +530,7 @@ def test_eviction_refuses_a_cache_root_swapped_before_it_is_pinned(tmp_path, mon
     real = os.open
 
     def swap(path, *args, **kwargs):
-        if path == cache.root and not folder.is_symlink():
+        if path == swapped and "dir_fd" in kwargs and not folder.is_symlink():
             folder.rename(tmp_path / "moved")
             folder.symlink_to(outside)
             fired.append(swapped)
@@ -623,7 +623,7 @@ def test_eviction_fails_closed_when_the_cache_root_cannot_be_read(tmp_path, monk
 
         def opener(path, *args, **kwargs):
             # Fail once where cleanup opens the root, after the resolve checks passed.
-            if str(path) == str(cache.root) and "dir_fd" not in kwargs and not failed:
+            if path == "cache" and "dir_fd" in kwargs and not failed:
                 failed.append(str(path))
                 raise OSError(5, "Transient I/O error", str(path))
             return real(path, *args, **kwargs)

@@ -8,8 +8,10 @@ from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
+from typing import Literal
 
 from vedit import media
+from vedit.v2.core.schema import Refused
 
 _PIN_SUFFIX_LENGTH = 16
 
@@ -56,15 +58,27 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
     return kind == _artifact_kind(family, stat)
 
 
+class RedirectedCache(Refused):
+    """A cache path changed or points to an unexpected file type."""
+
+
 class Cache:
     def __init__(self, project_dir: Path, global_dir: Path | None = None):
         self.root = global_dir or project_dir / ".ve/cache"
-        self.root.mkdir(parents=True, exist_ok=True)
-        # The folder this cache opened, through any symlinked project or global root. Eviction removes only inside it.
-        found = self.root.stat()
-        self._root_id = found.st_dev, found.st_ino
-        self._root_real = self.root.resolve()
-        self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
+        self._project_dir = project_dir if self.root.absolute() == (project_dir / ".ve/cache").absolute() else None
+        try:
+            fd = self._root_fd(create=True)
+        except OSError as exc:
+            if self._project_dir is None or exc.errno not in (errno.ENOTDIR, errno.ELOOP):
+                raise
+            raise RedirectedCache("Redirected project cache", "Use real directories for .ve and .ve/cache") from exc
+        try:
+            found = os.fstat(fd)
+            self._root_id = found.st_dev, found.st_ino
+            self._root_real = self.root.resolve(strict=True)
+            self.db = self._connect(fd)
+        finally:
+            os.close(fd)
         try:
             self.db.executescript(f"""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
@@ -75,6 +89,34 @@ class Cache:
     """)
         except BaseException:
             self.db.close()
+            raise
+
+    def _check_index(self, folder: int) -> None:
+        # The project alias can still name the original directory after SQLite's resolved parent was replaced.
+        if not os.path.samestat(os.fstat(folder), self._root_real.lstat()):
+            raise RedirectedCache("Project cache changed", "Try again")
+        for name in ("index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"):
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # SQLite creates the index and can remove a sidecar at any time.
+            if not S_ISREG(info.st_mode):
+                raise RedirectedCache(f"Unsafe cache file: {name}", "Use regular files for the cache database and its sidecars")
+
+    def _connect(self, folder: int) -> sqlite3.Connection:
+        # sqlite3 accepts a pathname, not a directory descriptor. These checks catch existing redirects
+        # and lasting swaps before schema writes, but cannot make SQLite's own file opens atomic.
+        self._check_index(folder)
+        db = sqlite3.connect(self._root_real / "index.sqlite", timeout=30)
+        try:
+            try:
+                os.close(self._root_fd())
+                self._check_index(folder)
+            except OSError as exc:
+                raise RedirectedCache("Cache changed while opening its database", "Try again") from exc
+            return db
+        except BaseException:
+            db.close()
             raise
 
     def file_fingerprint(self, path: Path) -> str:
@@ -258,17 +300,49 @@ class Cache:
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
 
-    def _pinned_root(self, folder: Path) -> int:
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    def is_project_cache(self, root: Path) -> bool:
+        return self._project_dir == root
+
+    def _check_root(self, fd: int) -> None:
+        found = os.fstat(fd)
+        if (found.st_dev, found.st_ino) != self._root_id:
+            raise OSError(errno.ESTALE, "Not this cache's folder", str(self.root))
+
+    def _root_fd(self, *, create: bool = False) -> int:
+        # Trust the caller's project or global root, never project-internal links.
+        base = self._project_dir or self.root
+        if create:
+            base.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fd = os.open(base, flags)
         try:
-            found = os.fstat(fd)
+            if self._project_dir is not None:
+                for part in (".ve", "cache"):
+                    if create:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=fd)
+                    old, fd = fd, os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(old)
+            if not create:
+                self._check_root(fd)
+            return fd
         except BaseException:
             os.close(fd)
             raise
-        if (found.st_dev, found.st_ino) == self._root_id:
-            return fd
-        os.close(fd)
-        raise OSError(errno.ESTALE, "Not this cache's folder", str(folder))
+
+    @contextmanager
+    def delivery_directory(self, name: Literal["audio", "delivery"], *, create: bool = False) -> Generator[int]:
+        """Follow the caller's project or global root, never links below it. Pin the cache we opened."""
+        with ExitStack() as stack:
+            flags = os.O_RDONLY | os.O_DIRECTORY
+            folder = self._root_fd()
+            stack.callback(os.close, folder)
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=folder)
+            directory = os.open(name, flags | os.O_NOFOLLOW, dir_fd=folder)
+            stack.callback(os.close, directory)
+            yield directory
 
     def _open_root(self, path: Path) -> tuple[int, Path]:
         """Pin the original cache directory even when the project was opened through an alias.
@@ -278,7 +352,7 @@ class Cache:
         """
         # Legacy alias rows lack a trustworthy root boundary. Leave them listed.
         if path.is_relative_to(self._root_real):
-            return self._pinned_root(self._root_real), self._root_real
+            return self._root_fd(), self._root_real
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
 
     def _unlink_inside(self, path: Path) -> None:

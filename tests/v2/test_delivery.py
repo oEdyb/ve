@@ -99,14 +99,14 @@ def aac_mixes(monkeypatch):
 
 
 def test_repeat_export_reuses_audio_through_project_symlink(video_export, tmp_path, aac_mixes):
-    export, _ = video_export
+    export, calls = video_export
     project = tmp_path / "project"
     project.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(project, target_is_directory=True)
     good = export([1, 2], project_dir=alias)
     assert export([1, 2], project_dir=alias) == good
-    assert len(aac_mixes) == 1
+    assert len(aac_mixes) == len(calls) == 1
 
 
 def test_custom_cache_does_not_replace_project_audio(video_export, tmp_path, monkeypatch):
@@ -747,6 +747,35 @@ def test_cache_staging_collision_preserves_unowned_file(delivery, monkeypatch):
     assert out.read_bytes() == b"finished"
 
 
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+@pytest.mark.parametrize("intact", [True, False])
+def test_repeat_export_does_not_follow_redirected_delivery_ancestors(video_export, tmp_path, redirect, intact):
+    export, calls = video_export
+    good = export([1, 2])
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    [entry] = (tmp_path / ".ve/cache/delivery").glob("*.mp4")
+    if not intact:
+        entry.write_bytes(b"other project")
+    before = entry.read_bytes()
+    assert export([1, 2]) == good
+    assert entry.read_bytes() == before
+    assert len(calls) == 2
+
+
+def test_delivery_does_not_publish_into_a_replaced_cache_root(delivery):
+    cache, export, out, _ = delivery
+    cache.root.rename(out.parent / "original")
+    folder = cache.root / "delivery"
+    folder.mkdir(parents=True)
+    unrelated = folder / "test.mp4"
+    unrelated.write_bytes(b"other project")
+    export()
+    assert out.read_bytes() == b"finished"
+    assert unrelated.read_bytes() == b"other project"
+
+
 def test_cache_publication_rejects_redirected_directory(delivery):
     cache, export, out, _ = delivery
     other = out.parent / "other"
@@ -860,3 +889,148 @@ def test_cache_gc_continues_past_a_soundtrack_loop(tmp_path):
         assert cache.verify() == ["loop"]
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_preexisting_redirect_cannot_evict_another_project(tmp_path, redirect, explicit):
+    project, other = tmp_path / "project", tmp_path / "other"
+    original = renderer.Cache(other)
+    track = original.soundtrack("old")
+    track.parent.mkdir()
+    track.write_bytes(b"keep")
+    original.register("old", "audio:old", track)
+    original.db.close()
+    link = project / redirect
+    link.parent.mkdir(parents=True)
+    link.symlink_to(other / redirect, target_is_directory=True)
+    with pytest.raises(renderer.Refused, match="cache"):
+        cache = renderer.Cache(project, global_dir=project / ".ve/cache" if explicit else None)
+        try:
+            cache.evict_lru(0)
+        finally:
+            cache.db.close()
+    assert track.read_bytes() == b"keep"
+
+
+def test_registration_rollback_after_root_swap_preserves_replacement(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    moved = out.parent / "moved"
+
+    def swap(key, kind, path):
+        cache.root.rename(moved)
+        path.parent.mkdir(parents=True)
+        path.hardlink_to(moved / "delivery" / path.name)
+        raise sqlite3.OperationalError("moved")
+
+    monkeypatch.setattr(cache, "register", swap)
+    export()
+    assert out.read_bytes() == (cache.root / "delivery/test.mp4").read_bytes() == b"finished"
+    assert not (moved / "delivery/test.mp4").exists()
+
+
+def test_soundtrack_does_not_replace_a_file_in_a_swapped_root(tmp_path, monkeypatch):
+    cache = renderer.Cache(tmp_path)
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    work = tmp_path / "work"
+    work.mkdir()
+    track = cache.soundtrack("test")
+    monkeypatch.setattr(renderer, "_audio_key", lambda *args: "test")
+    monkeypatch.setattr(renderer, "_span", lambda *args, **kwargs: None)
+
+    def encode(args, **kwargs):
+        args[-1].write_bytes(b"fresh")
+        cache.root.rename(tmp_path / "moved")
+        track.parent.mkdir(parents=True)
+        track.write_bytes(b"keep")
+
+    monkeypatch.setattr(media, "run", encode)
+    try:
+        assert renderer._soundtrack(timeline, 0, 1, False, tmp_path, cache, work, b"build").read_bytes() == b"fresh"
+        assert track.read_bytes() == b"keep"
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_explicit_project_cache_cannot_redirect_audio(video_export, tmp_path, monkeypatch, foreign):
+    export, _ = video_export
+    good = export([1, 2])
+    directory = tmp_path / ".ve/cache"
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    [track] = (moved / "audio").glob("*.m4a")
+    track.write_bytes(b"keep")
+    cache = renderer.Cache
+    monkeypatch.setattr(renderer, "Cache", lambda root: cache(tmp_path / "elsewhere" if foreign else root, global_dir=root / ".ve/cache"))
+    assert export([1, 2]) == good
+    assert track.read_bytes() == b"keep"
+
+
+def test_redirected_cache_index_never_initializes_another_database(tmp_path):
+    folder = tmp_path / ".ve/cache"
+    folder.mkdir(parents=True)
+    other = tmp_path / "other.sqlite"
+    other.touch()
+    (folder / "index.sqlite").symlink_to(other)
+    try:
+        cache = renderer.Cache(tmp_path)
+    except renderer.RedirectedCache:
+        pass
+    else:
+        cache.db.close()
+        assert other.read_bytes() == b""
+        pytest.fail("Accepted a redirected cache database")
+    assert other.read_bytes() == b""
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("kind", ["link", "fifo", "directory"])
+def test_cache_refuses_nonregular_index_files_before_connect(tmp_path, monkeypatch, suffix, kind):
+    folder = tmp_path / ".ve/cache"
+    folder.mkdir(parents=True)
+    entry = folder / f"index.sqlite{suffix}"
+    if kind == "link":
+        entry.symlink_to(tmp_path / "missing")
+    elif kind == "fifo":
+        os.mkfifo(entry)
+    else:
+        entry.mkdir()
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: pytest.fail("Opened an unsafe database"))
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(tmp_path)
+
+
+def test_swapped_root_during_connect_cannot_receive_schema(tmp_path, monkeypatch):
+    folder = tmp_path / ".ve/cache"
+    connect = sqlite3.connect
+
+    def swap(path, **kwargs):
+        folder.rename(tmp_path / "moved")
+        folder.mkdir()
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap)
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(tmp_path)
+    assert (folder / "index.sqlite").stat().st_size == 0
+
+
+def test_retargeted_project_alias_cannot_hide_a_swap_at_sqlite_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    connect = sqlite3.connect
+
+    def swap(path, **kwargs):
+        moved = project.rename(tmp_path / "moved")
+        alias.unlink()
+        alias.symlink_to(moved, target_is_directory=True)
+        (project / ".ve/cache").mkdir(parents=True)
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", swap)
+    with pytest.raises(renderer.RedirectedCache):
+        renderer.Cache(alias)
+    assert (project / ".ve/cache/index.sqlite").stat().st_size == 0

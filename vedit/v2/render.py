@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache
+from .cache import Cache, RedirectedCache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -1278,43 +1278,19 @@ def _tools() -> bytes:
     return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
-@contextmanager
-def _cache_directory(folder: Path | str, *, parent: int | None = None) -> Generator[int]:
-    # O_NOFOLLOW on a file alone would still follow a redirected cache directory.
-    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        yield directory
-    finally:
-        os.close(directory)
-
-
-@contextmanager
-def _audio_directory(root: Path, *, create: bool = False) -> Generator[int]:
-    # The caller may open a project through a symlink. Pin it, then reject links at every cache component.
-    with ExitStack() as stack:
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        stack.callback(os.close, directory)
-        for name in (".ve", "cache"):
-            directory = stack.enter_context(_cache_directory(name, parent=directory))
-        if create:
-            with suppress(FileExistsError):
-                os.mkdir("audio", dir_fd=directory)
-        yield stack.enter_context(_cache_directory("audio", parent=directory))
-
-
 def _soundtrack(
     t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path, tools: bytes | None = None
 ) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
     tools = tools or _tools()
-    # The pinned directory walk only addresses the project cache. A custom cache must never publish there.
-    key = _audio_key(t, start, stop, tools) if cache.root == root / ".ve/cache" else None
+    # Only reuse project soundtracks when the caller supplied the matching project cache.
+    key = _audio_key(t, start, stop, tools) if cache.is_project_cache(root) else None
     path = cache.soundtrack(key or "")
     # Cache reads and publication are optional. A failed link or a changed entry must still allow a fresh mix.
     with suppress(OSError, sqlite3.Error):
         if key and cache.reusable(key, path):
             cached = folder / "cached.m4a"
-            with _audio_directory(root) as directory:
+            with cache.delivery_directory("audio") as directory:
                 os.link(path.name, cached, src_dir_fd=directory, follow_symlinks=False)
             with suppress(OSError, sqlite3.Error, Refused):
                 # Stream copy would carry damaged audio into the export. The kind column holds the hash.
@@ -1329,7 +1305,7 @@ def _soundtrack(
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
         with suppress(OSError, sqlite3.Error):
-            with _audio_directory(root, create=True) as directory:
+            with cache.delivery_directory("audio", create=True) as directory:
                 entry = folder / "entry.m4a"
                 entry.hardlink_to(encoded)
                 os.replace(entry, path.name, dst_dir_fd=directory)
@@ -1451,8 +1427,7 @@ def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path
     # Pin both directories so a redirected cache cannot move publication or rollback to another folder.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles:
-        directory = os.open(path.parent, flags)
-        handles.callback(os.close, directory)
+        directory = handles.enter_context(cache.delivery_directory("delivery", create=True))
         staging = os.open(entry.parent, flags)
         handles.callback(os.close, staging)
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1515,8 +1490,8 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
 
 
 @contextmanager
-def _cached_delivery(path: Path, size: int) -> Generator[BufferedReader]:
-    with _cache_directory(path.parent) as directory, _delivery_file(path, directory=directory) as (source, stamp):
+def _cached_delivery(cache: Cache, path: Path, size: int) -> Generator[BufferedReader]:
+    with cache.delivery_directory("delivery") as directory, _delivery_file(path, directory=directory) as (source, stamp):
         if stamp[0] != size:
             raise Refused("Cached export changed size", "Render again")
         yield source
@@ -1538,7 +1513,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             with suppress(OSError, sqlite3.Error, Refused):
                 row = cache.artifact(key, path)
                 if row:
-                    with _cached_delivery(path, row[0]) as source, tmp.open("x+b") as target:
+                    with _cached_delivery(cache, path, row[0]) as source, tmp.open("x+b") as target:
                         shutil.copyfileobj(source, target, 1 << 20)
                         target.seek(0)
                         stamp = _delivery_stamp(os.fstat(target.fileno()))
@@ -1579,7 +1554,6 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
         elif path and key and cache:
             with suppress(OSError, sqlite3.Error):
                 entry = listing.parent / f"delivery-{uuid4()}.mp4"
-                path.parent.mkdir(exist_ok=True)
                 _publish_delivery(cache, key, tmp, entry, path)
         tmp.replace(out)
 
@@ -1718,8 +1692,14 @@ def _chunked(
     if shots is None:
         shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
-    cache = Cache(root)
-    try:
+    with ExitStack() as stack:
+        try:
+            cache = Cache(root)
+        except RedirectedCache:
+            # Exports can run without persistent cache data. Keep all scratch files away from redirected folders.
+            root = Path(stack.enter_context(TemporaryDirectory(dir=out.parent)))
+            cache = Cache(root)
+        stack.callback(cache.db.close)
         with TemporaryDirectory(dir=cache.root) as work:
             folder = Path(work)
             for encoder in _encoders(codec):
@@ -1738,5 +1718,3 @@ def _chunked(
             audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
             _mux(t, out, listing, audio, None if proxy else cache, tools)
             return dict(total=total, rendered=rendered, reused=total - rendered)
-    finally:
-        cache.db.close()
