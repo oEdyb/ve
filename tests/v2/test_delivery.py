@@ -456,6 +456,19 @@ def test_retry_copy_aborts_on_failed_write(tmp_path, monkeypatch, short):
         renderer._copy_delivery_input(src, tmp_path / "copy.mp4")
 
 
+def test_cache_hit_rejects_redirected_delivery_directory(delivery):
+    cache, export, out, calls = delivery
+    export()
+    folder = cache.root / "delivery"
+    moved = out.parent / "moved"
+    folder.rename(moved)
+    folder.symlink_to(moved, target_is_directory=True)
+    export()
+    assert len(calls) == 2
+    assert out.read_bytes() == b"finished"
+    assert (moved / "test.mp4").read_bytes() == b"finished"
+
+
 def test_redirected_cached_mp4_is_rebuilt(delivery):
     cache, export, out, calls = delivery
     export()
@@ -498,7 +511,7 @@ def test_cached_mp4_replaced_with_pipe_at_open_falls_back(delivery, monkeypatch)
         return builtin_open(path, *args, **kwargs)
 
     def open_fd(path, *args, **kwargs):
-        swap(path)
+        swap(entry if path == entry.name and kwargs.get("dir_fd") is not None else path)
         return os_open(path, *args, **kwargs)
 
     monkeypatch.setattr("builtins.open", open_file)
