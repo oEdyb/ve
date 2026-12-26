@@ -3,7 +3,9 @@
 import hashlib
 import math
 import os
+import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
@@ -31,6 +33,14 @@ def feature_key(src: SourceTrack) -> str:
 
 
 def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: int | None = None) -> FloatArray:
+    # Analysis callers have no render workspace. Never treat a shared cache file as a private hit.
+    if cache and os.path.abspath(folder) == os.path.abspath(cache.root):
+        with cache.private_work() as work:
+            return _envelope(src, work, cache, native_fd)
+    return _envelope(src, folder, cache, native_fd)
+
+
+def _envelope(src: SourceTrack, folder: Path, cache: Cache | None, native_fd: int | None) -> FloatArray:
     if native_fd is None:
         key = feature_key(src)
     else:
@@ -38,8 +48,12 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: 
         st = os.fstat(native_fd)
         identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         key = hashlib.sha256(f"room-fd-v1:{identity}".encode()).hexdigest()
-    dest = (cache.root if cache else folder) / f"room-{key}.f32"
-    if not dest.exists() or (cache and not cache.reusable(key, dest)):
+    dest = folder / f"room-{key}.f32"
+    if cache and not dest.exists():
+        with suppress(OSError, sqlite3.Error), cache.root_directory() as directory:
+            if cache.link_artifact(key, cache.root / dest.name, dest, directory):
+                cache.touch([key])
+    if not dest.exists():
         # FFmpeg streams the take. Only one scalar per 10 ms crosses into Python.
         log = folder / f"{uuid4()}.txt"
         filters = (
@@ -66,8 +80,16 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: 
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
-    if cache:
-        cache.register(key, "room", dest)
+        # Keep the measured levels private if the cache moved or is on another filesystem.
+        if cache:
+            with suppress(OSError, sqlite3.Error), cache.root_directory() as directory:
+                try:
+                    tmp.hardlink_to(dest)
+                    os.replace(tmp, dest.name, dst_dir_fd=directory)
+                    if os.path.samestat(os.fstat(directory), cache.root.lstat()):
+                        cache.register(key, "room", cache.root / dest.name, published=dest.lstat())
+                finally:
+                    tmp.unlink(missing_ok=True)
     return np.fromfile(dest, dtype=np.float32)
 
 

@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache, RedirectedCache
+from .cache import Cache, RedirectedCache, private_work
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -740,6 +740,7 @@ def _span(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    render_cache: Cache | None = None,
     decoder_threads: int = 0,
     cursor: _CursorFocus | None = None,
 ) -> None:
@@ -761,6 +762,7 @@ def _span(
         video_filter,
         chunk=chunk,
         project_dir=project_dir,
+        render_cache=render_cache,
         decoder_threads=decoder_threads,
         cursor=cursor,
     )
@@ -783,6 +785,7 @@ def _encode(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    render_cache: Cache | None = None,
     decoder_threads: int = 0,
     nvdec: bool = False,
     cursor: _CursorFocus | None = None,
@@ -820,11 +823,11 @@ def _encode(
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
     root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
-    scratch = root / ".ve/cache" if root else None
-    if scratch:
-        scratch.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=scratch) as folder, _PcmInputs(seek_pcm) as pcm:
-        cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
+    with TemporaryDirectory(dir=out.parent) as folder, _PcmInputs(seek_pcm) as pcm:
+        cache = render_cache
+        if cache is None and root and audio and any(o.name == "mute" for o, _, _ in t.pins):
+            with suppress(RedirectedCache):
+                cache = Cache(root)
         try:
             samples, windows, duck_music = (
                 _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None, None)
@@ -903,7 +906,7 @@ def _encode(
                 raise _PcmLimit(str(exc)) from exc
             raise
         finally:
-            if cache:
+            if cache is not None and cache is not render_cache:
                 cache.db.close()
             graph.unlink(missing_ok=True)
             tmp.unlink(missing_ok=True)
@@ -1300,7 +1303,7 @@ def _soundtrack(
                     return cached
             cached.unlink()
     master, encoded = folder / "master.wav", folder / "master.m4a"
-    _span(t, master, start, stop, proxy, "", project_dir=root)
+    _span(t, master, start, stop, proxy, "", render_cache=cache)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
@@ -1562,6 +1565,17 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
 CLAIM_WAIT_S = 30.0
 
 
+@contextmanager
+def _chunk_directory(cache: Cache) -> Generator[int | None]:
+    """The chunks folder of the cache root this cache opened, or None once that root or its chunks folder was redirected."""
+    with ExitStack() as stack:
+        try:
+            chunks = stack.enter_context(cache.delivery_directory("chunks", create=True))
+        except OSError:
+            chunks = None
+        yield chunks
+
+
 def _chunks(
     t: CompiledTimeline,
     shots: tuple[Shot, ...],
@@ -1589,93 +1603,109 @@ def _chunks(
         for piece, local in zip(spans, by_piece, strict=True):
             pieces.append((shot, piece))
             keys.append(_chunk_key(t, shot, proxy, codec, encoder, piece, pins=local))
-    stopped = threading.Event()
+    # Every lane publishes and reads through this one folder. A redirected cache renders every chunk without the cache.
+    with _chunk_directory(cache) as chunks:
+        stopped = threading.Event()
 
-    def encode(cache: Cache, order: Iterable[int], *, first: bool) -> tuple[int, list[int]]:
-        nonlocal paths
-        rendered = 0
-        reused: list[str] = []
-        deferred: list[int] = []
-        cursor = _CursorFocus()
-        patient = True
-        for i in order:
-            if stopped.is_set():
-                break
-            (_, (lo, hi)), key = pieces[i], keys[i]
-            path = cache.chunk(key)
-            link = folder / f"{encoder}-{i}.mp4"
-            for attempt in range(3):
-                try:
-                    hit = cache.reusable(key, path)
-                    if not hit:
-                        # A chunk another process (ve play beside ve render) is encoding goes last, and is then most likely ready to reuse.
-                        # A stopped or hung owner gets one bounded wait, then this render encodes alone as before.
-                        wait = 0 if first or not patient else CLAIM_WAIT_S + 2 * (hi - lo) * c.fps_den / c.fps_num
-                        with cache.claim(key, wait) as claimed:
-                            if not claimed and first:
-                                deferred.append(i)
-                                break
-                            patient = patient and claimed
-                            hit = cache.reusable(key, path)
-                            if not hit:
-                                cache.touch(reused)
-                                reused.clear()
-                                fresh = folder / f"chunk-{i}.mp4"
-                                _span(t, fresh, lo, hi, proxy, encoder, chunk=True, cursor=cursor)
-                                # Never file a picture under the key of an input it was not made from.
-                                # A caller's snapshot may omit paths. Discover them from the timeline.
-                                if paths is None:
-                                    paths = _input_paths(t)
-                                if _stamp_paths(paths) != inputs:
-                                    raise Refused("An input changed while rendering", "Render again")
-                                path.parent.mkdir(exist_ok=True)
-                                fresh.replace(path)
-                                link.hardlink_to(path)
-                                # Commit each new chunk now, so a killed render keeps it, and before the claim ends.
-                                cache.register(key, "chunk", path)
-                                rendered += 1
-                    if hit:
-                        # From here gc can drop the cache entry but not this render's file.
-                        link.hardlink_to(path)
-                        reused.append(key)
+        def encode(cache: Cache, order: Iterable[int], *, first: bool) -> tuple[int, list[int]]:
+            nonlocal paths
+            rendered = 0
+            reused: list[str] = []
+            deferred: list[int] = []
+            cursor = _CursorFocus()
+            patient = True
+            for i in order:
+                if stopped.is_set():
                     break
-                except FileNotFoundError:
-                    # gc removed the chunk before it was linked or registered. Treat it as a miss.
-                    link.unlink(missing_ok=True)
-                    if attempt == 2:
-                        raise
-        cache.touch(reused)
-        return rendered, deferred
+                (_, (lo, hi)), key = pieces[i], keys[i]
+                path = cache.chunk(key)
+                link = folder / f"{encoder}-{i}.mp4"
+                for attempt in range(3):
+                    try:
+                        hit = chunks is not None and cache.link_artifact(key, path, link, chunks)
+                        if not hit:
+                            # A chunk another process (ve play beside ve render) is encoding goes last, and is then most likely ready to reuse.
+                            # A stopped or hung owner gets one bounded wait, then this render encodes alone as before.
+                            wait = 0 if first or not patient else CLAIM_WAIT_S + 2 * (hi - lo) * c.fps_den / c.fps_num
+                            with cache.claim(key, wait) if chunks is not None else nullcontext(True) as claimed:
+                                if not claimed and first:
+                                    deferred.append(i)
+                                    break
+                                patient = patient and claimed
+                                hit = chunks is not None and cache.link_artifact(key, path, link, chunks)
+                                if not hit:
+                                    cache.touch(reused)
+                                    reused.clear()
+                                    fresh = folder / f"chunk-{i}.mp4"
+                                    _span(t, fresh, lo, hi, proxy, encoder, chunk=True, cursor=cursor)
+                                    # Never file a picture under the key of an input it was not made from.
+                                    # A caller's snapshot may omit paths. Discover them from the timeline.
+                                    if paths is None:
+                                        paths = _input_paths(t)
+                                    if _stamp_paths(paths) != inputs:
+                                        raise Refused("An input changed while rendering", "Render again")
+                                    # Keep the encoder's inode private to this render before exposing a name to gc or other writers.
+                                    fresh.replace(link)
+                                    if chunks is not None:
+                                        with suppress(OSError, sqlite3.Error):
+                                            published = link.lstat()
+                                            fresh.hardlink_to(link)
+                                            try:
+                                                os.replace(fresh, path.name, dst_dir_fd=chunks)
+                                            finally:
+                                                fresh.unlink(missing_ok=True)
+                                            if os.path.samestat(os.fstat(chunks), path.parent.lstat()):
+                                                cache.register(key, "chunk", path, published=published)
+                                    rendered += 1
+                        if hit:
+                            # From here gc can drop the cache entry but not this render's file.
+                            reused.append(key)
+                        break
+                    except FileNotFoundError:
+                        # gc removed the chunk before it was linked or registered. Treat it as a miss.
+                        link.unlink(missing_ok=True)
+                        if attempt == 2:
+                            raise
+            cache.touch(reused)
+            return rendered, deferred
 
-    def worker(lane: int) -> tuple[int, list[int]]:
-        # SQLite connections and cursor samples belong to their worker. Each FFmpeg still takes its own GPU lease.
-        local = Cache(cache.root, global_dir=cache.root)
-        try:
-            return encode(local, range(lane, len(pieces), 2), first=True)
-        except BaseException:
-            stopped.set()
-            raise
-        finally:
-            local.db.close()
+        def worker(lane: int) -> tuple[int, list[int]]:
+            # SQLite connections and cursor samples belong to their worker. Each FFmpeg still takes its own GPU lease.
+            # Without a cache folder, encode never queries the index, so the lanes can share the render's connection.
+            local = cache
+            try:
+                if chunks is not None:
+                    local = cache.reopen()
+                return encode(local, range(lane, len(pieces), 2), first=True)
+            except BaseException:
+                stopped.set()
+                raise
+            finally:
+                if local is not cache:
+                    local.db.close()
 
-    # Overlap startup, decode and verification on cold GPU renders. Keep warm reuse in one transaction.
-    if encoder.endswith("_nvenc") and len(keys) >= 4 and all(not cache.reusable(k, cache.chunk(k)) for k in keys[:2]):
-        # Resolve once before sharing with workers. Serial cache hits can skip discovery entirely.
-        if paths is None:
-            paths = _input_paths(t)
-        results = media.parallel(worker, (0, 1), fail_fast=True)
-        rendered = sum(count for count, _ in results)
-        pending = sorted(i for _, deferred in results for i in deferred)
-    else:
-        rendered, pending = encode(cache, range(len(pieces)), first=True)
-    # Wait for other owners only after releasing all our claims, with one shared wait budget.
-    if pending:
-        extra, _ = encode(cache, pending, first=False)
-        rendered += extra
-    with listing.open("w") as stream:
-        for i, (_, (lo, hi)) in enumerate(pieces):
-            us = round(hi * tick) - round(lo * tick)
-            stream.write(f"file {encoder}-{i}.mp4\nduration {us / 1_000_000:.6f}\n")
+        # Overlap startup, decode and verification on cold GPU renders. Keep warm reuse in one transaction.
+        if (
+            encoder.endswith("_nvenc")
+            and len(keys) >= 4
+            and (chunks is None or all(not cache.reusable(k, cache.chunk(k)) for k in keys[:2]))
+        ):
+            # Resolve once before sharing with workers. Serial cache hits can skip discovery entirely.
+            if paths is None:
+                paths = _input_paths(t)
+            results = media.parallel(worker, (0, 1), fail_fast=True)
+            rendered = sum(count for count, _ in results)
+            pending = sorted(i for _, deferred in results for i in deferred)
+        else:
+            rendered, pending = encode(cache, range(len(pieces)), first=True)
+        # Wait for other owners only after releasing all our claims, with one shared wait budget.
+        if pending:
+            extra, _ = encode(cache, pending, first=False)
+            rendered += extra
+        with listing.open("w") as stream:
+            for i, (_, (lo, hi)) in enumerate(pieces):
+                us = round(hi * tick) - round(lo * tick)
+                stream.write(f"file {encoder}-{i}.mp4\nduration {us / 1_000_000:.6f}\n")
     return listing, rendered, len(pieces)
 
 
@@ -1693,28 +1723,27 @@ def _chunked(
         shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
+        folder = stack.enter_context(private_work(root))
         try:
             cache = Cache(root)
         except RedirectedCache:
             # Exports can run without persistent cache data. Keep all scratch files away from redirected folders.
-            root = Path(stack.enter_context(TemporaryDirectory(dir=out.parent)))
+            root = folder
             cache = Cache(root)
         stack.callback(cache.db.close)
-        with TemporaryDirectory(dir=cache.root) as work:
-            folder = Path(work)
-            for encoder in _encoders(codec):
-                try:
-                    listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
-                    break
-                except media.ToolStopped:
+        for encoder in _encoders(codec):
+            try:
+                listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
+                break
+            except media.ToolStopped:
+                raise
+            except media.ToolFailed:
+                if not encoder.endswith("_nvenc"):
                     raise
-                except media.ToolFailed:
-                    if not encoder.endswith("_nvenc"):
-                        raise
-            else:
-                raise media.ToolFailed("No video encoder available")
-            start, stop = shots[0].start_frame, shots[-1].end_frame
-            tools = _tools()
-            audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
-            _mux(t, out, listing, audio, None if proxy else cache, tools)
-            return dict(total=total, rendered=rendered, reused=total - rendered)
+        else:
+            raise media.ToolFailed("No video encoder available")
+        start, stop = shots[0].start_frame, shots[-1].end_frame
+        tools = _tools()
+        audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
+        _mux(t, out, listing, audio, None if proxy else cache, tools)
+        return dict(total=total, rendered=rendered, reused=total - rendered)

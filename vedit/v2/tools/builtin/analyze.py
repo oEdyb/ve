@@ -70,7 +70,10 @@ def quiet_track(ctx: ToolCtx, src: SourceTrack) -> tuple[FloatArray | None, floa
     if not mic.audio:
         return None, 0.0
     cache = Cache(ctx.root)
-    return envelope(mic, cache.root, cache), mic.offset_s
+    try:
+        return envelope(mic, cache.root, cache), mic.offset_s
+    finally:
+        cache.db.close()
 
 
 def _motion(source: str, a: float, b: float, pass_fds: tuple[int, ...] = ()) -> npt.NDArray[np.float64]:

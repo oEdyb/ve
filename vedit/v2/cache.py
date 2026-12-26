@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from vedit import media
@@ -35,8 +36,8 @@ def persistent_stamp(path: Path) -> tuple[int, ...]:
 def _artifact_kind(kind: str, stat: stat_result) -> str:
     # Preserve the shared SQLite schema. Hardlinking a chunk for muxing changes ctime on every reuse.
     # Omit st_dev, which changes across reboots on filesystems such as Btrfs.
-    if kind == "chunk":
-        return f"chunk:{stat.st_ino}:{stat.st_mtime_ns}"
+    if kind in ("chunk", "room"):
+        return f"{kind}:{stat.st_ino}:{stat.st_mtime_ns}"
     if kind == "cfr":
         return f"cfr:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
     return kind
@@ -51,11 +52,22 @@ def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) ->
     if not S_ISREG(stat.st_mode) or stat.st_size != size:
         return False
     family, sep, _ = kind.partition(":")
-    if family not in ("chunk", "cfr"):
+    if family not in ("chunk", "room", "cfr"):
         return True
     if not sep and not require_stamp:
         return True
     return kind == _artifact_kind(family, stat)
+
+
+@contextmanager
+def private_work(root: Path | None) -> Generator[Path]:
+    """Prefer the project filesystem for hard links, but never stage under the cache."""
+    with ExitStack() as stack:
+        try:
+            work = stack.enter_context(TemporaryDirectory(dir=root, prefix=".ve-render-"))
+        except OSError:
+            work = stack.enter_context(TemporaryDirectory())
+        yield Path(work)
 
 
 class RedirectedCache(Refused):
@@ -76,7 +88,7 @@ class Cache:
             found = os.fstat(fd)
             self._root_id = found.st_dev, found.st_ino
             self._root_real = self.root.resolve(strict=True)
-            self.db = self._connect(fd)
+            self.db = self._connect(fd, create=True)
         finally:
             os.close(fd)
         try:
@@ -91,6 +103,9 @@ class Cache:
             self.db.close()
             raise
 
+    def private_work(self):
+        return private_work(self._project_dir)
+
     def _check_index(self, folder: int) -> None:
         # The project alias can still name the original directory after SQLite's resolved parent was replaced.
         if not os.path.samestat(os.fstat(folder), self._root_real.lstat()):
@@ -103,11 +118,19 @@ class Cache:
             if not S_ISREG(info.st_mode):
                 raise RedirectedCache(f"Unsafe cache file: {name}", "Use regular files for the cache database and its sidecars")
 
-    def _connect(self, folder: int) -> sqlite3.Connection:
+    def _connect(self, folder: int, *, create: bool = False) -> sqlite3.Connection:
         # sqlite3 accepts a pathname, not a directory descriptor. These checks catch existing redirects
         # and lasting swaps before schema writes, but cannot make SQLite's own file opens atomic.
         self._check_index(folder)
-        db = sqlite3.connect(self._root_real / "index.sqlite", timeout=30)
+        index = self._root_real / "index.sqlite"
+        if create:
+            db = sqlite3.connect(index, timeout=30)
+        else:
+            # A worker may only reopen an existing database, even if the directory changes during connect.
+            try:
+                db = sqlite3.connect(f"{index.as_uri()}?mode=rw", uri=True, timeout=30)
+            except sqlite3.OperationalError as exc:
+                raise RedirectedCache("Cannot reopen the cache index", "Render again") from exc
         try:
             try:
                 os.close(self._root_fd())
@@ -191,7 +214,7 @@ class Cache:
                     return True  # An unreadable alias may still protect this file.
         return False
 
-    def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
+    def register(self, key: str, kind: str, path: Path, pinned: bool = False, *, published: stat_result | None = None) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             stored, legacy = self._artifact_paths(path)
@@ -203,6 +226,11 @@ class Cache:
                 or self._legacy_pin(Path(stored))
             )
             stat = path.stat(follow_symlinks=False)
+            if published is not None:
+                # A concurrent publisher or gc may have replaced our name. Never stamp their bytes with our key.
+                if not S_ISREG(stat.st_mode) or not os.path.samestat(stat, published):
+                    return
+                stat = published
             if legacy != stored:
                 self.db.execute("DELETE FROM artifacts WHERE path=?", (legacy,))
             self.db.execute(
@@ -289,6 +317,26 @@ class Cache:
         row = self.artifact(key, path)
         return row is not None and _matches(path, row[0], row[1])
 
+    def link_artifact(self, key: str, path: Path, link: Path, directory: int) -> bool:
+        """Check the linked file too, since the folder behind the name can change after the first check."""
+        try:
+            if not self.reusable(key, path):
+                return False
+        except OSError:
+            return False
+        try:
+            os.link(path.name, link, src_dir_fd=directory, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EISDIR, errno.ENOTDIR, errno.EOPNOTSUPP, errno.EMLINK):
+                return False
+            raise
+        with suppress(OSError, sqlite3.Error):
+            row = self.artifact(key, path)
+            if row is not None and _matches(link, *row):
+                return True
+        link.unlink(missing_ok=True)
+        return False
+
     def _evict(self, key: str, path: Path) -> bool:
         # A symlink loop can raise RuntimeError during resolution. Keep unreadable entries visible to verify.
         try:
@@ -309,20 +357,8 @@ class Cache:
             raise OSError(errno.ESTALE, "Not this cache's folder", str(self.root))
 
     def _root_fd(self, *, create: bool = False) -> int:
-        # Trust the caller's project or global root, never project-internal links.
-        base = self._project_dir or self.root
-        if create:
-            base.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDONLY | os.O_DIRECTORY
-        fd = os.open(base, flags)
+        fd = self._open_cache_directory(self._project_dir or self.root, project=self._project_dir is not None, create=create)
         try:
-            if self._project_dir is not None:
-                for part in (".ve", "cache"):
-                    if create:
-                        with suppress(FileExistsError):
-                            os.mkdir(part, dir_fd=fd)
-                    old, fd = fd, os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
-                    os.close(old)
             if not create:
                 self._check_root(fd)
             return fd
@@ -330,19 +366,76 @@ class Cache:
             os.close(fd)
             raise
 
+    @staticmethod
+    def _open_cache_directory(base: Path, *, project: bool, create: bool) -> int:
+        # Trust the caller's project or global root, never project-internal links.
+        if create:
+            base.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fd = os.open(base, flags)
+        try:
+            if project:
+                for part in (".ve", "cache"):
+                    if create:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=fd)
+                    old, fd = fd, os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(old)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
     @contextmanager
-    def delivery_directory(self, name: Literal["audio", "delivery"], *, create: bool = False) -> Generator[int]:
+    def existing_directory(project_dir: Path) -> Generator[int]:
+        """Read project artifacts without creating the cache or opening SQLite."""
+        folder = Cache._open_cache_directory(project_dir, project=True, create=False)
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+
+    @contextmanager
+    def root_directory(self) -> Generator[int]:
+        folder = self._root_fd()
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+
+    @contextmanager
+    def delivery_directory(self, name: Literal["audio", "chunks", "delivery"], *, create: bool = False) -> Generator[int]:
         """Follow the caller's project or global root, never links below it. Pin the cache we opened."""
         with ExitStack() as stack:
             flags = os.O_RDONLY | os.O_DIRECTORY
-            folder = self._root_fd()
-            stack.callback(os.close, folder)
+            folder = stack.enter_context(self.root_directory())
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(name, dir_fd=folder)
             directory = os.open(name, flags | os.O_NOFOLLOW, dir_fd=folder)
             stack.callback(os.close, directory)
             yield directory
+
+    def reopen(self) -> "Cache":
+        """Recheck the original root before and after SQLite opens the worker connection by pathname."""
+        other = object.__new__(Cache)
+        other.root, other._project_dir, other._root_id, other._root_real = self.root, self._project_dir, self._root_id, self._root_real
+        try:
+            folder = self._root_fd()
+            try:
+                other.db = other._connect(folder)
+            except BaseException:
+                os.close(folder)
+                raise
+        except OSError as exc:
+            raise RedirectedCache("Cache folder changed during the render", "Render again") from exc
+        try:
+            os.close(folder)
+        except BaseException:
+            other.db.close()
+            raise
+        return other
 
     def _open_root(self, path: Path) -> tuple[int, Path]:
         """Pin the original cache directory even when the project was opened through an alias.
