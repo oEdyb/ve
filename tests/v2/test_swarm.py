@@ -376,3 +376,29 @@ def test_promote_caption_batch_after_cut_removed(ve):
     ve("do", "text k1 hi", "text k2 bye", "--alt", "side")
     ve("do", "drop k2")
     assert ve("do", "promote side", error="REFUSED") == "Unknown cut"
+
+
+def test_stale_bulk_removal_scans_pins_a_bounded_number_of_times(ve, tmp_path, monkeypatch):
+    from vedit.v2.core import swarm
+
+    ve("do", *(f"text k1 item{i}" for i in range(64)))
+    ve("do", "zoom k2 2")
+    scans = 0
+
+    class Pins(tuple):
+        def __iter__(self):
+            nonlocal scans
+            scans += 1
+            return super().__iter__()
+
+    compile_original = swarm.compile_timeline
+
+    def counted(*args, **kwargs):
+        timeline = compile_original(*args, **kwargs)
+        return msgspec.structs.replace(timeline, pins=Pins(timeline.pins))
+
+    monkeypatch.setattr(swarm, "compile_timeline", counted)
+    ve("do", *(f"remove t{i}" for i in range(64, 0, -1)), "--merge", "--rev", 2)
+    tracks = load(tmp_path).tracks
+    assert not tracks.texts and len(tracks.zooms) == 1
+    assert scans < 10
