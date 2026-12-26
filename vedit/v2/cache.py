@@ -289,6 +289,17 @@ class Cache:
         row = self.artifact(key, path)
         return row is not None and _matches(path, row[0], row[1])
 
+    def link_chunk(self, key: str, path: Path, link: Path, chunks: int) -> bool:
+        """Check the linked file too, since the folder behind the name can change after the first check."""
+        if not self.reusable(key, path):
+            return False
+        os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
+        row = self.artifact(key, path)
+        if row is not None and _matches(link, *row):
+            return True
+        link.unlink()
+        return False
+
     def _evict(self, key: str, path: Path) -> bool:
         # A symlink loop can raise RuntimeError during resolution. Keep unreadable entries visible to verify.
         try:
@@ -331,7 +342,7 @@ class Cache:
             raise
 
     @contextmanager
-    def delivery_directory(self, name: Literal["audio", "delivery"], *, create: bool = False) -> Generator[int]:
+    def delivery_directory(self, name: Literal["audio", "chunks", "delivery"], *, create: bool = False) -> Generator[int]:
         """Follow the caller's project or global root, never links below it. Pin the cache we opened."""
         with ExitStack() as stack:
             flags = os.O_RDONLY | os.O_DIRECTORY
@@ -343,6 +354,20 @@ class Cache:
             directory = os.open(name, flags | os.O_NOFOLLOW, dir_fd=folder)
             stack.callback(os.close, directory)
             yield directory
+
+    def reopen(self) -> "Cache":
+        """Another connection to the cache this one opened, for another thread. Never opens an index in a replaced root."""
+        other = object.__new__(Cache)
+        other.root, other._project_dir, other._root_id, other._root_real = self.root, self._project_dir, self._root_id, self._root_real
+        try:
+            folder = self._root_fd()
+        except OSError as exc:
+            raise RedirectedCache("Cache folder changed during the render", "Render again") from exc
+        try:
+            other.db = other._connect(folder)
+        finally:
+            os.close(folder)
+        return other
 
     def _open_root(self, path: Path) -> tuple[int, Path]:
         """Pin the original cache directory even when the project was opened through an alias.

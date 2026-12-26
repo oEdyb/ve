@@ -1,0 +1,162 @@
+"""Chunk publication and reuse never follow a cache folder redirected outside the cache."""
+
+import threading
+from pathlib import Path
+
+import pytest
+
+from vedit.v2 import render as renderer
+from vedit.v2.cache import Cache
+from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
+from vedit.v2.core.timeline import compile_timeline
+
+SHOTS = 4
+
+
+@pytest.fixture
+def timeline(tmp_path, monkeypatch):
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"source")
+    monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+
+    def span(t, out, start, *args, **kwargs):
+        out.write_bytes(b"chunk %d" % start)
+
+    monkeypatch.setattr(renderer, "_span", span)
+    return compile_timeline(
+        ProjectDoc(
+            canvas=Canvas(160, 90),
+            sources={"c0": SourceTrack("c0", "screen", str(path), width=160, height=90, duration_s=9)},
+            cuts=tuple(CutItem(f"k{i}", "c0", f"f{i * 30}", f"f{i * 30 + 20}") for i in range(SHOTS)),
+        ),
+        {},
+    )
+
+
+def _render(tmp_path: Path, timeline, cache: Cache, encoder: str, name: str = "work") -> list[bytes]:
+    folder = tmp_path / name
+    folder.mkdir()
+    listing, _, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", encoder)
+    names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
+    return [(folder / n).read_bytes() for n in names]
+
+
+def _expected(timeline) -> list[bytes]:
+    return [b"chunk %d" % s.start_frame for s in timeline.shots]
+
+
+def _outside(tmp_path: Path, *parts: str) -> Path:
+    """A folder outside the cache holding files named like chunks."""
+    folder = tmp_path.joinpath("outside", *parts)
+    folder.mkdir(parents=True)
+    for shot in range(SHOTS):
+        (folder / f"{shot * 30:02x}.mp4").write_bytes(b"keep me")
+    return folder
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+def test_publication_never_follows_a_redirected_chunk_folder(tmp_path, timeline, encoder):
+    cache = Cache(tmp_path)
+    outside = _outside(tmp_path)
+    (cache.root / "chunks").symlink_to(outside)
+    try:
+        assert _render(tmp_path, timeline, cache, encoder) == _expected(timeline)
+    finally:
+        cache.db.close()
+    assert {p.read_bytes() for p in outside.iterdir()} == {b"keep me"}
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+def test_publication_never_follows_a_redirected_project_cache(tmp_path, timeline, encoder):
+    cache = Cache(tmp_path)
+    outside = _outside(tmp_path, "cache", "chunks")
+    (tmp_path / ".ve").rename(tmp_path / "moved")
+    (tmp_path / ".ve").symlink_to(outside.parent.parent)
+    try:
+        assert _render(tmp_path, timeline, cache, encoder) == _expected(timeline)
+    finally:
+        cache.db.close()
+    assert {p.read_bytes() for p in outside.iterdir()} == {b"keep me"}
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+def test_reuse_never_links_a_file_from_a_folder_redirected_after_the_check(tmp_path, timeline, monkeypatch, encoder):
+    cache = Cache(tmp_path)
+    try:
+        assert _render(tmp_path, timeline, cache, encoder, "first") == _expected(timeline)
+        outside = _outside(tmp_path)
+        real = Cache.reusable
+        swapped: list[str] = []
+
+        def reusable(self, key, path):
+            found = real(self, key, path)
+            if found and not swapped:
+                chunks = path.parent
+                chunks.rename(chunks.with_name("chunks.moved"))
+                chunks.symlink_to(outside)
+                swapped.append(key)
+            return found
+
+        monkeypatch.setattr(Cache, "reusable", reusable)
+        assert _render(tmp_path, timeline, cache, encoder, "second") == _expected(timeline)
+        assert swapped
+    finally:
+        cache.db.close()
+    assert {p.read_bytes() for p in outside.iterdir()} == {b"keep me"}
+
+
+@pytest.mark.parametrize("kind", ["project", "global"])
+def test_gpu_workers_refuse_a_cache_root_replaced_before_they_open_it(tmp_path, timeline, monkeypatch, kind):
+    cache = Cache(tmp_path) if kind == "project" else Cache(tmp_path, global_dir=tmp_path / "global")
+    outside = _outside(tmp_path, "cache", "chunks")
+    real = Cache.reopen
+    swapped: list[str] = []
+    lock = threading.Lock()
+
+    def reopen(self):
+        # Both GPU lanes open their connection at once.
+        with lock:
+            if not swapped:
+                # The root this render opened is replaced before a worker opens its own connection.
+                cache.root.rename(tmp_path / "moved")
+                if kind == "project":
+                    cache.root.symlink_to(outside.parent)
+                else:
+                    outside.parent.rename(cache.root)
+                swapped.append("root")
+        return real(self)
+
+    monkeypatch.setattr(Cache, "reopen", reopen)
+    try:
+        with pytest.raises(renderer.Refused):
+            _render(tmp_path, timeline, cache, "h264_nvenc")
+    finally:
+        cache.db.close()
+    assert swapped
+    replaced = outside.parent if kind == "project" else cache.root
+    assert {p.read_bytes() for p in (replaced / "chunks").iterdir()} == {b"keep me"}
+    # No worker opened or created an index in the replacement.
+    assert not list(replaced.glob("index.sqlite*"))
+
+
+@pytest.mark.parametrize("encoder", ["libx264", "h264_nvenc"])
+@pytest.mark.parametrize("alias", ["project", "global"])
+def test_project_aliases_still_publish_and_reuse(tmp_path, timeline, encoder, alias):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "alias").symlink_to(real)
+    counts = []
+    for name in ("first", "second"):
+        # A project opened through a link, or a global cache root kept on another disk behind a link.
+        cache = Cache(tmp_path / "alias") if alias == "project" else Cache(tmp_path, global_dir=tmp_path / "alias")
+        try:
+            folder = tmp_path / name
+            folder.mkdir()
+            listing, rendered, total = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", encoder)
+            counts.append((rendered, total))
+            names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
+            assert [(folder / n).read_bytes() for n in names] == _expected(timeline)
+        finally:
+            cache.db.close()
+    assert counts == [(SHOTS, SHOTS), (0, SHOTS)]
