@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import wave
 from pathlib import Path
@@ -326,3 +327,42 @@ def test_tighten_rechecks_decoder(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setattr(media, "decode_mono", lambda source, rate: np.ones(rate, np.float32))
     assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
+
+
+@pytest.mark.parametrize("case", ["miss", "hit", "decode_error", "broken_index", "write_error"])
+def test_tighten_closes_cache(tmp_path, monkeypatch, case):
+    path = tmp_path / "voice.wav"
+    _write_voice(path, 10000)
+    if case == "hit":
+        assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
+    if case == "broken_index":
+        folder = tmp_path / ".ve/cache"
+        folder.mkdir(parents=True)
+        (folder / "index.sqlite").write_bytes(b"invalid sqlite database")
+
+    connections = []
+    connect = sqlite3.connect
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    def fail(*args):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    if case == "decode_error":
+        monkeypatch.setattr(media, "decode_mono", fail)
+        with pytest.raises(OSError, match="unavailable"):
+            tighten.speech(path, -30, tmp_path)
+    else:
+        if case == "write_error":
+            monkeypatch.setattr(tighten, "atomic", fail)
+        if case == "hit":
+            monkeypatch.setattr(media, "decode_mono", fail)
+        assert tighten.speech(path, -30, tmp_path) == [(0, 1)]
+
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")

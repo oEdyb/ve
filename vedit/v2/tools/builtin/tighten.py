@@ -4,7 +4,7 @@ import shlex
 import shutil
 import sqlite3
 from bisect import bisect_left, bisect_right
-from contextlib import suppress
+from contextlib import closing, suppress
 from functools import lru_cache
 from itertools import pairwise
 from operator import attrgetter
@@ -76,26 +76,27 @@ def _levels(path: Path, root: Path) -> npt.NDArray[np.float32]:
     except (OSError, sqlite3.Error, media.ToolFailed):
         return _measure(path)
 
-    dest = cache.root / f"{key}.json"
-    with suppress(OSError, sqlite3.Error, msgspec.DecodeError):
-        if cache.reusable(key, dest):
-            digest, raw = msgspec.json.decode(dest.read_bytes(), type=tuple[str, bytes])
-            if (
-                len(raw) % 4 == 0
-                and hashlib.sha256(key.encode() + raw).hexdigest() == digest
-                and file_stamp(path) == stamp
-                and _decoder() == decoder
-            ):
-                cache.touch([key])
-                return np.frombuffer(raw, dtype="<f4")
+    with closing(cache.db):
+        dest = cache.root / f"{key}.json"
+        with suppress(OSError, sqlite3.Error, msgspec.DecodeError):
+            if cache.reusable(key, dest):
+                digest, raw = msgspec.json.decode(dest.read_bytes(), type=tuple[str, bytes])
+                if (
+                    len(raw) % 4 == 0
+                    and hashlib.sha256(key.encode() + raw).hexdigest() == digest
+                    and file_stamp(path) == stamp
+                    and _decoder() == decoder
+                ):
+                    cache.touch([key])
+                    return np.frombuffer(raw, dtype="<f4")
 
-    levels = _measure(path)
-    with suppress(OSError, sqlite3.Error):
-        if file_stamp(path) == stamp and _decoder() == decoder:
-            raw = levels.astype("<f4", copy=False).tobytes()
-            atomic(dest, (hashlib.sha256(key.encode() + raw).hexdigest(), raw))
-            cache.register(key, "speech", dest)
-    return levels
+        levels = _measure(path)
+        with suppress(OSError, sqlite3.Error):
+            if file_stamp(path) == stamp and _decoder() == decoder:
+                raw = levels.astype("<f4", copy=False).tobytes()
+                atomic(dest, (hashlib.sha256(key.encode() + raw).hexdigest(), raw))
+                cache.register(key, "speech", dest)
+        return levels
 
 
 def speech(path: Path, threshold: float | None, root: Path | None = None) -> list[tuple[float, float]]:
