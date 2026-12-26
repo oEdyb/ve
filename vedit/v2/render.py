@@ -1641,16 +1641,15 @@ def _chunks(
                                         paths = _input_paths(t)
                                     if _stamp_paths(paths) != inputs:
                                         raise Refused("An input changed while rendering", "Render again")
-                                    if chunks is None:
-                                        fresh.replace(link)
-                                        rendered += 1
-                                        break
-                                    os.replace(fresh, path.name, dst_dir_fd=chunks)
-                                    os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
-                                    # The cache's path may now name another folder. Listing the chunk by it would point reuse and gc there.
-                                    if os.path.samestat(os.fstat(chunks), path.parent.lstat()):
-                                        # Commit each new chunk now, so a killed render keeps it, and before the claim ends.
-                                        cache.register(key, "chunk", path)
+                                    # Keep the encoder's inode private to this render before exposing a name to gc or other writers.
+                                    fresh.replace(link)
+                                    if chunks is not None:
+                                        with suppress(OSError, sqlite3.Error):
+                                            published = link.lstat()
+                                            fresh.hardlink_to(link)
+                                            os.replace(fresh, path.name, dst_dir_fd=chunks)
+                                            if os.path.samestat(os.fstat(chunks), path.parent.lstat()):
+                                                cache.register(key, "chunk", path, published=published)
                                     rendered += 1
                         if hit:
                             # From here gc can drop the cache entry but not this render's file.
@@ -1667,8 +1666,10 @@ def _chunks(
         def worker(lane: int) -> tuple[int, list[int]]:
             # SQLite connections and cursor samples belong to their worker. Each FFmpeg still takes its own GPU lease.
             # Without a cache folder, encode never queries the index, so the lanes can share the render's connection.
-            local = cache if chunks is None else cache.reopen()
+            local = cache
             try:
+                if chunks is not None:
+                    local = cache.reopen()
                 return encode(local, range(lane, len(pieces), 2), first=True)
             except BaseException:
                 stopped.set()

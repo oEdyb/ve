@@ -1,5 +1,7 @@
 """Chunk publication and reuse never follow a cache folder redirected outside the cache."""
 
+import os
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -160,3 +162,77 @@ def test_project_aliases_still_publish_and_reuse(tmp_path, timeline, encoder, al
         finally:
             cache.db.close()
     assert counts == [(SHOTS, SHOTS), (0, SHOTS)]
+
+
+@pytest.mark.parametrize("race", ["replace", "delete", "move_folder", "missing_folder", "register_swap", "busy"])
+def test_private_chunk_survives_cache_changes(tmp_path, timeline, monkeypatch, race):
+    cache = Cache(tmp_path)
+    path = cache.chunk("00")
+    replace, register, span = os.replace, Cache.register, renderer._span
+    encoded = []
+    raced = []
+
+    def encode(*args, **kwargs):
+        encoded.append(args[2])
+        span(*args, **kwargs)
+
+    def publish(src, dst, **kwargs):
+        replace(src, dst, **kwargs)
+        if dst == path.name and not raced and race in ("replace", "delete", "move_folder", "missing_folder"):
+            raced.append(True)
+            if race in ("move_folder", "missing_folder"):
+                path.parent.rename(tmp_path / "moved")
+                if race == "move_folder":
+                    path.parent.touch()
+            else:
+                path.unlink()
+                if race == "replace":
+                    path.write_bytes(b"foreign")
+
+    def record(self, key, kind, target, *args, **kwargs):
+        if target == path and race in ("register_swap", "busy"):
+            raced.append(True)
+            if race == "busy":
+                raise sqlite3.OperationalError("busy")
+            path.unlink()
+            path.write_bytes(b"foreign")
+        register(self, key, kind, target, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_span", encode)
+    monkeypatch.setattr(os, "replace", publish)
+    monkeypatch.setattr(Cache, "register", record)
+    try:
+        assert _render(tmp_path, timeline, cache, "libx264") == _expected(timeline)
+        assert raced and len(encoded) == SHOTS
+        assert cache.artifact("00", path) is None
+    finally:
+        cache.db.close()
+
+
+def test_reopen_closes_new_connection_on_directory_close_error(tmp_path, monkeypatch):
+    cache = Cache(tmp_path)
+    opened = []
+    connect, close = Cache._connect, os.close
+
+    def track(self, fd):
+        db = connect(self, fd)
+        opened.append(db)
+        return db
+
+    def fail(fd):
+        close(fd)
+        if opened:
+            raise OSError("directory close failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Cache, "_connect", track)
+            patch.setattr(os, "close", fail)
+            with pytest.raises(OSError):
+                cache.reopen()
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+    finally:
+        cache.db.close()
+        for db in opened:
+            db.close()

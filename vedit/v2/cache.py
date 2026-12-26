@@ -191,7 +191,7 @@ class Cache:
                     return True  # An unreadable alias may still protect this file.
         return False
 
-    def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
+    def register(self, key: str, kind: str, path: Path, pinned: bool = False, *, published: stat_result | None = None) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             stored, legacy = self._artifact_paths(path)
@@ -203,6 +203,11 @@ class Cache:
                 or self._legacy_pin(Path(stored))
             )
             stat = path.stat(follow_symlinks=False)
+            if published is not None:
+                # A concurrent publisher or gc may have replaced our name. Never stamp their bytes with our key.
+                if not S_ISREG(stat.st_mode) or not os.path.samestat(stat, published):
+                    return
+                stat = published
             if legacy != stored:
                 self.db.execute("DELETE FROM artifacts WHERE path=?", (legacy,))
             self.db.execute(
@@ -293,10 +298,16 @@ class Cache:
         """Check the linked file too, since the folder behind the name can change after the first check."""
         if not self.reusable(key, path):
             return False
-        os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
-        row = self.artifact(key, path)
-        if row is not None and _matches(link, *row):
-            return True
+        try:
+            os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EISDIR, errno.ENOTDIR):
+                return False
+            raise
+        with suppress(OSError, sqlite3.Error):
+            row = self.artifact(key, path)
+            if row is not None and _matches(link, *row):
+                return True
         link.unlink()
         return False
 
@@ -356,17 +367,23 @@ class Cache:
             yield directory
 
     def reopen(self) -> "Cache":
-        """Another connection to the cache this one opened, for another thread. Never opens an index in a replaced root."""
+        """Recheck the original root before and after SQLite opens the worker connection by pathname."""
         other = object.__new__(Cache)
         other.root, other._project_dir, other._root_id, other._root_real = self.root, self._project_dir, self._root_id, self._root_real
         try:
             folder = self._root_fd()
+            try:
+                other.db = other._connect(folder)
+            except BaseException:
+                os.close(folder)
+                raise
         except OSError as exc:
             raise RedirectedCache("Cache folder changed during the render", "Render again") from exc
         try:
-            other.db = other._connect(folder)
-        finally:
             os.close(folder)
+        except BaseException:
+            other.db.close()
+            raise
         return other
 
     def _open_root(self, path: Path) -> tuple[int, Path]:

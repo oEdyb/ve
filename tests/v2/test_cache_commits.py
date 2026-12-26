@@ -158,10 +158,10 @@ def test_gc_around_publishing_a_new_chunk(tmp_path, timeline, chunks, monkeypatc
         if moment == "before link":
             gc()
 
-    def registered(self, *args):
+    def registered(self, *args, **kwargs):
         if moment == "before register":
             gc()
-        register(self, *args)
+        register(self, *args, **kwargs)
         if moment == "after register":
             gc()
 
@@ -169,7 +169,9 @@ def test_gc_around_publishing_a_new_chunk(tmp_path, timeline, chunks, monkeypatc
     monkeypatch.setattr(Cache, "register", registered)
     rendered, _, data = chunks()
     assert raced and (rendered, data) == (SHOTS, expected(timeline))
-    assert len(chunks.spans) == SHOTS + (moment != "after register")
+    # Before registration the render already owns a link. Only losing the private file before linking requires a retry.
+    assert len(chunks.spans) == SHOTS + (moment == "before link")
+    assert (str(path) in used(tmp_path)) == (moment == "before link")
 
 
 def test_chunk_that_keeps_vanishing_stops_the_render(chunks, timeline, monkeypatch):
