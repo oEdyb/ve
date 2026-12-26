@@ -107,6 +107,10 @@ const wait = async () => { const due = timers.filter((t) => t.ms >= 10000); time
 const drop = async (request) => { request.drop(); await settle(); };
 const announce = (rev) => stream.emit("rev", { data: JSON.stringify({ rev, fp: `f${rev}` }) });
 const sent = (path) => requests.filter((r) => r.path === path);
+const diffs = () => sent("/api/diff");
+const comparison = (a, b) => ({
+  a: snap(a), b: snap(b), counts: { cuts: "~1" }, duration_delta_s: 0, changed_spans: [{ start_s: 2, side: "both" }],
+});
 const logs = () => sent("/api/log");
 const historyPage = (rev) => ({ head_rev: rev, entries: [{ rev }, { rev: rev - 1 }] });
 const states = () => sent("/api/state");
@@ -344,6 +348,127 @@ const scenarios = {
     assert.equal(page.A.target.rev, 1);
   },
 
+  async retarget_discards_a_late_comparison_even_if_loading_fails() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    page.retarget(page.A, { alt: null, rev: 2 });
+    await drop(states().at(-1));
+    await answer(diffs().at(-1), comparison(1, 3));
+    assert.equal(vm.runInContext("diff", context), null);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+  },
+
+  async failed_reference_stays_unavailable_across_live_edits() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await drop(states().at(-1));
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    announce(4);
+    await answer(states().at(-1), snap(4));
+    assert.equal(page.B.S.rev, 4);
+    assert.equal(diffs().length, 0);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    page.retarget(page.A, { alt: null, rev: 2 });
+    await answer(states().at(-1), snap(2, { current: false }));
+    await answer(diffs().at(-1), comparison(2, 4));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
+  async failed_background_refresh_preserves_pending_comparison() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    const pending = diffs().at(-1);
+    announce(4);
+    await drop(states().at(-1));
+    assert.equal(page.B.S.rev, 3);
+    assert.equal(diffs().at(-1), pending);
+    await answer(pending, comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    vm.runInContext("jump(1)", context);
+    assert.equal(vm.runInContext("Math.floor(T * 30)", context), 60);
+  },
+
+  async failed_active_branch_reselection_keeps_picture_without_pending_diff() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    await answer(diffs().at(-1), comparison(1, 3));
+    const picture = page.B.video;
+    const count = diffs().length;
+    page.retarget(page.B, { alt: null, rev: null });
+    await drop(states().at(-1));
+    assert.ok(picture && page.B.video === picture);
+    assert.equal(diffs().length, count);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    announce(4);
+    await answer(states().at(-1), snap(4));
+    await answer(diffs().at(-1), comparison(1, 4));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
+  async failed_render_after_reselection_does_not_leave_comparison_pending() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    await answer(diffs().at(-1), comparison(1, 3));
+    const picture = page.B.video;
+    const count = diffs().length;
+    page.retarget(page.B, { alt: null, rev: null });
+    await answer(states().at(-1), snap(4, { ready: false }));
+    await drop(renders().at(-1));
+    assert.equal(page.B.S.rev, 3);
+    assert.equal(page.B.video, picture);
+    assert.equal(diffs().length, count);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    announce(5);
+    await answer(states().at(-1), snap(5));
+    assert.equal(ids.diff.textContent, "comparing");
+    await answer(diffs().at(-1), comparison(1, 5));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
+  async failed_video_after_reselection_does_not_leave_comparison_pending() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    page.retarget(page.B, { alt: null, rev: null });
+    mediaFails = true;
+    await answer(states().at(-1), snap(4));
+    assert.equal(page.B.S.rev, 3);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+  },
+
+  async historical_reselection_waiting_for_manual_render_is_not_comparing() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    page.retarget(page.A, { alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false, ready: false }));
+    assert.equal(renders().length, 0);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+  },
+
+  async live_comparison_only_navigates_the_displayed_revisions() {
+    await open(2);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    await answer(diffs().at(-1), comparison(1, 2));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    announce(3);
+    await answer(states().at(-1), snap(3));
+    vm.runInContext("jump(1)", context);
+    assert.equal(vm.runInContext("Math.floor(T * 30)", context), 0);
+    await answer(diffs().at(-1), comparison(1, 4)); // live head advanced again before the server read it
+    assert.equal(vm.runInContext("diff", context), null);
+    announce(4);
+    await answer(states().at(-1), snap(4));
+    await answer(diffs().at(-1), comparison(1, 4));
+    vm.runInContext("jump(1)", context);
+    assert.equal(vm.runInContext("Math.floor(T * 30)", context), 60);
+  },
+
   async compare_panes_render_independently() {
     await open(1);
     page.openCompare({ alt: "alt", rev: null });
@@ -389,6 +514,54 @@ const scenarios = {
     await answer(renders()[1], { ...rendered(2), key: "k1", video_url: url(2, "k1") });
     assert.equal(media.length, 3);
     assert.ok(page.B.video && !page.B.message);
+  },
+
+  async reconnect_replaces_a_hung_comparison_without_a_revision_change() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    const old = diffs().at(-1);
+    const count = diffs().length;
+    stream.emit("error");
+    stream.emit("open");
+    announce(3);
+    assert.equal(diffs().length, count + 1);
+    assert.ok(old.aborted);
+    await answer(diffs().at(-1), comparison(1, 3));
+    await answer(old, { ...comparison(1, 3), identical: true });
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    stream.emit("error");
+    stream.emit("open");
+    assert.equal(diffs().length, count + 1);
+  },
+
+  async reconnect_ignores_a_comparison_already_queued_for_delivery() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    stream.emit("error");
+    diffs().at(-1).reply({ ...comparison(1, 3), identical: true });
+    stream.emit("open");
+    await settle();
+    assert.equal(ids.diff.textContent, "comparing");
+    await answer(diffs().at(-1), comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
+  },
+
+  async stalled_comparison_times_out_and_recovers_on_reconnect() {
+    await open(3);
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    const count = diffs().length;
+    stream.emit("error");
+    await wait();
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    assert.ok(diffs().at(-1).aborted);
+    assert.equal(diffs().length, count);
+    stream.emit("open");
+    assert.equal(diffs().length, count + 1);
+    await answer(diffs().at(-1), comparison(1, 3));
+    assert.equal(ids.diff.textContent, "cuts ~1");
   },
 
   async reconnect_retries_a_lost_render() {
