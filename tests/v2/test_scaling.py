@@ -356,3 +356,25 @@ def test_index_span_maps_each_shot_once(monkeypatch, tmp_path):
     result = views.show(t, args, {}, tmp_path)
     assert [(e.start, e.end) for e in result["events"]] == [(2, 2.1), (10.4, 10.6)]
     assert len(calls) <= 2 * len(t.shots)
+
+
+def test_digest_locates_each_comment_once_across_overlapping_sections(monkeypatch):
+    from vedit.v2.core import review
+    from vedit.v2.core.comments import Comment
+
+    doc = replace(make([24, 24]), sections=(Section("first", spans=("k1",)), Section("both", spans=("k1", "k2"))))
+    t = compile_timeline(doc, {})
+    moved = Comment(id="n1", frame=0, time_s=0, text="moved", by="test", cut_id="old", source_anchor="c0@2.2s")
+    stale = replace(moved, id="n2", source_anchor="c0@5s")
+    shared = replace(moved, id="n3", source_anchor="c0@1.2s")
+    calls = []
+    position = review.position
+
+    def locate(c, timeline):
+        calls.append(c.id)
+        return position(c, timeline)
+
+    monkeypatch.setattr(review, "position", locate)
+    result = digest(t, {}, {}, [moved, stale, shared])
+    assert [s["open_comments"] for s in result["sections"]] == [1, 2]
+    assert calls == ["n1", "n2", "n3"]
