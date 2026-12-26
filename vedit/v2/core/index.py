@@ -168,3 +168,29 @@ def hits(t: CompiledTimeline, words: dict[str, list[WordTiming]], indexes: dict[
                 )
             )
     return rows
+
+
+def hits_in_span(t: CompiledTimeline, rows: list[Hit], start: int, end: int) -> list[Hit]:
+    if not rows:
+        return []
+    windows: dict[str, list[Interval]] = {}
+    for shot in t.shots:
+        a, b = max(start, shot.start_frame), min(end, shot.end_frame)
+        if a < b:
+            windows.setdefault(shot.source, []).append((shot.source_at(a, t.fps), shot.source_at(b, t.fps)))
+
+    # Repeated shots can overlap or run out of source order. Keep the furthest
+    # end for each prefix, without merging touching windows across point events.
+    for spans in windows.values():
+        spans.sort()
+        for i in range(1, len(spans)):
+            lo, hi = spans[i]
+            spans[i] = lo, max(hi, spans[i - 1][1])
+
+    result: list[Hit] = []
+    for row in rows:
+        if spans := windows.get(row.source):
+            count = bisect_left(spans, (row.end,))
+            if count and spans[count - 1][1] > row.start:
+                result.append(row)
+    return result

@@ -12,6 +12,7 @@ from vedit import media
 from . import comments
 from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
+from .core.index import hits_in_span
 from .core.map import timeline_map
 from .core.ops import ARITY, FIELDS, LAYOUTS, duration, options, versioned
 from .core.review import visible_hits
@@ -214,18 +215,7 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 rows = [e for e in rows if e.source == src and e.start < b and e.end > a]
             else:
                 start, end = span_frames(t, args.span)
-                rows = [
-                    e
-                    for e in rows
-                    if any(
-                        s.source == e.source
-                        and s.start_frame < end
-                        and s.end_frame > start
-                        and e.start < s.source_at(min(end, s.end_frame), t.fps)
-                        and e.end > s.source_at(max(start, s.start_frame), t.fps)
-                        for s in t.shots
-                    )
-                ]
+                rows = hits_in_span(t, rows, start, end)
         rows = [
             e
             for e in rows
