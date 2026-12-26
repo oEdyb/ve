@@ -117,10 +117,26 @@ def _microseconds(value: object) -> int | Fraction:
     return Fraction(text) * 1_000_000
 
 
+class _GridReport(msgspec.Struct):
+    packets: list[Packet]
+    streams: list[Stream] = []
+
+
 def grid(path: Path, v: Stream) -> tuple[int, bool]:
-    raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "json", path]).stdout
+    return video_grid(path, v)[1]
+
+
+def video_grid(path: Path, v: Stream | None = None) -> tuple[Stream, tuple[int, bool]]:
+    """Read packet times and, for freshly encoded chunks, the stream they belong to in the same pass."""
+    entries = "packet=pts_time"
+    if v is None:
+        entries += ":stream=codec_type,nb_frames,r_frame_rate,time_base"
+    raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json", path]).stdout
     try:
-        packets = msgspec.json.decode(raw, type=dict[str, list[Packet]])["packets"]
+        report = msgspec.json.decode(raw, type=_GridReport)
+        if v is None:
+            (v,) = report.streams
+        packets = report.packets
         pts = sorted(_microseconds(p.pts_time) for p in packets)
         if not pts or (v.nb_frames.isdigit() and int(v.nb_frames) != len(pts)):
             raise ValueError
@@ -133,7 +149,8 @@ def grid(path: Path, v: Stream) -> tuple[int, bool]:
     # Compare in a shared unit so even fractional frame rates need no rounding.
     scale = math.lcm(step.denominator, tolerance.denominator)
     stride, limit = int(step * scale), int(tolerance * scale)
-    return len(pts), any(abs((p - pts[0]) * scale - i * stride) > limit for i, p in enumerate(pts))
+    variable = any(abs((p - pts[0]) * scale - i * stride) > limit for i, p in enumerate(pts))
+    return v, (len(pts), variable)
 
 
 @lru_cache(maxsize=256)

@@ -375,6 +375,64 @@ const scenarios = {
     assert.equal(ids.diff.textContent, "cuts ~1");
   },
 
+  async restoring_the_same_project_recovers_a_failed_live_comparison() {
+    await open(3, { ready: false });
+    await page.openCompare({ alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    await answer(diffs().at(-1), comparison(1, 3));
+    stream.emit("rev", { data: JSON.stringify({ rev: -1, fp: "" }) });
+    await answer(states().at(-1), { error: "Missing ve.json" }, false);
+    await answer(renders()[0], rendered(3));
+    assert.equal(page.B.S, null);
+    assert.equal(ids.diff.textContent, "diff unavailable");
+    const count = states().length;
+    announce(3);
+    assert.equal(states().length, count + 1);
+    states().at(-1).reply(snap(3));
+    await tick(); // State accepted, but loadeddata has not fired yet.
+    assert.equal(page.B.S.rev, 3);
+    assert.ok(!page.B.loading && !page.B.video);
+    announce(3);
+    assert.equal(states().length, count + 1);
+    await answer(diffs().at(-1), comparison(1, 3));
+    assert.ok(page.B.video && !page.B.failed);
+    assert.equal(page.A.S.rev, 1);
+    assert.equal(ids.diff.textContent, "cuts ~1");
+    announce(3);
+    assert.equal(states().length, count + 1);
+    assert.equal(renders().length, 1);
+  },
+
+  async failed_video_mount_can_still_retry_the_same_fingerprint() {
+    mediaFails = true;
+    await open(3);
+    assert.ok(page.B.failed && !page.B.video);
+    mediaFails = false;
+    announce(3);
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(3));
+    assert.ok(page.B.video && !page.B.failed);
+    assert.equal(renders().length, 0);
+  },
+
+  async restored_project_retries_once_per_announcement_after_failure() {
+    await open(3);
+    const picture = page.B.video;
+    stream.emit("rev", { data: JSON.stringify({ rev: -1, fp: "" }) });
+    await drop(states().at(-1));
+    announce(3);
+    assert.equal(states().length, 3);
+    await drop(states().at(-1));
+    await wait();
+    assert.equal(states().length, 3);
+    assert.equal(page.B.video, picture);
+    announce(3);
+    await answer(states().at(-1), snap(3));
+    assert.ok(!page.B.failed);
+    assert.equal(states().length, 4);
+    assert.equal(renders().length, 0);
+  },
+
   async failed_background_refresh_preserves_pending_comparison() {
     await open(3);
     await page.openCompare({ alt: null, rev: 1 });
