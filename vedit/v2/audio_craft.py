@@ -143,12 +143,28 @@ def room(decode: Callable[[int, int], FloatArray], region: tuple[int, int] | Non
     return result
 
 
-def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[AppliedEffect], folder: Path, cache: Cache | None) -> Path:
+def splice(
+    span: AudioSpan,
+    lo: int,
+    hi: int,
+    chain: list[str],
+    mutes: list[AppliedEffect],
+    folder: Path,
+    cache: Cache | None,
+    *,
+    native_fd: int | None = None,
+) -> Path:
     src = span.src
     pick = _patch_picker(envelope(src, folder, cache))
     path = folder / f"{uuid4()}.pcm"
     seek = (lo - span.origin) * span.shot.speed / RATE
-    media.run([*FF, "-ss", str(seek), "-i", src.media, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path], timeout=7200, nice=True)
+    source = f"/dev/fd/{native_fd}" if native_fd is not None else src.media
+    media.run(
+        [*FF, "-ss", str(seek), "-i", source, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path],
+        timeout=7200,
+        nice=True,
+        pass_fds=(native_fd,) if native_fd is not None else (),
+    )
     audio = np.memmap(path, dtype="<f4", mode="r+", shape=(hi - lo, 2))
 
     # Nearby mutes often select the same quiet patch. Share only the raw
@@ -157,7 +173,14 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Appl
     def short_room(offset: int, size: int) -> FloatArray:
         return _decode_room(src, offset, size)
 
+    # Only native, unit-speed PCM maps source samples directly into this buffer.
+    # Work left to right and never borrow from a region we might have overwritten.
+    untouched = lo
+
     def decode(offset: int, size: int) -> FloatArray:
+        start = offset + span.origin
+        if native_fd is not None and untouched <= start and start + size <= hi:
+            return audio[start - lo : start - lo + size]
         return short_room(offset, size) if size <= RATE else _decode_room(src, offset, size)
 
     # Merge touching holds, then take the maximum of intersecting soft edges.
@@ -185,6 +208,7 @@ def splice(span: AudioSpan, lo: int, hi: int, chain: list[str], mutes: list[Appl
         voice = audio[left - lo : right - lo]
         gain = mask[:, None]
         voice[:] = voice * np.sqrt(1 - gain**2) + tone * gain
+        untouched = right
     audio.flush()
     return path
 

@@ -354,9 +354,9 @@ def test_splice_only_near_preview(tmp_path, monkeypatch):
     folders = []
     original = renderer.splice
 
-    def capture(span, lo, hi, chain, mutes, folder, cache):
+    def capture(span, lo, hi, chain, mutes, folder, cache, **kwargs):
         folders.append(folder.parent)
-        return original(span, lo, hi, chain, mutes, folder, cache)
+        return original(span, lo, hi, chain, mutes, folder, cache, **kwargs)
 
     monkeypatch.setattr(renderer, "splice", capture)
     doc = edit(take(tmp_path), "mute 2s-3s")
@@ -521,3 +521,49 @@ def test_room_selection_keeps_overlap_and_tie_rules():
     adaptive = _patch_picker(levels)
     assert adaptive(10 * HOP, 20, 30) == (20 * HOP, 10 * HOP)
     assert adaptive(10 * HOP, 40, 50) == (20 * HOP, 10 * HOP)
+
+
+@pytest.mark.parametrize("stereo", [True, False])
+def test_local_room_uses_original_samples_without_extra_decodes(tmp_path, monkeypatch, stereo):
+    from vedit.v2 import audio_craft
+
+    doc = take(tmp_path, stereo=stereo)
+    # Each hold has exactly one local 200 ms quiet patch, just before it.
+    data = np.full(4 * SR, 9000, dtype="<i2")
+    for i in range(4):
+        data[i * SR : i * SR + SR // 5] = 60 + i * 10
+    with wave.open(str(tmp_path / "c0.wav"), "wb") as w:
+        w.setparams((2 if stereo else 1, 2, SR, 0, "NONE", ""))
+        w.writeframes(data.repeat(2 if stereo else 1).tobytes())
+
+    doc = edit(doc, *(f"mute {i}.5s dur=200ms soft=0ms" for i in range(4)))
+    reads = []
+    original = audio_craft._decode_room
+
+    def record(src, offset, size):
+        reads.append(offset)
+        return original(src, offset, size)
+
+    monkeypatch.setattr(audio_craft, "_decode_room", record)
+    x = pcm(doc, tmp_path)
+    for i in range(4):
+        start = i * SR + SR // 2
+        expected = round((60 + i * 10) / (1 if stereo else np.sqrt(2)))
+        assert np.all(x[start : start + SR // 5] == expected / 32768)
+    assert reads == []
+
+
+def test_later_mute_reads_original_room_after_earlier_replacement(tmp_path):
+    doc = take(tmp_path)
+    data = np.full(4 * SR, 9000, dtype="<i2")
+    data[SR : SR + SR // 5] = 60
+    data[3 * SR : 3 * SR + SR // 5] = -90
+    with wave.open(str(tmp_path / "c0.wav"), "wb") as w:
+        w.setparams((2, 2, SR, 0, "NONE", ""))
+        w.writeframes(data.repeat(2).tobytes())
+
+    # The first hold overwrites the closest quiet patch for the second hold.
+    doc = edit(doc, "edge k1 start c0@0.5s", *(f"mute {t}s dur=200ms soft=0ms" for t in (0.5, 1, 2, 3)))
+    x = pcm(doc, tmp_path)
+    assert np.all(x[SR // 2 : SR // 2 + SR // 5] == -90 / 32768)
+    assert np.all(x[SR : SR + SR // 5] == 60 / 32768)
