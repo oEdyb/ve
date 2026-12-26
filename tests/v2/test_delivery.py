@@ -14,7 +14,8 @@ from vedit.v2.core.schema import Canvas, CutItem, ProjectDoc, SourceTrack
 from vedit.v2.core.timeline import compile_timeline
 
 
-def test_repeat_delivery(tmp_path, monkeypatch):
+@pytest.fixture
+def video_export(tmp_path, monkeypatch):
     source = tmp_path / "source.mp4"
     media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-c:v", "libx264", source])
     monkeypatch.setattr(renderer, "_encoders", lambda _: ["libx264"])
@@ -36,6 +37,41 @@ def test_repeat_delivery(tmp_path, monkeypatch):
         )
         return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg").read_bytes()
 
+    return export, calls
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "fifo"])
+def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, monkeypatch, replacement):
+    export, _ = video_export
+    good = export([1, 2])
+    [track] = (tmp_path / ".ve/cache/audio").glob("*.m4a")
+    original = tmp_path / "original.m4a"
+    reusable = renderer.Cache.reusable
+
+    def redirect(cache, key, path):
+        found = reusable(cache, key, path)
+        if path == track and found:
+            path.rename(original)
+            if replacement == "fifo":
+                os.mkfifo(path)
+            else:
+                path.symlink_to(original)
+        return found
+
+    monkeypatch.setattr(renderer.Cache, "reusable", redirect)
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("Blocked reading the cached soundtrack"))
+    try:
+        signal.alarm(5)
+        assert export([1, 2]) == good
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert track.is_file() and not track.is_symlink()
+    assert track.read_bytes() == original.read_bytes()
+
+
+def test_repeat_delivery(video_export, tmp_path, monkeypatch):
+    export, calls = video_export
     good = export([1, 2])
     (tmp_path / "out.mp4").write_bytes(b"edited")
     assert export([1, 2]) == good

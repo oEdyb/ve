@@ -1252,10 +1252,10 @@ def _soundtrack(
     if key and cache.reusable(key, path):
         cached = folder / "cached.m4a"
         # A concurrent gc may remove the entry between these steps.
-        with suppress(FileNotFoundError):
+        with suppress(FileNotFoundError, Refused):
             cached.hardlink_to(path)
             # Stream copy would carry damaged audio into the export. The kind column holds the hash, so older ve reads the same index.
-            kind = f"audio:{media.sha256(cached)}"
+            kind = f"audio:{_delivery_digest(cached)[1]}"
             if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
                 cache.register(key, kind, path)
                 return cached
