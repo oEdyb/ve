@@ -17,7 +17,7 @@ from msgspec.structs import replace
 from vedit import media
 
 from . import klippt
-from .cache import file_stamp
+from .cache import file_stamp, saved_stamp
 from .core.ops import versioned, zoom_follow
 from .core.scene import prefers_native
 from .core.schema import ProjectDoc
@@ -54,7 +54,7 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
             paths.update(s.path + ".cursor.json" for s in effective.sources.values())
         for name in sorted(paths):
             try:
-                stamps[name] = file_stamp(root / name)
+                stamps[name] = saved_stamp(file_stamp(root / name))
             except OSError:
                 stamps[name] = None
     fonts = (caption_stamp(effective.tracks.texts),) if effective.tracks.texts else ()
