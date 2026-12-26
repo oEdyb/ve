@@ -508,7 +508,7 @@ def compile_timeline(
                     )
             pins.append((op, lo, hi))
     from .audio import planned_audio
-    from .flow import finding_fingerprint, flow_findings
+    from .flow import SpeechFingerprints, finding_fingerprint, flow_findings
 
     # Older projects have no cross-lane order. Stable ties retain their original precedence.
     pins.sort(key=lambda pin: pin[0].framing_order)
@@ -544,8 +544,10 @@ def compile_timeline(
     by_print = {(a.code, a.fingerprint) for a in doc.accepted if a.fingerprint}
     printed = {code for code, _ in by_print}
 
+    speech = SpeechFingerprints(t, plans)
+
     def accepted(f: Finding) -> bool:
-        return (f.code, f.at) in by_place or (f.code in printed and (f.code, finding_fingerprint(t, f, plans)) in by_print)
+        return (f.code, f.at) in by_place or (f.code in printed and (f.code, finding_fingerprint(t, f, speech)) in by_print)
 
     return msgspec.structs.replace(t, findings=tuple(f for f in findings if f.sev == "hard" or not accepted(f)))
 

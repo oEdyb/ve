@@ -150,3 +150,35 @@ def test_branch_acceptances():
     ops = tuple(replace(op, id=stored[op.args]) if op.name == "accept" else op for op in ops)
     doc = replace(doc, versions={"alt": VersionPatch(ops)})
     assert codes(doc, "alt") == {"BROKEN_THOUGHT": 4} and codes(doc) == {"BROKEN_THOUGHT": 5}
+
+
+def test_speech_acceptances_scan_plans_once_for_lookup(monkeypatch):
+    doc = edit(DOC, *MUTES, "accept MUTED_SPEECH k1:afx1")
+    planned = audio.planned_audio
+    scans = 0
+
+    class Plans(tuple):
+        def __iter__(self):
+            nonlocal scans
+            scans += 1
+            return super().__iter__()
+
+    monkeypatch.setattr(audio, "planned_audio", lambda t: Plans(planned(t)))
+    assert codes(replace(doc, accepted=()))["MUTED_SPEECH"] == 3
+    baseline = scans
+    scans = 0
+    assert codes(doc)["MUTED_SPEECH"] == 2
+    assert scans <= baseline + 1
+
+
+def test_saved_speech_fingerprints_survive_namespaced_cuts_and_effects():
+    doc = replace(DOC, cuts=(replace(DOC.cuts[0], id="a:k1"), *DOC.cuts[1:]))
+    doc = edit(doc, "mute a:k1", "audio-fx k2 gain=-40dB", namespace="b:")
+    # Fingerprints saved by the original linear search.
+    saved = (
+        AcceptedFinding("MUTED_SPEECH", "a:k1:b:afx1", "68557aeb26e5a584"),
+        AcceptedFinding("MUTED_SPEECH", "k2:b:afx2", "6da9f349e91833d7"),
+    )
+    assert codes(doc)["MUTED_SPEECH"] == 2
+    assert not codes(replace(doc, accepted=saved))["MUTED_SPEECH"]
+    assert edit(doc, *(f"accept {a.code} {a.at}" for a in saved)).accepted == saved

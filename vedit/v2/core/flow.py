@@ -5,12 +5,13 @@ import math
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator
+from functools import cached_property
 
 import msgspec
 
 from .audio import RATE, PlannedAudio, planned_audio, sample_for_source, source_time_at
 from .ops import duration, gain_db, options
-from .schema import Finding
+from .schema import Finding, Op
 from .timeline import CompiledTimeline, Shot, WordTiming, active_layout, camera, segments
 
 Words = dict[str, list[WordTiming]]
@@ -266,8 +267,53 @@ def flow_findings(t: CompiledTimeline, words: Words, plans: tuple[PlannedAudio, 
     return result
 
 
-def finding_fingerprint(t: CompiledTimeline, f: Finding, plans: tuple[PlannedAudio, ...]) -> str:
-    """Identify what a finding was about. `plans` is the timeline's planned_audio, built once by the caller."""
+class SpeechFingerprints:
+    """Share lookups only within one timeline. Most compiles never need them."""
+
+    def __init__(self, t: CompiledTimeline, plans: tuple[PlannedAudio, ...] | None = None):
+        self.timeline = t
+        self.plans = plans
+
+    @cached_property
+    def gains(self) -> dict[str, PlannedAudio]:
+        result: dict[str, PlannedAudio] = {}
+        for plan in self.plans if self.plans is not None else planned_audio(self.timeline):
+            if plan.span.src.role != "system":
+                for e in plan.effects:
+                    if e.op.name == "audio-fx":
+                        result.setdefault(f"{plan.span.shot.id}:{e.op.id}", plan)
+        return result
+
+    @cached_property
+    def mutes(self) -> dict[str, tuple[int, Op]]:
+        result: dict[str, tuple[int, Op]] = {}
+        for i, (op, _, _) in enumerate(self.timeline.pins):
+            if op.name == "mute":
+                result.setdefault(op.id, (i, op))
+        return result
+
+    def fingerprint(self, at: str) -> str:
+        if plan := self.gains.get(at):
+            s = plan.span.shot
+            effects = [
+                (e.op.id, e.op.args, e.start - plan.span.origin, e.end - plan.span.origin) for e in plan.effects if e.op.name == "audio-fx"
+            ]
+            return digest((s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), effects))
+
+        # Either id can contain colons. The first matching pin wins across all splits.
+        first = len(self.timeline.pins)
+        result = ""
+        for i, char in enumerate(at):
+            if char != ":":
+                continue
+            match = self.mutes.get(at[i + 1 :])
+            if match and match[0] < first and (shot := self.timeline.shot_by_id.get(at[:i])):
+                first, op = match
+                result = digest((shot.id, round(shot.start_s, 3), round(shot.end_s, 3), op.args))
+        return result
+
+
+def finding_fingerprint(t: CompiledTimeline, f: Finding, speech: SpeechFingerprints) -> str:
     key: tuple[object, ...]
     if f.at.startswith("j") and f.at[1:].isdigit() and 0 < int(f.at[1:]) < len(t.shots):
         i = int(f.at[1:])
@@ -281,21 +327,7 @@ def finding_fingerprint(t: CompiledTimeline, f: Finding, plans: tuple[PlannedAud
         ]
         key = (s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), (cam.id, cam.offset_s, cam.duration_s) if cam else None, layouts)
     elif f.code == "MUTED_SPEECH":
-        for plan in plans:
-            s = plan.span.shot
-            if plan.span.src.role != "system" and any(e.op.name == "audio-fx" and f.at == f"{s.id}:{e.op.id}" for e in plan.effects):
-                effects = [
-                    (e.op.id, e.op.args, e.start - plan.span.origin, e.end - plan.span.origin)
-                    for e in plan.effects
-                    if e.op.name == "audio-fx"
-                ]
-                return digest((s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), effects))
-        for op, _, _ in t.pins:
-            if op.name == "mute" and f.at.endswith(":" + op.id):
-                for s in t.shots:
-                    if f.at == f"{s.id}:{op.id}":
-                        return digest((s.id, round(s.start_s, 3), round(s.end_s, 3), op.args))
-        return ""
+        return speech.fingerprint(f.at)
     else:
         return ""
     return digest(key)

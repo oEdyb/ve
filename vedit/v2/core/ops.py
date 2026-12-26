@@ -29,7 +29,7 @@ from .schema import (
 )
 
 if TYPE_CHECKING:
-    from .audio import PlannedAudio
+    from .flow import SpeechFingerprints
     from .timeline import CompiledTimeline
 
 LAYOUTS = ("screen", "camera", "full", "split", "inset", "inset-br", "inset-bl", "inset-tr", "inset-tl")
@@ -491,15 +491,15 @@ class Unaccepted:
         return compile_timeline(self.doc, self.words)
 
     @cached_property
-    def plans(self) -> "tuple[PlannedAudio, ...]":
-        from .audio import planned_audio
+    def speech(self) -> "SpeechFingerprints":
+        from .flow import SpeechFingerprints
 
-        return planned_audio(self.timeline)
+        return SpeechFingerprints(self.timeline)
 
     def fingerprint(self, finding: Finding) -> str:
         from .flow import finding_fingerprint
 
-        return finding_fingerprint(self.timeline, finding, self.plans if finding.code == "MUTED_SPEECH" else ())
+        return finding_fingerprint(self.timeline, finding, self.speech)
 
 
 def _timing(a: tuple[str, ...]) -> dict[str, float]:
