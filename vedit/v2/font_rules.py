@@ -95,9 +95,7 @@ def _inventory() -> str | None:
         for key in ("FC_LANG", "LC_ALL", "LC_CTYPE", "LANG"):
             digest.update(os.fsencode(os.getenv(key, "")) + b"\0")
         for path in dict.fromkeys(listing.splitlines()):
-            stat = os.stat(path)
-            stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-            digest.update(str(stamp).encode())
+            digest.update(str(media.saved_identity(Path(os.fsdecode(path)))).encode())
         return digest.hexdigest()
     except media.ToolStopped:
         raise
@@ -126,11 +124,11 @@ def caption_stamp(captions: tuple[Op, ...], single: Op | None = None) -> tuple[o
         files: list[tuple[object, ...]] = []
         for path in dict.fromkeys(paths):
             try:
-                stat = Path(path).stat()
+                identity = media.saved_identity(Path(path))
             except OSError:
                 files.append((path, None))
                 continue
-            files.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            files.append((path, *identity))
         return caption_rules(), paths, files
     except media.ToolStopped:
         raise

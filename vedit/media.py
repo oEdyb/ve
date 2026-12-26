@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
 import os
 import re
@@ -103,6 +104,17 @@ class Owner:
 
 
 _OWNERS: ContextVar[tuple[Owner, ...]] = ContextVar("media_owners", default=())
+
+
+def saved_identity(path: Path) -> tuple[str, int, int, int, int]:
+    """Where a file resolves and its persistent stamp. Tells files apart when no digest names their content."""
+    try:
+        resolved = path.resolve(strict=True)
+    except RuntimeError as error:  # Python 3.11 reports a symlink loop this way.
+        raise OSError(errno.ELOOP, "Symlink loop", str(path)) from error
+    # A Linux symlink can point to non-UTF-8 bytes. Keep SQLite and JSON keys lossless.
+    stat = resolved.stat()
+    return os.fsencode(resolved).hex(), stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns
 
 
 def literal_protocol_path(name: str) -> bool:

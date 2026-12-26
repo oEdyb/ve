@@ -91,10 +91,12 @@ class Cache:
 
         def identity() -> tuple[object, ...] | None:
             try:
-                s = path.stat()
+                where, size, mtime, ino, ctime = media.saved_identity(path)
             except OSError:
                 return None
-            return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, rate
+            # A reboot can renumber st_dev, so the dev column holds the resolved path instead.
+            # Older ve stores integers there and never matches these rows.
+            return where, ino, size, mtime, ctime, rate
 
         key = identity()
         if key is None:

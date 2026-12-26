@@ -967,7 +967,15 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, play_cache.file_stamp(play_cache.opened_media(src.media)), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _saved_file(src.media), src.offset_s, src.duration_s, src.width, src.height
+
+
+def _saved_file(name: str) -> tuple[object, ...]:
+    """The opened file's part of a saved key: its resolved path and stamp, without st_dev, which a reboot can renumber.
+
+    A recorded digest cannot stand in for the path. Normalized proxies inherit the original's digest.
+    """
+    return media.saved_identity(play_cache.opened_media(name))
 
 
 PIECE_S = 30
@@ -1004,7 +1012,8 @@ def _executable(name: str) -> tuple[object, ...]:
         return (name,)
     path = Path(found).resolve()
     s = path.stat()
-    return str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    # Saved keys use this, and a reboot can renumber st_dev.
+    return str(path), s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
 @lru_cache(maxsize=4)
@@ -1133,10 +1142,10 @@ def _chunk_key(
             raw = t.doc.assets[name].path if name in t.doc.assets else name
             if media.literal_protocol_path(raw):
                 stamps.append("literal")  # Older chunks could contain the URL target instead.
-            stamps.append(play_cache.file_stamp(play_cache.opened_media(raw)))
+            stamps.append(_saved_file(raw))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((play_cache.file_stamp(play_cache.opened_media(matte)), origin - start))
+            stamps.append((_saved_file(matte), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
