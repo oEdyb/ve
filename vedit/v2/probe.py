@@ -1,4 +1,6 @@
 import math
+import os
+import struct
 from fractions import Fraction
 from functools import cache, lru_cache
 from pathlib import Path
@@ -205,9 +207,44 @@ def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") ->
     return 0
 
 
+def _pcm_duration(path: Path) -> float | None:
+    """Only plain 16-bit PCM, optionally with FFmpeg's single encoder tag."""
+    if path.suffix.lower() != ".wav":
+        return None
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        head = f.read(128)
+    if len(head) < 44 or head[:4] != b"RIFF" or head[8:16] != b"WAVEfmt ":
+        return None
+    if int.from_bytes(head[4:8], "little") != size - 8:
+        return None
+    length, codec, channels, rate, byte_rate, align, bits = struct.unpack_from("<IHHIIHH", head, 16)
+    if (length, codec, bits) != (16, 1, 16) or channels not in (1, 2) or rate not in (44100, 48000):
+        return None
+    if align != channels * 2 or byte_rate != rate * align:
+        return None
+    at = 36
+    if head[at : at + 4] == b"LIST":
+        length = int.from_bytes(head[40:44], "little")
+        at = 44 + length
+        if length % 2 or at + 8 > len(head) or head[44:52] != b"INFOISFT" or head[56:60] != b"Lavf":
+            return None
+        tag_size = int.from_bytes(head[52:56], "little")
+        if tag_size < 5 or length != 12 + tag_size + tag_size % 2 or head[55 + tag_size] != 0:
+            return None
+    payload = size - at - 8
+    if head[at : at + 4] != b"data" or payload <= 0 or payload % align or int.from_bytes(head[at + 4 : at + 8], "little") != payload:
+        return None
+    # ffprobe reports format duration in microseconds, rounding ties up.
+    return ((payload // align * 1_000_000 + rate // 2) // rate) / 1_000_000
+
+
 def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, group: str = "", fps: int = 30) -> SourceTrack:
     path = path.resolve()
     sha = cache.file_fingerprint(path)
+    duration = _pcm_duration(path)
+    if duration is not None:
+        return SourceTrack(key, role, str(path), offset_s=offset, duration_s=duration, sha256=sha, group=group, audio=True)
     info = probe(path)
     video = next((v for v in info.streams if v.codec_type == "video"), None)
     audio = any(v.codec_type == "audio" for v in info.streams)
