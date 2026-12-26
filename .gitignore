@@ -5,5 +5,6 @@ __pycache__/
 .ruff_cache/
 .import_linter_cache/
 .ve/
+.ve-render-*/
 dist/
 *.egg-info/

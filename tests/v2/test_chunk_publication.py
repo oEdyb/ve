@@ -23,7 +23,11 @@ def timeline(tmp_path, monkeypatch):
     monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
     monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
 
+    real_span = renderer._span
+
     def span(t, out, start, *args, **kwargs):
+        if out.suffix == ".wav":
+            return real_span(t, out, start, *args, **kwargs)
         out.write_bytes(b"chunk %d" % start)
 
     monkeypatch.setattr(renderer, "_span", span)
@@ -265,15 +269,15 @@ def test_chunked_keeps_work_outside_redirected_cache(tmp_path, timeline, monkeyp
         assert not out.resolve().is_relative_to(outside)
         encode(t, out, *args, **kwargs)
 
-    def soundtrack(*args):
-        path = args[-2] / "master.m4a"
-        assert not path.resolve().is_relative_to(outside)
-        path.write_bytes(b"audio")
-        return path
+    master = renderer._audio_master
+
+    def mix(t, start, stop, filters, add, folder, *args):
+        assert not folder.resolve().is_relative_to(outside)
+        return master(t, start, stop, filters, add, folder, *args)
 
     def mux(t, out, listing, audio, *args):
         assert not listing.resolve().is_relative_to(outside)
-        assert audio.read_bytes() == b"audio"
+        assert audio.stat().st_size and not audio.resolve().is_relative_to(outside)
         assert [
             (listing.parent / line.split()[1]).read_bytes() for line in listing.read_text().splitlines() if line.startswith("file ")
         ] == _expected(t)
@@ -281,11 +285,11 @@ def test_chunked_keeps_work_outside_redirected_cache(tmp_path, timeline, monkeyp
     monkeypatch.setattr(Cache, "__init__", opened)
     monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
     monkeypatch.setattr(renderer, "_span", span)
-    monkeypatch.setattr(renderer, "_soundtrack", soundtrack)
+    monkeypatch.setattr(renderer, "_audio_master", mix)
     monkeypatch.setattr(renderer, "_tools", lambda: b"tools")
     monkeypatch.setattr(renderer, "_mux", mux)
     assert renderer._chunked(timeline, tmp_path / "out.mp4", tmp_path, True, "h264")["rendered"] == SHOTS
-    assert len(seen) == SHOTS and not seen[0].parent.exists()
+    assert len(seen) == SHOTS + 1 and not seen[0].parent.exists()
     assert list(outside.rglob("*")) == [outside / "cache"]
 
 

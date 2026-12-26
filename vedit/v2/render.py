@@ -740,6 +740,7 @@ def _span(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    render_cache: Cache | None = None,
     decoder_threads: int = 0,
     cursor: _CursorFocus | None = None,
 ) -> None:
@@ -761,6 +762,7 @@ def _span(
         video_filter,
         chunk=chunk,
         project_dir=project_dir,
+        render_cache=render_cache,
         decoder_threads=decoder_threads,
         cursor=cursor,
     )
@@ -783,6 +785,7 @@ def _encode(
     *,
     chunk: bool = False,
     project_dir: Path | None = None,
+    render_cache: Cache | None = None,
     decoder_threads: int = 0,
     nvdec: bool = False,
     cursor: _CursorFocus | None = None,
@@ -820,11 +823,13 @@ def _encode(
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
     root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
-    scratch = root / ".ve/cache" if root else None
+    scratch = out.parent if render_cache is not None or chunk else root / ".ve/cache" if root else None
     if scratch:
         scratch.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=scratch) as folder, _PcmInputs(seek_pcm) as pcm:
-        cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
+        cache = render_cache
+        if cache is None and root and audio and any(o.name == "mute" for o, _, _ in t.pins):
+            cache = Cache(root)
         try:
             samples, windows, duck_music = (
                 _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None, None)
@@ -903,7 +908,7 @@ def _encode(
                 raise _PcmLimit(str(exc)) from exc
             raise
         finally:
-            if cache:
+            if cache is not None and cache is not render_cache:
                 cache.db.close()
             graph.unlink(missing_ok=True)
             tmp.unlink(missing_ok=True)
@@ -1300,7 +1305,7 @@ def _soundtrack(
                     return cached
             cached.unlink()
     master, encoded = folder / "master.wav", folder / "master.m4a"
-    _span(t, master, start, stop, proxy, "", project_dir=root)
+    _span(t, master, start, stop, proxy, "", render_cache=cache)
     media.run(["ffmpeg", "-v", "error", "-i", master, "-c:a", "aac", *AAC_RATE, encoded], timeout=7200, nice=True)
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
@@ -1619,7 +1624,7 @@ def _chunks(
                 link = folder / f"{encoder}-{i}.mp4"
                 for attempt in range(3):
                     try:
-                        hit = chunks is not None and cache.link_chunk(key, path, link, chunks)
+                        hit = chunks is not None and cache.link_artifact(key, path, link, chunks)
                         if not hit:
                             # A chunk another process (ve play beside ve render) is encoding goes last, and is then most likely ready to reuse.
                             # A stopped or hung owner gets one bounded wait, then this render encodes alone as before.
@@ -1629,7 +1634,7 @@ def _chunks(
                                     deferred.append(i)
                                     break
                                 patient = patient and claimed
-                                hit = chunks is not None and cache.link_chunk(key, path, link, chunks)
+                                hit = chunks is not None and cache.link_artifact(key, path, link, chunks)
                                 if not hit:
                                     cache.touch(reused)
                                     reused.clear()
@@ -1724,7 +1729,7 @@ def _chunked(
         # Prefer the project filesystem for hard links. Cross-device cache writes are optional.
         try:
             work = stack.enter_context(TemporaryDirectory(dir=root, prefix=".ve-render-"))
-        except (PermissionError, FileNotFoundError):
+        except OSError:
             work = stack.enter_context(TemporaryDirectory())
         folder = Path(work)
         try:

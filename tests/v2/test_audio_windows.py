@@ -332,3 +332,36 @@ def test_a_video_render_reads_the_streamed_mix(take, tmp_path, monkeypatch):
     assert len(windows(runs)) > 2 and any("pipe:0" in argv and argv[-1].endswith(".mp4") for argv, _ in runs)
     assert sound[0][:, 0].any() and sound[0][:, 1].any() and not np.array_equal(sound[0][:, 0], sound[0][:, 1])
     assert np.array_equal(*sound)
+
+
+def test_chunked_duck_and_mute_keep_audio_private_after_cache_swap(take, tmp_path, monkeypatch):
+    t = compile_timeline(edit(take, "duck 0s dur=9999s", "mute k3"), {})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original = renderer._span
+    opened = Path.open
+    voices = []
+
+    def span(t, out, *args, **kwargs):
+        if out.suffix == ".wav":
+            (tmp_path / ".ve/cache").rename(tmp_path / "moved")
+            (tmp_path / ".ve/cache").symlink_to(outside)
+            return original(t, out, *args, **kwargs)
+        out.write_bytes(b"video")
+
+    def track(path, *args, **kwargs):
+        if path.name == "voice.pcm":
+            voices.append(path)
+            assert not path.resolve().is_relative_to(outside)
+        return opened(path, *args, **kwargs)
+
+    def mux(t, out, listing, audio, *args):
+        assert audio.stat().st_size and audio.parent == listing.parent
+
+    monkeypatch.setattr(Path, "open", track)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: shot.id)
+    monkeypatch.setattr(renderer, "_span", span)
+    monkeypatch.setattr(renderer, "_mux", mux)
+    renderer._chunked(t, tmp_path / "out.mp4", tmp_path, True, "h264")
+    assert voices and not list(outside.iterdir())

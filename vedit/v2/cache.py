@@ -302,7 +302,7 @@ class Cache:
         row = self.artifact(key, path)
         return row is not None and _matches(path, row[0], row[1])
 
-    def link_chunk(self, key: str, path: Path, link: Path, chunks: int) -> bool:
+    def link_artifact(self, key: str, path: Path, link: Path, directory: int) -> bool:
         """Check the linked file too, since the folder behind the name can change after the first check."""
         try:
             if not self.reusable(key, path):
@@ -310,7 +310,7 @@ class Cache:
         except OSError:
             return False
         try:
-            os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
+            os.link(path.name, link, src_dir_fd=directory, follow_symlinks=False)
         except OSError as exc:
             if exc.errno in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EISDIR, errno.ENOTDIR):
                 return False
@@ -364,12 +364,19 @@ class Cache:
             raise
 
     @contextmanager
+    def root_directory(self) -> Generator[int]:
+        folder = self._root_fd()
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+
+    @contextmanager
     def delivery_directory(self, name: Literal["audio", "chunks", "delivery"], *, create: bool = False) -> Generator[int]:
         """Follow the caller's project or global root, never links below it. Pin the cache we opened."""
         with ExitStack() as stack:
             flags = os.O_RDONLY | os.O_DIRECTORY
-            folder = self._root_fd()
-            stack.callback(os.close, folder)
+            folder = stack.enter_context(self.root_directory())
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(name, dir_fd=folder)
