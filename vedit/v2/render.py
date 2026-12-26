@@ -1417,10 +1417,12 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
         if path and key and cache:
             hit = False
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
-            with suppress(OSError, sqlite3.Error):
+            with suppress(OSError, sqlite3.Error, Refused):
                 if cache.reusable(key, path):
-                    shutil.copyfile(path, tmp)
-                    kind = f"delivery:{media.sha256(tmp)}"
+                    with _delivery_file(path) as (source, _), tmp.open("x+b") as target:
+                        shutil.copyfileobj(source, target, 1 << 20)
+                        target.seek(0)
+                        kind = f"delivery:{hashlib.file_digest(target, 'sha256').hexdigest()}"
                     if cache.db.execute("SELECT 1 FROM artifacts WHERE key=? AND kind=?", (key, kind)).fetchone():
                         hit = True
                         cache.touch([key])
@@ -1455,8 +1457,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             with suppress(OSError, sqlite3.Error):
                 entry = listing.parent / "delivery.mp4"
                 path.parent.mkdir(exist_ok=True)
-                shutil.copyfile(tmp, entry)
-                kind = f"delivery:{media.sha256(tmp)}"
+                kind = f"delivery:{_copy_delivery_input(tmp, entry)}"
                 _publish_delivery(cache, key, kind, entry, path)
         tmp.replace(out)
     finally:

@@ -454,3 +454,75 @@ def test_retry_copy_aborts_on_failed_write(tmp_path, monkeypatch, short):
     monkeypatch.setattr(type(src), "open", lambda *args: FailedWrite())
     with pytest.raises(OSError):
         renderer._copy_delivery_input(src, tmp_path / "copy.mp4")
+
+
+def test_redirected_cached_mp4_is_rebuilt(delivery):
+    cache, export, out, calls = delivery
+    export()
+    entry = cache.root / "delivery/test.mp4"
+    entry.unlink()
+    entry.symlink_to(out)  # Identical size and digest still don't make this a private cache file.
+    export()
+    assert len(calls) == 2
+    assert out.read_bytes() == b"finished"
+    assert not entry.is_symlink()
+
+
+def test_cache_write_never_overwrites_a_redirected_staging_file(delivery):
+    _, export, out, _ = delivery
+    other = out.parent / "other.mp4"
+    other.write_bytes(b"keep")
+    (out.parent / "delivery.mp4").symlink_to(other)
+    export()
+    assert other.read_bytes() == b"keep"
+    assert out.read_bytes() == b"finished"
+
+
+def test_cached_mp4_replaced_with_pipe_at_open_falls_back(delivery, monkeypatch):
+    cache, export, out, calls = delivery
+    export()
+    entry = cache.root / "delivery/test.mp4"
+    builtin_open = open
+    os_open = os.open
+    swapped = False
+
+    def swap(path):
+        nonlocal swapped
+        if not swapped and path == entry:
+            entry.unlink()
+            os.mkfifo(entry)
+            swapped = True
+
+    def open_file(path, *args, **kwargs):
+        swap(path)
+        return builtin_open(path, *args, **kwargs)
+
+    def open_fd(path, *args, **kwargs):
+        swap(path)
+        return os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", open_file)
+    monkeypatch.setattr(os, "open", open_fd)
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("Blocked opening a replaced cache file"))
+    try:
+        signal.alarm(2)
+        export()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert swapped and len(calls) == 2
+    assert out.read_bytes() == b"finished"
+
+
+def test_cache_hit_checks_written_bytes_before_publication(delivery, monkeypatch):
+    _, export, out, calls = delivery
+    export()
+
+    def corrupt(source, target, length):
+        data = source.read()
+        target.write(bytes(len(data)))
+
+    monkeypatch.setattr(renderer.shutil, "copyfileobj", corrupt)
+    export()
+    assert len(calls) == 2
+    assert out.read_bytes() == b"finished"
