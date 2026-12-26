@@ -29,13 +29,13 @@ def video_export(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media, "run", counted)
 
-    def export(order):
+    def export(order, *, project_dir=None):
         doc = ProjectDoc(
             canvas=Canvas(160, 90),
             sources={"c0": SourceTrack("c0", "screen", str(source), width=160, height=90, duration_s=2)},
             cuts=tuple(CutItem(f"k{i}", "c0", f"f{i * 15}", f"f{i * 15 + 10}") for i in order),
         )
-        return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg").read_bytes()
+        return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg", project_dir=project_dir).read_bytes()
 
     return export, calls
 
@@ -64,7 +64,7 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
 
     def follow_by_default(src, dst, **kwargs):
         # Some systems follow the source symlink unless explicitly told otherwise.
-        if src == track and kwargs.get("follow_symlinks", True):
+        if src in (track, track.name) and kwargs.get("follow_symlinks", True):
             src = track.resolve()
         return link(src, dst, **kwargs)
 
@@ -84,6 +84,74 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
         assert track.read_bytes() == original.read_bytes()
 
 
+@pytest.fixture
+def aac_mixes(monkeypatch):
+    run = media.run
+    mixes = []
+
+    def counted(args, **kwargs):
+        if "aac" in args:
+            mixes.append(args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", counted)
+    return mixes
+
+
+def test_repeat_export_reuses_audio_through_project_symlink(video_export, tmp_path, aac_mixes):
+    export, _ = video_export
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    good = export([1, 2], project_dir=alias)
+    assert export([1, 2], project_dir=alias) == good
+    assert len(aac_mixes) == 1
+
+
+def test_custom_cache_does_not_replace_project_audio(video_export, tmp_path, monkeypatch):
+    export, _ = video_export
+    good = export([1, 2])
+    [track] = (tmp_path / ".ve/cache/audio").glob("*.m4a")
+    track.write_bytes(b"other cache")
+    cache = renderer.Cache
+    monkeypatch.setattr(renderer, "Cache", lambda root: cache(root, global_dir=tmp_path / "custom"))
+    assert export([1, 2]) == good
+    assert track.read_bytes() == b"other cache"
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache", ".ve/cache/audio"])
+@pytest.mark.parametrize("intact", [True, False])
+def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, aac_mixes, redirect, intact):
+    export, _ = video_export
+    good = export([1, 2])
+    aac_mixes.clear()  # Count only the export after the redirect.
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    audio = moved / (tmp_path / ".ve/cache/audio").relative_to(directory)
+    [track] = audio.glob("*.m4a")
+    if not intact:
+        track.write_bytes(b"other project")
+    before = track.read_bytes()
+    assert export([1, 2]) == good
+    assert track.read_bytes() == before
+    assert len(aac_mixes) == 1
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+def test_repeat_export_does_not_create_audio_through_a_redirect(video_export, tmp_path, redirect):
+    export, _ = video_export
+    good = export([1, 2])
+    audio = tmp_path / ".ve/cache/audio"
+    audio.rename(tmp_path / "saved")
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    assert export([1, 2]) == good
+    assert not audio.exists()
+
+
 @pytest.mark.parametrize("failure", ["link", "register"])
 def test_soundtrack_cache_failure_still_delivers_fresh_audio(video_export, tmp_path, monkeypatch, failure):
     export, _ = video_export
@@ -95,7 +163,7 @@ def test_soundtrack_cache_failure_still_delivers_fresh_audio(video_export, tmp_p
     mixes = []
 
     def protected_link(src, dst, **kwargs):
-        if src == track and failure == "link":
+        if src in (track, track.name) and failure == "link":
             raise PermissionError("protected hardlink")
         return link(src, dst, **kwargs)
 

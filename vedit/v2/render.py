@@ -1278,18 +1278,44 @@ def _tools() -> bytes:
     return media.run(["ffmpeg", "-version"], nice=True).stdout + version("numpy").encode()
 
 
+@contextmanager
+def _cache_directory(folder: Path | str, *, parent: int | None = None) -> Generator[int]:
+    # O_NOFOLLOW on a file alone would still follow a redirected cache directory.
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _audio_directory(root: Path, *, create: bool = False) -> Generator[int]:
+    # The caller may open a project through a symlink. Pin it, then reject links at every cache component.
+    with ExitStack() as stack:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        for name in (".ve", "cache"):
+            directory = stack.enter_context(_cache_directory(name, parent=directory))
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir("audio", dir_fd=directory)
+        yield stack.enter_context(_cache_directory("audio", parent=directory))
+
+
 def _soundtrack(
     t: CompiledTimeline, start: int, stop: int, proxy: bool, root: Path, cache: Cache, folder: Path, tools: bytes | None = None
 ) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
     tools = tools or _tools()
-    key = _audio_key(t, start, stop, tools)
+    # The pinned directory walk only addresses the project cache. A custom cache must never publish there.
+    key = _audio_key(t, start, stop, tools) if cache.root == root / ".ve/cache" else None
     path = cache.soundtrack(key or "")
     # Cache reads and publication are optional. A failed link or a changed entry must still allow a fresh mix.
     with suppress(OSError, sqlite3.Error):
         if key and cache.reusable(key, path):
             cached = folder / "cached.m4a"
-            os.link(path, cached, follow_symlinks=False)
+            with _audio_directory(root) as directory:
+                os.link(path.name, cached, src_dir_fd=directory, follow_symlinks=False)
             with suppress(OSError, sqlite3.Error, Refused):
                 # Stream copy would carry damaged audio into the export. The kind column holds the hash.
                 kind = f"audio:{_delivery_digest(cached)[1]}"
@@ -1303,11 +1329,13 @@ def _soundtrack(
     # An input replaced during the mix would file new sound under the old key.
     if key and key == _audio_key(t, start, stop, tools):
         with suppress(OSError, sqlite3.Error):
-            path.parent.mkdir(exist_ok=True)
-            entry = folder / "entry.m4a"
-            entry.hardlink_to(encoded)
-            entry.replace(path)
-            cache.register(key, f"audio:{media.sha256(encoded)}", path)
+            with _audio_directory(root, create=True) as directory:
+                entry = folder / "entry.m4a"
+                entry.hardlink_to(encoded)
+                os.replace(entry, path.name, dst_dir_fd=directory)
+                if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+                    return encoded
+                cache.register(key, f"audio:{media.sha256(encoded)}", path)
             cache.keep_recent("audio:", SOUNDTRACKS)
     return encoded
 
@@ -1488,15 +1516,10 @@ def _join(tmp: Path, listing: Path, audio: Path, timescale: int) -> None:
 
 @contextmanager
 def _cached_delivery(path: Path, size: int) -> Generator[BufferedReader]:
-    # O_NOFOLLOW on the file alone would still follow a redirected delivery directory.
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        with _delivery_file(path, directory=directory) as (source, stamp):
-            if stamp[0] != size:
-                raise Refused("Cached export changed size", "Render again")
-            yield source
-    finally:
-        os.close(directory)
+    with _cache_directory(path.parent) as directory, _delivery_file(path, directory=directory) as (source, stamp):
+        if stamp[0] != size:
+            raise Refused("Cached export changed size", "Render again")
+        yield source
 
 
 def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cache | None, tools: bytes) -> None:
