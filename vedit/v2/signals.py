@@ -1,6 +1,7 @@
 """Cache quarter-second source curves, then integrate them on the program clock."""
 
 import contextlib
+import errno
 import hashlib
 import math
 import os
@@ -78,17 +79,23 @@ def _signal_key(sha: str, kind: str, tile: int | None = None) -> str:
     return "signals-" + hashlib.sha256(f"{sha}:{kind}:{version}".encode()).hexdigest()[:16]
 
 
+_GUARDED = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
 def _read_cached(file: Path) -> bytes:
-    """Read a cached curve. A pipe would block the request and a link could point anywhere: both count as missing."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    """Read a cached curve. A pipe would block the request and a link could point anywhere: both count as missing.
+
+    Any other failure, such as no permission or no free descriptors, is raised as before.
+    """
     try:
-        fd = os.open(file, flags)
+        with open(file, "rb", opener=lambda path, flags: os.open(path, flags | _GUARDED)) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise FileNotFoundError(errno.ENOENT, "Not a plain file", str(file))
+            return f.read()
     except OSError as e:
-        raise FileNotFoundError(file) from e
-    with open(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise FileNotFoundError(file)
-        return f.read()
+        if e.errno in (errno.ELOOP, errno.ENXIO):  # A link under O_NOFOLLOW, or a socket.
+            raise FileNotFoundError(errno.ENOENT, "Not a plain file", str(file)) from e
+        raise
 
 
 def _identity(path: Path, sha: str) -> str:

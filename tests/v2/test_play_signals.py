@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import os
@@ -499,3 +500,32 @@ def test_a_cached_curve_that_is_not_a_plain_file_is_decoded_again(project, tmp_p
     until(lambda: not worker.threads)
     assert stage_state(project, curves=worker)["signals"] == expected
     assert target.is_file() and not target.is_symlink()
+
+
+@pytest.mark.parametrize("error", ["permission", "descriptors"])
+def test_a_cached_curve_that_cannot_be_opened_is_not_decoded_over(project, monkeypatch, error):
+    """Only a missing or non-plain entry is a miss. Other errors keep their old meaning: no curve, nothing replaced."""
+    stage_state(project)
+    target = sorted((project / ".ve/cache").glob("signals-*.json"))[0]
+    before = target.read_bytes()
+    decoded = []
+    monkeypatch.setattr(signals, "_decode", lambda *a: decoded.append(a) or [0.0])
+    if error == "permission":
+        target.chmod(0)
+        if os.access(target, os.R_OK):
+            pytest.skip("running with permission to read anything")
+    else:
+        real = os.open
+
+        def exhausted(path, *args, **kwargs):
+            if str(path) == str(target):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", exhausted)
+    worker = signals.CurveWorker(project, threading.Event())
+    state = stage_state(project, curves=worker)
+    until(lambda: not worker.threads)
+    monkeypatch.undo()
+    target.chmod(0o644)
+    assert "signals_pending" not in state and decoded == [] and target.read_bytes() == before
