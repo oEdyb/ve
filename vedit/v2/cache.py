@@ -88,6 +88,7 @@ class Cache:
             found = os.fstat(fd)
             self._root_id = found.st_dev, found.st_ino
             self._root_real = self.root.resolve(strict=True)
+            self._index_id: tuple[int, int] | None = None
             self.db = self._connect(fd, create=True)
         finally:
             os.close(fd)
@@ -106,22 +107,32 @@ class Cache:
     def private_work(self):
         return private_work(self._project_dir)
 
-    def _check_index(self, folder: int) -> None:
+    def _check_index(self, folder: int, *, create: bool = False) -> None:
         # The project alias can still name the original directory after SQLite's resolved parent was replaced.
         if not os.path.samestat(os.fstat(folder), self._root_real.lstat()):
             raise RedirectedCache("Project cache changed", "Try again")
         for name in ("index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"):
             try:
                 info = os.stat(name, dir_fd=folder, follow_symlinks=False)
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                if name == "index.sqlite" and not create:
+                    raise RedirectedCache("Cache index disappeared", "Render again") from exc
                 continue  # SQLite creates the index and can remove a sidecar at any time.
             if not S_ISREG(info.st_mode):
                 raise RedirectedCache(f"Unsafe cache file: {name}", "Use regular files for the cache database and its sidecars")
 
+            if name == "index.sqlite":
+                # Workers share a database, not just its folder. A regular replacement can
+                # belong to another project, even when the directory itself never moved.
+                identity = info.st_dev, info.st_ino
+                if self._index_id is not None and identity != self._index_id:
+                    raise RedirectedCache("Cache index changed", "Render again")
+                self._index_id = identity
+
     def _connect(self, folder: int, *, create: bool = False) -> sqlite3.Connection:
         # sqlite3 accepts a pathname, not a directory descriptor. These checks catch existing redirects
         # and lasting swaps before schema writes, but cannot make SQLite's own file opens atomic.
-        self._check_index(folder)
+        self._check_index(folder, create=create)
         index = self._root_real / "index.sqlite"
         if create:
             db = sqlite3.connect(index, timeout=30)
@@ -420,6 +431,7 @@ class Cache:
     def reopen(self) -> "Cache":
         """Recheck the original root before and after SQLite opens the worker connection by pathname."""
         other = object.__new__(Cache)
+        other._index_id = self._index_id
         other.root, other._project_dir, other._root_id, other._root_real = self.root, self._project_dir, self._root_id, self._root_real
         try:
             folder = self._root_fd()
