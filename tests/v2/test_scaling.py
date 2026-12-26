@@ -237,3 +237,35 @@ def test_join_issues_match_whole_ids():
 
     assert found("k1", "k2") == ["k2:afx1:k5", "j1", "k1:afx1"]
     assert found("alt:k1", "k3") == ["j1", "alt:k1:alt:afx1"]
+
+
+def test_source_pins_scale_with_reordered_cuts():
+    def work(n):
+        doc = make([24] * n)
+        t = compile_timeline(replace(doc, cuts=doc.cuts[::-1]), {})
+        return opcodes(lambda: [resolve(t, f"c0@{i}.2s", {}) for i in range(1, n + 1)])
+
+    assert work(160) < 7 * work(40)
+
+
+def test_source_pins_choose_first_playback_after_rounding():
+    doc = make([30, 30])
+    first, second = doc.cuts
+    t = compile_timeline(replace(doc, cuts=(replace(second, speed=2), replace(first, end="c0@3s"))), {})
+    assert resolve(t, "screen@f59", {}) == 44
+    assert resolve(t, "c0@f64", {}) == 2
+    assert resolve(t, "c0@f90", {}, True) == 15
+    assert resolve(t, "c0@f89", {}) == 74
+    assert resolve(t, "c0@f91", {}, True) == 15
+    assert resolve(t, "c0.0", {"c0": [WordTiming(1.5, 2.5, "word")]}) == 30
+
+
+def test_line_pin_uses_earliest_matching_shot_across_sources():
+    doc = make([30, 30, 30])
+    sources = {**doc.sources, "c1": replace(doc.sources["c0"], id="c1")}
+    a, b, c = doc.cuts
+    b = replace(b, source="c1", start="c1@2s", end="c1@3s")
+    t = compile_timeline(replace(doc, sources=sources, cuts=(a, b, c)), {})
+    words = {"c0": [WordTiming(3, 3.5)], "c1": [WordTiming(2.5, 3)]}
+    assert resolve(t, "L1", words) == 45
+    assert resolve(t, "L1", words, True) == 60

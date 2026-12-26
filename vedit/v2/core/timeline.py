@@ -31,6 +31,35 @@ class Shot(msgspec.Struct, frozen=True):
         return self.start_s + (frame - self.start_frame) * self.speed / fps
 
 
+class SourceShots:
+    def __init__(self, shots: list[tuple[int, Shot]], fps: float):
+        self.first_order = shots[0][0]
+        self.rows = sorted((shot.start_s - shot.speed / fps, order, shot) for order, shot in shots)
+        self.starts: list[float] = []
+        self.latest_end: list[float] = []
+        latest = -math.inf
+        for start, _, shot in self.rows:
+            self.starts.append(start)
+            latest = max(latest, shot.source_at(shot.end_frame + 1, fps))
+            self.latest_end.append(latest)
+
+    def locate(self, point: float, fps: float, end: bool) -> tuple[int, int] | None:
+        """Allow one frame of slack in the search, then round exactly in playback space."""
+        first = bisect_left(self.latest_end, point)
+        stop = bisect_right(self.starts, point)
+        best = None
+        for i in range(first, stop):
+            _, order, shot = self.rows[i]
+            if best is not None and order >= best[0]:
+                continue
+            frame = shot.start_frame + round((point - shot.start_s) * fps / shot.speed)
+            if shot.start_frame <= frame < shot.end_frame or (end and frame == shot.end_frame):
+                best = order, frame
+                if order == self.first_order:
+                    break
+        return best
+
+
 class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     doc: ProjectDoc
     shots: tuple[Shot, ...]
@@ -50,6 +79,13 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     @cached_property
     def shot_by_id(self) -> dict[str, Shot]:
         return {s.id: s for s in reversed(self.shots)}
+
+    @cached_property
+    def shots_by_source(self) -> dict[str, SourceShots]:
+        groups: dict[str, list[tuple[int, Shot]]] = {}
+        for order, shot in enumerate(self.shots):
+            groups.setdefault(shot.source, []).append((order, shot))
+        return {source: SourceShots(rows, self.fps) for source, rows in groups.items()}
 
     @cached_property
     def cut_by_id(self) -> dict[str, CutItem]:
@@ -91,29 +127,34 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
 def resolve(t: CompiledTimeline, pin: str, words: dict[str, list[WordTiming]], end: bool = False) -> int:
     if hit := t.shot_by_id.get(pin):
         return hit.end_frame if end else hit.start_frame
-    if parse_pin(pin).kind in ("time", "frame"):
+    kind = parse_pin(pin).kind
+    if kind in ("time", "frame"):
         return round(seconds(pin, "", words, t.fps) * t.fps)
-    if parse_pin(pin).kind == "range":
+    if kind == "range":
         return resolve(t, split_range(pin)[int(end)], words, end)
     if pin.startswith("screen@"):
         screens = [s.id for s in t.doc.sources.values() if s.role == "screen"]
         if len(screens) != 1:
             raise Refused("Ambiguous screen", "ve show status")
         pin = screens[0] + pin[6:]
-    points: dict[str, float | None] = {}
-    for shot in t.shots:
-        if shot.source not in points:
-            src = t.doc.sources[shot.source]
-            try:
-                points[shot.source] = seconds(pin, shot.source, words, src.fps_num / src.fps_den or t.fps, end)
-            except (IndexError, KeyError):
-                points[shot.source] = None
-        s = points[shot.source]
-        if s is None:
+    sources = t.shots_by_source.keys() if kind == "line" or pin.startswith("screen@") else (source_name(pin),)
+    best = None
+    for source in sources:
+        index = t.shots_by_source.get(source)
+        if index is None:
             continue
-        f = shot.start_frame + round((s - shot.start_s) * t.fps / shot.speed)
-        if shot.start_frame <= f < shot.end_frame or (end and f == shot.end_frame):
-            return f
+        if best is not None and index.first_order >= best[0]:
+            break
+        src = t.doc.sources[source]
+        try:
+            point = seconds(pin, source, words, src.fps_num / src.fps_den or t.fps, end)
+        except (IndexError, KeyError):
+            continue
+        hit_frame = index.locate(point, t.fps, end)
+        if hit_frame is not None and (best is None or hit_frame < best):
+            best = hit_frame
+    if best is not None:
+        return best[1]
     raise Refused(f"Unresolved {pin}", "ve show cuts")
 
 
