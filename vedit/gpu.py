@@ -125,11 +125,33 @@ def fits(need: Need, grants: list[Grant], memory: tuple[int, int] | None, now: f
     return free - fresh >= need.vram_mb + HEADROOM_MB // 2 or not grants and free >= need.vram_mb
 
 
-def room(vram_mb: int) -> bool:
+@contextmanager
+def _allocation(root: Path, check_cancelled: Callable[[], None] | None) -> Generator[None]:
+    """A suspended allocator can hold either lock beyond the lifetime of a preview."""
+    while not _LOCAL.acquire(timeout=POLL_S):
+        if check_cancelled:
+            check_cancelled()
+    try:
+        with open(root / "alloc.lock", "a+") as alloc:
+            delay = 0.001  # Ordinary contention lasts far less than a GPU capacity poll.
+            while True:
+                if check_cancelled:
+                    check_cancelled()
+                try:
+                    fcntl.flock(alloc, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(delay)
+                    delay = min(POLL_S, delay * 2)
+            yield
+    finally:
+        _LOCAL.release()
+
+
+def room(vram_mb: int, *, check_cancelled: Callable[[], None] | None = None) -> bool:
     """Whether the GPU has the memory for vram_mb now, beside what running leases hold. Queued work and encoder slots are not counted."""
     root = lease_dir()
-    with _LOCAL, open(root / "alloc.lock", "a+") as alloc:
-        fcntl.flock(alloc, fcntl.LOCK_EX)
+    with _allocation(root, check_cancelled):
         return fits(Need("room", vram_mb), _grants(root), _memory(), time.time())
 
 
@@ -146,18 +168,14 @@ def lease(need: Need, timeout: float = 7200.0, *, check_cancelled: Callable[[], 
     root = lease_dir()
     tag = f"{time.time():017.6f}-{os.getpid()}-{next(_COUNTER)}"
     wait = root / f"wait-0-{tag}.json"
-    with _LOCAL, open(root / "alloc.lock", "a+") as alloc:
-        fcntl.flock(alloc, fcntl.LOCK_EX)
+    with _allocation(root, check_cancelled):
         wait_fd = _hold(wait, {"pid": os.getpid(), "label": need.label})
     deadline = time.time() + timeout
     lease_fd = -1
     path = root / f"lease-{tag}.json"
     try:
         while True:
-            if check_cancelled:
-                check_cancelled()
-            with _LOCAL, open(root / "alloc.lock", "a+") as alloc:
-                fcntl.flock(alloc, fcntl.LOCK_EX)
+            with _allocation(root, check_cancelled):
                 grants = _grants(root)
                 ahead = [w for w in _waiters(root) if w.name < wait.name]
                 if not ahead and fits(need, grants, _memory(), time.time()):

@@ -144,7 +144,7 @@ def test_gpu_decode_failure_retries_on_cpu_with_same_encoder(tmp_path, monkeypat
 
     monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
     monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
-    monkeypatch.setattr(gpu, "room", lambda vram: True)
+    monkeypatch.setattr(gpu, "room", lambda vram, *, check_cancelled: True)
     monkeypatch.setattr(media, "run", simulate)
     out = render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg")
     # The failed shot is decoded again on the CPU with the same encoder, and the next shot still decodes on the GPU.
@@ -172,7 +172,7 @@ def test_gpu_decode_only_beside_nvenc_and_when_the_gpu_has_room(tmp_path, monkey
 
     monkeypatch.setattr(renderer, "_encoders", lambda codec: [encoder])
     monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
-    monkeypatch.setattr(gpu, "room", lambda vram: room)
+    monkeypatch.setattr(gpu, "room", lambda vram, *, check_cancelled: room)
     monkeypatch.setattr(media, "run", simulate)
     render(_timeline(path), tmp_path / "out.mp4", backend="ffmpeg")
     assert decoded == [on_gpu, on_gpu]
@@ -216,7 +216,7 @@ def test_zoom_segments_check_the_full_decoder_budget_before_leasing(tmp_path, mo
     costs = []
     run = media.run
 
-    def room(mb):
+    def room(mb, *, check_cancelled):
         costs.append(mb)
         return mb <= 8192
 
@@ -247,7 +247,7 @@ def test_stopped_gpu_work_is_never_retried(tmp_path, monkeypatch, stage):
         raise stopped
 
     monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc", "libx264"])
-    monkeypatch.setattr(gpu, "room", lambda vram: True)
+    monkeypatch.setattr(gpu, "room", lambda vram, *, check_cancelled: True)
     monkeypatch.setattr(media, "run", stop)
     prober._cuda.cache_clear()
     if stage != "capabilities":
@@ -332,3 +332,49 @@ def test_cancelled_owner_never_waits_for_gpu(tmp_path, monkeypatch, when):
     with owner.owns(), pytest.raises(media.ToolStopped):
         media.run(["true"], need=gpu.Need("blocked", 1))
     assert not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.parametrize("stage", ["decoder_budget", "encoder_lease"])
+def test_cancel_while_another_render_holds_allocator_lock(tmp_path, monkeypatch, stage):
+    import fcntl
+    from threading import Event, Thread
+
+    path = tmp_path / "source.mp4"
+    path.touch()
+    t = _timeline(path)
+    owner = media.Owner()
+    waiting = Event()
+    stopped = Event()
+    lock = tmp_path / "alloc.lock"
+    flock = fcntl.flock
+
+    def observe(file, flags):
+        if getattr(file, "name", None) == str(lock):
+            waiting.set()
+        return flock(file, flags)
+
+    def work():
+        with owner.owns():
+            try:
+                if stage == "decoder_budget":
+                    renderer._span(t, tmp_path / "out.mp4", 0, 20, True, "h264_nvenc", chunk=True)
+                else:
+                    media.run(["true"], need=gpu.Need("preview", 1, 1))
+            except media.ToolStopped:
+                stopped.set()
+
+    monkeypatch.setattr(renderer, "gpu_format", lambda path: "yuv420p")
+    monkeypatch.setattr(gpu, "lease_dir", lambda: tmp_path)
+    monkeypatch.setattr(gpu, "_memory", lambda: None)
+    worker = Thread(target=work)
+    # A suspended process retains its exclusive lock until it resumes or exits.
+    with lock.open("a+") as held:
+        flock(held, fcntl.LOCK_EX)
+        monkeypatch.setattr(fcntl, "flock", observe)
+        worker.start()
+        entered = waiting.wait(3)
+        owner.cancel()
+        cancelled = stopped.wait(1.5)
+    worker.join(3)
+    assert entered and cancelled, "cancellation waited for the other render to release alloc.lock"
+    assert not worker.is_alive() and not owner.pgids and not list(tmp_path.glob("*.json"))

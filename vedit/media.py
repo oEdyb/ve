@@ -161,15 +161,11 @@ def run(
     wanted = need or gpu_need(argv)
     owners = _OWNERS.get()
 
-    def check_cancelled() -> None:
-        if any(owner.cancelled for owner in owners):
-            raise ToolStopped(f"{argv[0]} cancelled")
-
-    check_cancelled()
+    check_cancelled(argv[0])
     if nice and os.name == "posix" and shutil.which("nice"):
         argv = ["nice", "-n", "19", *argv]
     with (
-        gpu.lease(wanted, check_cancelled=check_cancelled) if wanted else nullcontext(),
+        gpu.lease(wanted, check_cancelled=lambda: check_cancelled(argv[0])) if wanted else nullcontext(),
         subprocess.Popen(
             argv,
             # A file descriptor connects the tool to a pipe or file the caller holds.
@@ -187,7 +183,7 @@ def run(
                 _LIVE_PGIDS.add(proc.pid)
                 for owner in owners:
                     owner.pgids.add(proc.pid)
-                check_cancelled()
+                check_cancelled(argv[0])
             output, errors = proc.communicate(input=stdin if isinstance(stdin, bytes) else None, timeout=timeout)
         except BaseException:
             with suppress(ProcessLookupError):
