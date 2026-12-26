@@ -105,6 +105,12 @@ def receipting(n):
     return lambda: flow_receipt(before, after, words)
 
 
+def adding_captions(n):
+    doc = make([30 * n])
+    ops = tuple(Op("text", (f"f{i * 12}", "caption", "dur=0.4s")) for i in range(n))
+    return lambda: apply_batch(doc, ops)
+
+
 def removing(n):
     doc, _ = edited(n)
     ops = tuple(Op("remove", (item.id,)) for item in doc.tracks.layouts)
@@ -130,7 +136,17 @@ def promoting(n):
 # once per section and beat, so it only has to stay clear of cubic (64x).
 @pytest.mark.parametrize(
     ("job", "limit"),
-    [(opening, 7), (promoting, 7), (removing, 7), (compiling, 7), (captioning, 7), (receipting, 7), (reviewing, 7), (digesting, 25)],
+    [
+        (opening, 7),
+        (promoting, 7),
+        (removing, 7),
+        (adding_captions, 7),
+        (compiling, 7),
+        (captioning, 7),
+        (receipting, 7),
+        (reviewing, 7),
+        (digesting, 25),
+    ],
 )
 def test_work_follows_project_size(job, limit):
     small, large = opcodes(job(40)), opcodes(job(160))

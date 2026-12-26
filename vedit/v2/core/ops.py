@@ -934,6 +934,36 @@ def apply_ops(
     return updated, changes
 
 
+def _append_tracks(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:
+    if len(ops) < 2:
+        return None
+    field = FIELDS.get(ops[0].name)
+    if field not in ("texts", "overlays", "zooms", "sfx", "music") or any(FIELDS.get(op.name) != field for op in ops):
+        return None
+    items: tuple[Op, ...] = getattr(doc.tracks, field)
+    seen = {(item.name, item.args) for item in items if item.id.startswith(namespace)}
+    prefix = namespace + PREFIX[field]
+    num = doc.counters.get(prefix, 1)
+    cuts: set[str] | None = None
+    added: list[Op] = []
+    for op in ops:
+        key = op.args[0]
+        if CUT_ID.fullmatch(key):
+            if cuts is None:
+                cuts = {cut.id for cut in doc.cuts}
+            if key not in cuts:
+                raise Refused("Unknown cut", "ve show cuts")
+        identity = (op.name, op.args)
+        if identity not in seen:
+            seen.add(identity)
+            added.append(replace(op, id=f"{prefix}{num}"))
+            num += 1
+    if not added:
+        return doc, []
+    tracks = replace(doc.tracks, **{field: (*items, *added)})
+    return replace(doc, tracks=tracks, counters={**doc.counters, prefix: num}), [op.name for op in added]
+
+
 def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
     """Filter each lane once for bulk removals, including undo by author."""
     if len(ops) < 2 or not all(op.name == "remove" and op.args for op in ops):
@@ -964,8 +994,10 @@ def _remove_tracks(doc: ProjectDoc, ops: Sequence[Op]) -> ProjectDoc | None:
 def apply_batch(
     doc: ProjectDoc, ops: Sequence[Op], namespace: str = "", *, words: dict[str, list[WordTiming]] | None = None
 ) -> tuple[ProjectDoc, list[str], tuple[Op, ...]]:
-    current = _remove_tracks(doc, ops)
-    if current is not None:
+    if appended := _append_tracks(doc, ops, namespace):
+        current, changes = appended
+        recorded = tuple(ops)
+    elif (current := _remove_tracks(doc, ops)) is not None:
         changes, recorded = ["remove"] * len(ops), tuple(ops)
     elif not namespace and (current := _batch_skips(doc, ops, words)) is not None:
         changes, recorded = ["skip"] * len(ops), tuple(ops)
