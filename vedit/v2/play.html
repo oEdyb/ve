@@ -580,6 +580,8 @@ class Pane {
   }
 
   adopt(data) {
+    // Mounting a video can adopt its exact state again. Keep the comparison unless it failed.
+    const sameState = this.S === data;
     // A new revision of the same live branch keeps its rail (someone may be typing a reply); pins wait for the new list.
     const sameLive = this.S?.is_current && data.is_current && branch(this.S.alt) === branch(data.alt);
     if (!sameLive && snapId(this.S) !== snapId(data)) this.clearNotes();
@@ -588,7 +590,7 @@ class Pane {
     this.frame.classList.toggle("live", data.is_current);
     drawAll();
     loadNotes(this);
-    loadDiff();
+    if (!sameState || (!diff && !pendingDiff)) loadDiff();
     this.loadCurves();
     if (this === active && $("board").classList.contains("open")) toggleBoard(true);
   }
