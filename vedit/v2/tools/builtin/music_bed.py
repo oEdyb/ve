@@ -1,8 +1,10 @@
 import hashlib
 import math
+import os
 import re
 import shlex
 import sqlite3
+import stat
 from contextlib import closing, suppress
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run timeout
@@ -20,7 +22,7 @@ from vedit.v2.ingest import read_words
 from vedit.v2.inspect import audio_slice
 from vedit.v2.probe import probe
 from vedit.v2.render import _audio_key  # pyright: ignore[reportPrivateUsage]
-from vedit.v2.store import atomic, read_project_bytes
+from vedit.v2.store import atomic
 from vedit.v2.tools._measurements import decoder_identity
 from vedit.v2.tools.registry import ParamSpec, Result, ToolCtx, ToolSpec, number
 
@@ -66,6 +68,21 @@ def _digest(key: str, level: float) -> str:
     return hashlib.sha256(msgspec.json.encode((key, level))).hexdigest()
 
 
+def _read_voice(path: Path) -> tuple[str, float]:
+    # The cache entry can change after reusable(). A digest and a float fit in 128 bytes.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128:
+            raise ValueError("Invalid voice measurement")
+        raw = os.read(fd, info.st_size + 1)
+        if len(raw) != info.st_size:
+            raise ValueError("Voice measurement changed")
+        return msgspec.json.decode(raw, type=tuple[str, float])
+    finally:
+        os.close(fd)
+
+
 def voice(ctx: ToolCtx, cache: Cache) -> float | None:
     t = ctx.compiled
     voice_only = replace(
@@ -76,11 +93,12 @@ def voice(ctx: ToolCtx, cache: Cache) -> float | None:
     key = _voice_key(voice_only)
     if key:
         path = cache.root / key
-        with suppress(OSError, sqlite3.Error, msgspec.DecodeError, Refused):
+        with suppress(OSError, sqlite3.Error, ValueError):
             if cache.reusable(key, path):
-                digest, level = msgspec.json.decode(read_project_bytes(path), type=tuple[str, float])
+                digest, level = _read_voice(path)
                 if math.isfinite(level) and level > -70 and digest == _digest(key, level) and key == _voice_key(voice_only):
                     cache.touch([key])
+                    media.check_cancelled("ffmpeg")
                     return level
 
     with TemporaryDirectory() as folder:
