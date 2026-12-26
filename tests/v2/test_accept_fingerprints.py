@@ -182,3 +182,30 @@ def test_saved_speech_fingerprints_survive_namespaced_cuts_and_effects():
     assert codes(doc)["MUTED_SPEECH"] == 2
     assert not codes(replace(doc, accepted=saved))["MUTED_SPEECH"]
     assert edit(doc, *(f"accept {a.code} {a.at}" for a in saved)).accepted == saved
+
+
+def test_camera_acceptances_share_one_layout_scan(monkeypatch):
+    doc = replace(DOC, sources={"c0": SRC}, over={"layout": "split"})
+    doc = edit(doc, "layout 2.5s screen dur=0.5s", "zoom 3.25s 2 dur=0.25s")
+    # Saved by the per-shot scan. Even zoom edges that keep the same layout split the fingerprint.
+    saved = (
+        AcceptedFinding("CAM_DROPPED", "k2", "d55a46b0c48a241a"),
+        AcceptedFinding("CAM_DROPPED", "k6", "c6cee2fd8d7df7e8"),
+    )
+    scans = 0
+    original = timeline.segment_pin_indices
+
+    def counted(*args):
+        nonlocal scans
+        scans += 1
+        return original(*args)
+
+    monkeypatch.setattr(timeline, "segment_pin_indices", counted)
+    assert codes(doc)["CAM_DROPPED"] == 6
+    baseline = scans
+    scans = 0
+    accepted = replace(doc, accepted=saved)
+    assert codes(accepted)["CAM_DROPPED"] == 4
+    assert scans <= baseline + 1
+    assert edit(doc, *(f"accept {a.code} {a.at}" for a in saved)).accepted == saved
+    assert codes(edit(accepted, "layout k2 camera"))["CAM_DROPPED"] == 5
