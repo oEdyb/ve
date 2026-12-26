@@ -24,7 +24,7 @@ from .core.schema import Refused
 from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, compile_timeline, resolve
 from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
-from .render import _ffmpeg_url, auto_klippt, render  # pyright: ignore[reportPrivateUsage]  # Match renderer URL handling.
+from .render import _ffmpeg_url, _open_pcm, _pcm_stamp, auto_klippt, render  # pyright: ignore[reportPrivateUsage]
 from .store import atomic
 from .tiles import render_tiles
 
@@ -146,7 +146,8 @@ def _write_packets(packets: list[_Packet]) -> None:
         try:
             if _ffmpeg_url(str(source)) or not source.is_file():
                 return False
-            with source.open("rb") as stream:
+            with _open_pcm(source) as stream:
+                _pcm_stamp(os.fstat(stream.fileno()))  # Reject a pipe swapped in after is_file().
                 head = stream.read(12)
         except OSError:
             return False  # Let FFmpeg report inaccessible inputs as usual.

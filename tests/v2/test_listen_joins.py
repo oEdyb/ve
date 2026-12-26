@@ -1,5 +1,7 @@
 import errno
 import json
+import os
+import signal
 import sys
 import wave
 from pathlib import Path
@@ -338,3 +340,30 @@ def test_raw_join_keeps_explicit_local_source(tmp_path, monkeypatch, protocol):
     row = inspect.listen_joins(compile_timeline(doc, {}), tmp_path)["joins"][0]
     assert samples(row["left_raw_wav"]).any()
     assert samples(row["right_raw_wav"]).any()
+
+
+def test_packet_header_rejects_replacement_pipe(tmp_path, monkeypatch):
+    source = tmp_path / "take.wav"
+    source.write_bytes(b"RIFF0000WAVE")
+    is_file = Path.is_file
+
+    def swap(path):
+        result = is_file(path)
+        if path == source:
+            path.unlink()
+            os.mkfifo(path)
+        return result
+
+    def timeout(*_):
+        pytest.fail("Join review blocked opening a replacement pipe")
+
+    monkeypatch.setattr(Path, "is_file", swap)
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(2)
+        with patch.object(media, "run") as run, pytest.raises(inspect.Refused, match="Audio input changed"):
+            inspect._write_packets([(source, 0, 0.5, tmp_path / "clip.wav")])
+        run.assert_not_called()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
