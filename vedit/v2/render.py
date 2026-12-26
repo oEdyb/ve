@@ -448,13 +448,23 @@ def _mix(
         chain.extend([f"apad=whole_len={hi - lo - skip}", f"atrim=end_sample={hi - lo - skip}", clock])
         mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
+            # Trim after decoding and tempo adjustment. Room selection needs complete
+            # holds including soft edges, even when only part of one is audible.
+            # Keep the original packet grid for gains that follow the splice.
+            begin = lo
+            if all(e.op.name == "mute" for e in plan.effects):
+                begin = max(lo, min(left, min(e.start - e.soft for e in mutes)))
+            finish = min(hi, max(right, max(e.end + e.soft for e in mutes)))
+            skip = begin - lo
+            if skip or finish < hi:
+                chain.append(f"atrim=start_sample={skip}:end_sample={finish - lo}")
             # For several holds the codec probe costs less than decoding each room patch separately.
             with _PcmInputs(pcm is not None and pcm.enabled and shot.speed == 1 and len(mutes) >= 4) as recording:
                 native = recording.pin(Path(src.media), hi - span.origin)
-                path = splice(span, lo, hi, chain, mutes, folder, cache, native_fd=native)
+                path = splice(span, begin, finish, chain, mutes, folder, cache, native_fd=native)
                 recording.verify()
-            idx = add(path, 0, (hi - lo) / RATE)
-            chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
+            idx = add(path, 0, (finish - begin) / RATE)
+            chain = ["aformat=channel_layouts=stereo", f"asetpts=(N+{skip})/SR/TB"]
         else:
             idx = add(Path(f"/dev/fd/{pinned}") if pinned is not None else src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:

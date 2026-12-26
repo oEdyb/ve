@@ -625,3 +625,32 @@ def test_room_splice_keeps_one_recording_and_releases_it(tmp_path, monkeypatch, 
     for start in (SR // 2, SR, 3 * SR // 2, 2 * SR):
         assert np.all(x[start : start + SR // 5] == 60 / 32768)
     assert not inherited
+
+
+@pytest.mark.parametrize("speed", [1, 1.25])
+def test_mute_preview_stages_only_visible_audio_and_complete_soft_edges(tmp_path, monkeypatch, speed):
+    doc = edit(take(tmp_path), f"pace k1 speed={speed}", "mute 1.3s-1.6s soft=50ms", "mute 1.65s-2.1s soft=100ms")
+    master = pcm(doc, tmp_path)
+    sizes = []
+    run = media.run
+
+    def record(args, **kwargs):
+        result = run(args, **kwargs)
+        if str(args[-1]).endswith(".pcm"):
+            sizes.append(os.stat(args[-1]).st_size)
+        return result
+
+    monkeypatch.setattr(media, "run", record)
+    preview = pcm(doc, tmp_path, 42, 57)
+    assert np.array_equal(preview, master[42 * 1600 : 57 * 1600])
+    # Both holds extend outside the preview. Keep the entire merged patch
+    # (1.25 through 2.2 seconds) so room selection and crossfades stay intact.
+    assert sizes == [round(0.95 * SR) * 2 * 4]
+
+
+def test_mute_preview_keeps_timed_gain_packet_boundaries(tmp_path):
+    doc = edit(take(tmp_path), "mute 1.4s-1.6s", "audio-fx 1.7s gain=-12 dur=200ms")
+    master = pcm(doc, tmp_path)
+    # The preview starts between packets. A gain evaluated on a new packet
+    # grid would switch on or off at a different sample.
+    assert np.array_equal(pcm(doc, tmp_path, 37, 61), master[37 * 1600 : 61 * 1600])
