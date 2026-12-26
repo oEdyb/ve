@@ -81,26 +81,47 @@ def timeline_map(t: CompiledTimeline, limit: int = 100, signals: Signals | None 
         index = shot.start_frame // step
         if 0 <= index < len(counts) and shot.start_frame < frames:
             counts[index] += 1
+    visuals: list[list[str]] = [[] for _ in counts]
+    zooms: list[list[str]] = [[] for _ in counts]
+    music: list[list[str]] = [[] for _ in counts]
+    spans: list[tuple[int, int]] = []
+    visible_end = min(frames, len(counts) * step)
+    for op, lo, hi in t.pins:
+        if op.name == "music":
+            buckets = music
+        elif op.name == "zoom":
+            buckets = zooms
+            spans.append((lo, hi))
+        elif op.name in ("layout", "cam"):
+            buckets = visuals
+            spans.extend(((lo, lo), (hi, hi)))
+        elif op.name in ("place", "text", "hook", "transition"):
+            buckets = visuals
+            spans.append((lo, hi))
+        else:
+            continue
+        # Keep document order within each visible window. Droughts cover the entire timeline.
+        if lo >= visible_end or hi <= 0:
+            continue
+        i = lo // step if lo > 0 else 0
+        stop = (hi + step - 1) // step if hi <= visible_end else len(counts)
+        while i < stop:
+            if len(buckets[i]) < 100:
+                buckets[i].append(op.id)
+            i += 1
     for index, count in enumerate(counts):
         a = index * step
         b = min(frames, a + step)
-        active = [op for op, lo, hi in t.pins if lo < b and hi > a]
         windows.append(
             dict(
                 from_s=a / t.fps,
                 to_s=b / t.fps,
                 cuts=count,
-                visuals=[o.id for o in active if o.name in ("place", "text", "hook", "transition", "layout", "cam")][:100],
-                zooms=[o.id for o in active if o.name == "zoom"][:100],
-                music=[o.id for o in active if o.name == "music"][:100],
+                visuals=visuals[index],
+                zooms=zooms[index],
+                music=music[index],
             )
         )
-    spans: list[tuple[int, int]] = []
-    for op, lo, hi in t.pins:
-        if op.name in ("layout", "cam"):
-            spans.extend([(lo, lo), (hi, hi)])
-        elif op.name in ("place", "text", "hook", "transition", "zoom"):
-            spans.append((lo, hi))
     cursor = 0
     droughts: list[dict[str, float]] = []
     for lo, hi in sorted(spans + [(t.frames, t.frames)]):
