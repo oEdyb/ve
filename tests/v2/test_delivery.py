@@ -634,3 +634,25 @@ def test_cache_rollback_stays_in_open_directory(delivery, monkeypatch):
     assert out.read_bytes() == b"finished"
     assert (other / "test.mp4").read_bytes() == b"finished"
     assert not (moved / "test.mp4").exists()
+
+
+def test_cache_wrapper_failure_releases_staging_file(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    opened = []
+    fdopen = os.fdopen
+
+    def fail(fd, mode, **kwargs):
+        if mode == "wb":
+            opened.append(fd)
+            raise OSError("wrapper failed")
+        return fdopen(fd, mode, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", fail)
+    monkeypatch.setattr(renderer, "open", fail, raising=False)
+    export()
+    [fd] = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert not list(out.parent.glob("delivery-*.mp4"))
+    assert cache.status()["count"] == 0
+    assert out.read_bytes() == b"finished"

@@ -1371,10 +1371,13 @@ def _publish_delivery(cache: Cache, key: str, tmp: Path, entry: Path, path: Path
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with ExitStack() as cleanup:
             fd = os.open(entry.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=staging)
-            with os.fdopen(fd, "wb") as target:
+            try:
                 original = os.fstat(fd)
                 cleanup.callback(_remove_owned, staging, entry.name, original)
-                kind = f"delivery:{_write_delivery_input(tmp, target)}"
+                with open(fd, "wb", closefd=False) as target:
+                    kind = f"delivery:{_write_delivery_input(tmp, target)}"
+            finally:
+                os.close(fd)
             if not os.path.samestat(original, os.stat(entry.name, dir_fd=staging, follow_symlinks=False)):
                 return
             os.replace(entry.name, path.name, src_dir_fd=staging, dst_dir_fd=directory)
