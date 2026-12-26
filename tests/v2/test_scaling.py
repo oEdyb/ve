@@ -406,3 +406,26 @@ def test_video_span_visits_only_active_screen_plates(monkeypatch):
     render._video_span(t, 0, n, 100, 100, "30", filters, lambda *_: 1, lambda *_: 0, render._CursorFocus())
     assert [f for f in filters if f.startswith("[1:v]")] == [f"[1:v]null[screen{i}_{n - i - 1}]" for i in range(n)]
     assert visits <= 2 * n
+
+
+def test_otio_groups_markers_once_and_only_on_matching_screen_clips():
+    from vedit.v2.core.otio import to_otio
+
+    class Findings(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    t = compile_timeline(make([12, 12]), {})
+    first, second = t.findings
+    findings = Findings([second, first, replace(first, at="k1:afx1"), replace(first, msg="again", sev="hard")])
+    tracks = to_otio(t, findings)["tracks"]["children"]
+    assert [track["name"] for track in tracks] == ["screen", "camera", "microphone"]
+    assert [[(m["comment"], m["color"]) for m in clip["markers"]] for clip in tracks[0]["children"]] == [
+        [("Under 0.6s", "YELLOW"), ("again", "RED")],
+        [("Under 0.6s", "YELLOW")],
+    ]
+    assert not any(clip["markers"] for track in tracks[1:] for clip in track["children"])
+    assert findings.scans == 1
