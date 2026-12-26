@@ -11,7 +11,7 @@ import msgspec
 
 from . import ops as edit_ops
 from .index import Interval, fraction, kept
-from .ops import CUT_ID, FIELDS, duration, fades, join_target, options, source_name, span_pin, split_range, versioned
+from .ops import CUT_ID, FIELDS, duration, fades, join_targets, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
 from .schema import CutItem, Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
@@ -80,6 +80,16 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     @cached_property
     def shot_by_id(self) -> dict[str, Shot]:
         return {s.id: s for s in reversed(self.shots)}
+
+    @cached_property
+    def transition_joins(self) -> dict[str, tuple[Shot, Shot] | None]:
+        playable: dict[str, tuple[Shot, Shot]] = {}
+        for left, right in pairwise(self.shots):
+            playable.setdefault(f"{left.id}:{right.id}", (left, right))
+        joins: dict[str, tuple[Shot, Shot] | None] = {}
+        for label, pair in join_targets(self.doc):
+            joins[label] = joins[pair] = playable.get(pair)
+        return joins
 
     @cached_property
     def shots_by_source(self) -> dict[str, SourceShots]:
@@ -241,18 +251,17 @@ def transition_bounds(t: CompiledTimeline, op: Op) -> tuple[int, int, int]:
     target, kind = op.args[:2]
     seconds = min(duration(options(op.args).get("dur", "0.4s")), 2 * t.frames / t.fps)
     if kind == "dip":
-        pair = join_target(t.doc, target)
-        for left, right in zip(t.shots, t.shots[1:], strict=False):
-            if f"{left.id}:{right.id}" == pair:
-                half = max(1, round(seconds * t.fps / 2))
-                mid = left.end_frame
-                return max(left.start_frame, mid - half), mid, min(right.end_frame, mid + half)
-    else:
-        for shot in t.shots:
-            if shot.id == target:
-                length = max(1, round(seconds * t.fps))
-                a, b = shot.start_frame, shot.end_frame
-                return (a, a, min(b, a + length)) if kind == "fade-in" else (max(a, b - length), b, b)
+        if target not in t.transition_joins:
+            raise Refused("Expected adjacent cuts for dip", "ve show cuts")
+        if join := t.transition_joins[target]:
+            left, right = join
+            half = max(1, round(seconds * t.fps / 2))
+            mid = left.end_frame
+            return max(left.start_frame, mid - half), mid, min(right.end_frame, mid + half)
+    elif shot := t.shot_by_id.get(target):
+        length = max(1, round(seconds * t.fps))
+        a, b = shot.start_frame, shot.end_frame
+        return (a, a, min(b, a + length)) if kind == "fade-in" else (max(a, b - length), b, b)
     raise ValueError("Unresolved transition")
 
 

@@ -235,3 +235,28 @@ def test_map_counts_cut_starts_once_across_window_boundaries():
     assert [window["cuts"] for window in mapped["windows"]] == [1, 2, 0]
     assert scans <= 1
     assert [window["cuts"] for window in timeline_map(t, limit=1)["windows"]] == [1]
+
+
+def test_transition_bounds_share_one_scan_and_preserve_document_joins():
+    from vedit.v2.core.timeline import transition_bounds
+
+    scans = 0
+
+    class Rows(tuple):
+        def __iter__(self):
+            nonlocal scans
+            scans += 1
+            return super().__iter__()
+
+    doc = project(*(f"keep c0@{i}s c0@{i + 1}s" for i in range(5)))
+    doc = replace(doc, cuts=Rows((doc.cuts[0], replace(doc.cuts[1], source="missing"), *doc.cuts[2:])))
+    t = compile_timeline(doc, {})
+    t = replace(t, shots=Rows(t.shots))
+    scans = 0
+    for target in ("j3", "k3:k4"):
+        assert transition_bounds(t, parse_op(f"transition {target} dip")) == (54, 60, 66)
+    for target in ("j1", "k1:k3", "j5"):
+        with pytest.raises(ValueError):
+            transition_bounds(t, parse_op(f"transition {target} dip"))
+    assert transition_bounds(t, parse_op("transition k5 fade-out")) == (108, 120, 120)
+    assert scans <= 2
