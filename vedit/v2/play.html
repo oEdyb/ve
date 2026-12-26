@@ -729,7 +729,12 @@ function retarget(pane, target) {
   pane.retargeting = true;
   pane.notesToken++;
   pane.frame.classList.remove("live");
-  if (pane === active) selected = null;
+  if (pane === active && selected !== null) {
+    // The old picture and its comments can survive a failed reload.
+    selected = null;
+    drawNotes();
+    drawPins(pane);
+  }
   resetDiff();
   syncUrl();
   pane.load();
@@ -1317,7 +1322,8 @@ function selectNote(id) {
   const previous = selected;
   selected = id;
   toggleRail(true);
-  if (filter !== c.status) {
+  const row = `.row[data-id="${CSS.escape(id)}"]`;
+  if (filter !== c.status || !$("rows").querySelector(row)) {
     setFilter(c.status);
   } else if (previous !== id) {
     // Only the old and new selections change their reply box and timeline marker.
@@ -1329,7 +1335,7 @@ function selectNote(id) {
     }
   }
   seek(noteTime(c));
-  $("rows").querySelector(`.row[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+  $("rows").querySelector(row)?.scrollIntoView({ block: "nearest" });
 }
 
 function toggleRail(force) {
@@ -1401,7 +1407,7 @@ async function saveComment() {
     return;
   }
   if (draft === mine) {
-    filter = "open";
+    if (filter !== "open") setFilter("open");
     toggleRail(true);
   } else toast(`saved ${res.comment.id}`);
   await loadNotes(pane);

@@ -118,25 +118,81 @@ const renders = () => sent("/api/render");
 const answer = async (request, data, ok) => { request.reply(data, ok); await settle(); };
 const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
 
+async function openComments() {
+  await open();
+  const comments = ["c1", "c2", "c3", "c4"].map((id, i) => ({
+    id, status: i === 3 ? "resolved" : "open", frame: i * 30, time_s: i, replies: [], text: id,
+  }));
+  page.B.notes = { comments };
+  const rows = document.getElementById("rows");
+  rows.contains = () => false;
+  rows.querySelector = (selector) => {
+    const row = rows.children.find((r) => selector.includes(`[data-id="${r.dataset.id}"]`));
+    if (row) {
+      row.replaceWith = (next) => { rows.children[rows.children.indexOf(row)] = next; };
+      row.scrollIntoView = () => {};
+    }
+    return row;
+  };
+  const run = (code) => vm.runInContext(code, context);
+  const lane = document.getElementById("l-notes");
+  Object.defineProperty(lane, "innerHTML", {
+    set(html) {
+      lane.children = Array.from(html.matchAll(/class="note ([^"]*)"[^>]*data-note="([^"]+)"/g), ([, classes, id]) => {
+        const marker = new Element("div");
+        marker.dataset.note = id;
+        marker.classList.toggle("sel", classes.split(" ").includes("sel"));
+        return marker;
+      });
+    },
+  });
+  lane.querySelector = (selector) => lane.children.find((m) => selector === `[data-note="${m.dataset.note}"]`) ?? null;
+  run("B.notes.on = snapId(B.S); drawNotes = renderNotes; drawNotes(); selectNote('c1')");
+  const checkSelection = (...expected) => {
+    const rowIds = (predicate) => Array.from(rows.children).filter(predicate).map((r) => r.dataset.id);
+    assert.deepEqual(rowIds((r) => r.className.split(" ").includes("sel")), expected);
+    assert.deepEqual(rowIds((r) => r.children.some((child) => child.tag === "textarea")), expected);
+    assert.deepEqual(lane.children.filter((m) => m.classList.contains("sel")).map((m) => m.dataset.note), expected);
+  };
+  checkSelection("c1");
+  return { rows, comments, run, checkSelection };
+}
+
 const scenarios = {
+  async retarget_clears_comment_selection_even_if_reload_fails() {
+    const { run, checkSelection } = await openComments();
+    page.retarget(page.B, { alt: null, rev: null });
+    await drop(states().at(-1));
+    run("selectNote('c2')");
+    checkSelection("c2");
+    page.retarget(page.B, { alt: null, rev: null });
+    checkSelection();
+  },
+
+  async selecting_open_comment_while_saved_comments_reload() {
+    const { run, checkSelection } = await openComments();
+    run("selectNote('c4'); draft = { pane: B, snap: B.S, frame: 0, x: 0, y: 0 }; $('c-text').value = 'new'");
+    const saving = run("saveComment()");
+    await answer(sent("/api/comments").at(-1), { ok: true, comment: { id: "c5" } });
+    const refresh = sent("/api/comments").at(-1);
+    assert.equal(refresh.method, "GET");
+    assert.equal(ids["f-open"].classList.contains("on"), true);
+    run("selectNote('c2')");
+    checkSelection("c2");
+    await drop(refresh);
+    await saving;
+    checkSelection("c2");
+  },
+
+  async selecting_a_missing_row_restores_the_list() {
+    const { rows, run, checkSelection } = await openComments();
+    rows.children.splice(1, 1);
+    run("selectNote('c2')");
+    checkSelection("c2");
+  },
+
   async comment_jumps_keep_unrelated_rows_and_restore_drafts() {
-    await open();
-    const comments = ["c1", "c2", "c3", "c4"].map((id, i) => ({
-      id, status: i === 3 ? "resolved" : "open", frame: i * 30, time_s: i, replies: [], text: id,
-    }));
-    page.B.notes = { comments };
-    const rows = document.getElementById("rows");
-    rows.contains = () => false;
-    rows.querySelector = (selector) => {
-      const row = rows.children.find((r) => selector.includes(`[data-id="${r.dataset.id}"]`));
-      if (row) {
-        row.replaceWith = (next) => { rows.children[rows.children.indexOf(row)] = next; };
-        row.scrollIntoView = () => {};
-      }
-      return row;
-    };
-    const run = (code) => vm.runInContext(code, context);
-    run("drawNotes = renderNotes; drawNotes(); selectNote('c1')");
+    const { rows, comments, run } = await openComments();
     const untouched = rows.children[2];
     const box = rows.children[0].children.at(-1);
     box.value = "draft";
