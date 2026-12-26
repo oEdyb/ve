@@ -225,7 +225,25 @@ def test_alt_rebase(ve, tmp_path):
     ve("do", "zoom k1 2", *flags, error="CONFLICT")
 
 
-@pytest.mark.parametrize("op", ["remove t1", "audio-fx k2 gain=1"])
+@pytest.mark.parametrize("manual_on", ["main", "sibling"])
+def test_merge_preserves_manual_and_matched_gains(ve, tmp_path, manual_on):
+    ve("do", "version polish")
+    manual = "audio-fx k2 gain=-2 track=microphone dur=0.5s"
+    matched = "audio-fx k2 gain=4 track=microphone layer=match"
+    if manual_on == "main":
+        ve("do", manual)
+    else:
+        ve("do", "version sibling")
+        ve("do", manual, "--alt", "sibling")
+    ve("do", matched, "--alt", "polish")
+    ve("do", "merge polish" if manual_on == "main" else "merge sibling polish")
+    assert [op.args for op in load(tmp_path).tracks.audio_fx] == [
+        ("k2", "gain=-2", "track=microphone", "dur=0.5s"),
+        ("k2", "gain=4", "track=microphone", "layer=match"),
+    ]
+
+
+@pytest.mark.parametrize("op", ["remove t1", "audio-fx k2 gain=1", "audio-fx k2 gain=1 track=microphone layer=match"])
 def test_branch_targets(ve, op):
     ve("do", "version left", "version right", "text k1 hi")
     for alt in ("left", "right"):

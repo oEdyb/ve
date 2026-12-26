@@ -180,6 +180,15 @@ def test_acoustic(ve, voice, room, excited, monkeypatch):
         updated = ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]
         assert updated["repair"] == "audio-fx k2 gain=-7dB track=microphone"
 
+        # The automatic layer cancels the 7 dB source difference. Only the manual dip needs repair.
+        ve("do", "remove afx1", "audio-fx k2 gain=-7dB track=microphone layer=match", "audio-fx k2 gain=-10dB track=microphone")
+        dip = ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]
+        assert dip["voice_step_db"] == pytest.approx(-10, abs=0.2)
+        ve("do", dip["repair"])
+        fixed = ve("show", "joins", "j1", "--analyze")["data"]["joins"][0]["acoustic"]
+        assert fixed["voice_step_db"] == pytest.approx(0, abs=0.2)
+        assert not fixed["repair"]
+
 
 def test_analyzer(project, ve):
     result = ve("run", "analyze", "max_frames=2")["data"]

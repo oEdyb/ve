@@ -12,7 +12,7 @@ from .audio_craft import HOP, FloatArray, envelope, feature_key
 from .cache import Cache
 from .core.audio import RATE, PlannedAudio, planned_audio, source_time_at
 from .core.flow import Words
-from .core.ops import duration, gain_db, options
+from .core.ops import duration, effect_slot, gain_db, options
 from .core.schema import Finding, Refused
 from .core.timeline import CompiledTimeline
 from .store import atomic
@@ -151,14 +151,8 @@ def analyze(
             cache.register(key, "join", path)
         step = record.voice_step_db
         if step is not None and abs(step) >= 5:
-            existing = next(
-                (
-                    gain_db(op)
-                    for op in t.doc.tracks.audio_fx
-                    if op.name == "audio-fx" and op.args[0] == right.id and options(op.args).get("track") == "microphone"
-                ),
-                0.0,
-            )
+            manual = ("audio-fx", right.id, "microphone")
+            existing = next((gain_db(op) for op in t.doc.tracks.audio_fx if effect_slot(op) == manual), 0.0)
             repair = f"audio-fx {right.id} gain={round(existing - step, 1):g}dB track=microphone"
             record = msgspec.structs.replace(record, repair=repair)
             findings[join] = Finding("SOUND_JUMP", "advisory", join, f"Voice level changes by {step:+.1f} dB", repair)

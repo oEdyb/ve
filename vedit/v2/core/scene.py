@@ -37,7 +37,8 @@ def klippt_unsupported(compiled: CompiledTimeline) -> list[str]:
         reasons.append("music or sfx processing requires FFmpeg")
     if any(op.name in ("text", "hook") and options(op.args).get("depth") == "behind" for op, _, _ in t.pins):
         reasons.append("behind text/hook")
-    if any(op.name == "audio-fx" and (op.args[0] not in cuts or options(op.args[2:])) for op, _, _ in t.pins):
+    # The match layer only identifies who set the gain. It still applies to the whole cut.
+    if any(op.name == "audio-fx" and (op.args[0] not in cuts or op.args[2:] not in ((), ("layer=match",))) for op, _, _ in t.pins):
         reasons.append("audio-fx gain")
     layout = _layout(t)
     layouts = [op for op, _, _ in t.pins if op.name == "layout"]

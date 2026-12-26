@@ -303,6 +303,20 @@ def test_dialogue_gain(offset, duration, start, end, seek, worker, tmp_path):
     assert klippt_unsupported(timeline(sources=sources, cuts=(cut,)))
 
 
+def test_clip_gain_combines_manual_and_matched_levels():
+    manual = Op("audio-fx", ("k1", "gain=3"))
+    matched = Op("audio-fx", ("k1", "gain=-9", "layer=match"))
+    t = timeline(tracks=Tracks(audio_fx=(manual, matched)))
+    assert compile_scene(t)["clips"][0]["volume"] == pytest.approx(0.50118723)
+
+
+@pytest.mark.parametrize("extra", [("track=microphone", "layer=match"), ("ramp=1s",), ("to=1s",)])
+def test_clip_gain_rejects_track_and_timing_options(extra):
+    gain = Op("audio-fx", ("k1", "gain=-9", *extra))
+    with pytest.raises(BackendUnavailable, match="audio-fx"):
+        compile_scene(timeline(tracks=Tracks(audio_fx=(gain,))))
+
+
 def test_clip_gain_focus(worker, tmp_path):
     from vedit.v2.core.ops import parse_op
 

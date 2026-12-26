@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from msgspec.structs import replace
 
 from .index import Interval, merge
-from .ops import FIELDS, HELP, effect_slot, options, replay, track, versioned
+from .ops import FIELDS, HELP, effect_slot, options, replay, versioned
 from .review import section_frames
 from .schema import RANGE, AssetItem, Conflict, Op, ProjectDoc, Refused, Tracks, parse_pin, transition
 from .timeline import CompiledTimeline, WordTiming, compile_timeline, resolve
@@ -164,10 +164,13 @@ def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
 
         # Preserve edit order in the first conflict reported to the caller.
         for y, c, d in candidates:
-            if field == "audio_fx" and (x.name != y.name or {track(x), track(y)} == {"microphone", "system"}):
-                continue
-            if x.name == "audio-fx" and x.args[0] == y.args[0]:
-                raise Conflict(f"audio-fx target {x.args[0]} ({x.id}, {y.id})", TRACKS)
+            if field == "audio_fx":
+                x_lane, x_pin, x_track = effect_slot(x)
+                y_lane, y_pin, y_track = effect_slot(y)
+                if x_lane != y_lane or {x_track, y_track} == {"microphone", "system"}:
+                    continue
+                if x.name == "audio-fx" and x_pin == y_pin:
+                    raise Conflict(f"audio-fx target {x_pin} ({x.id}, {y.id})", TRACKS)
             if max(a, c) < min(b, d):
                 raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
 
