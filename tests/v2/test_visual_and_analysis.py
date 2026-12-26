@@ -492,10 +492,10 @@ def test_motion_does_not_cache_a_temporary_symlink_target(tmp_path, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(media, "run", swap)
-        candidates(tmp_path, src, 0, 2, [], None, 0)
-    assert [score for score, _ in candidates(tmp_path, src, 0, 2, [], None, 0)] == [0]
+        candidates(tmp_path, src, 0, 2, None, None, 0)
+    assert [score for score, _ in candidates(tmp_path, src, 0, 2, None, None, 0)] == [0]
     other.replace(first)
-    assert len(candidates(tmp_path, src, 0, 2, [], None, 0)) > 1
+    assert len(candidates(tmp_path, src, 0, 2, None, None, 0)) > 1
 
 
 @requires_motion_cache
@@ -624,3 +624,26 @@ def test_motion_checks_unsorted_speech_once_per_recording(tmp_path, monkeypatch)
         (3.75, "silent_motion"),
     ]
     assert scans <= 1
+
+
+def test_unusable_word_times_still_suppress_audio_analysis(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from vedit.v2.core.ops import WordTiming
+    from vedit.v2.tools.builtin import analyze
+    from vedit.v2.tools.registry import ToolCtx
+
+    src = SourceTrack("c0", "screen", "unused", sha256="abc", width=640, height=360, duration_s=0.5, audio=True)
+    doc = ProjectDoc(sources={"c0": src})
+    services = SimpleNamespace(words=lambda: {"c0": [WordTiming(float("nan"), float("nan"))]})
+    ctx = ToolCtx(tmp_path, False, doc, compile_timeline(doc, {}), services)
+    quiet_track = Mock(return_value=(None, 0.0))
+    monkeypatch.setattr(analyze, "quiet_track", quiet_track)
+    monkeypatch.setattr(analyze, "_scores", lambda *_: np.array([10.0]))
+    result = analyze.run(ctx, {"frames": "false"})
+    events = read_index(Path(result.artifacts["c0"])).events
+    assert [event.kind for event in events] == ["scene", "silent_motion"]
+    quiet_track.assert_not_called()

@@ -130,7 +130,7 @@ def _scores(root: Path, source: str, a: float, b: float) -> npt.NDArray[np.float
 
 
 def candidates(
-    root: Path, src: SourceTrack, a: float, b: float, speech: list[Interval], levels: FloatArray | None, offset: float
+    root: Path, src: SourceTrack, a: float, b: float, speech: list[Interval] | None, levels: FloatArray | None, offset: float
 ) -> list[tuple[float, IndexEvent]]:
     # Cache only adjacent-frame differences for this exact permitted interval.
     # Reclassify them against current words and audio on every run.
@@ -146,7 +146,7 @@ def candidates(
         if levels is not None:
             block = levels[max(0, round((start - offset) * 100)) : max(0, round((end - offset) * 100))]
             quiet = bool(block.size and np.max(block) < -45)
-        if kind == "motion" and (speech or quiet) and not _overlaps(start, end, speech):
+        if kind == "motion" and (quiet if speech is None else not _overlaps(start, end, speech)):
             kind = "silent_motion"
         ranked.append((score, IndexEvent(start, end, kind, roles=("screen",))))
     return ranked
@@ -288,8 +288,9 @@ def run(ctx: ToolCtx, params: dict[str, str]) -> Result:
             ]
         else:
             spoken = words.get(src.id, []) if all("microphone" in r.roles for r in restricted) else []
-            speech = _overlap_index([(w.start_s, w.end_s) for w in spoken])
-            levels, offset = quiet_track(ctx, src) if not (section or restricted or speech) else (None, 0.0)
+            # Only absent words allow an audio fallback. NaN timings cannot overlap any window.
+            speech = _overlap_index([(w.start_s, w.end_s) for w in spoken]) if spoken else None
+            levels, offset = quiet_track(ctx, src) if not (section or restricted or spoken) else (None, 0.0)
             ranked = [item for a, b in allowed for item in candidates(ctx.root, src, a, b, speech, levels, offset)]
             fresh = [e for _, e in sorted(ranked, key=lambda x: -x[0])]
         for e in fresh[:limit]:
