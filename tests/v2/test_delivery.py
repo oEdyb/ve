@@ -266,7 +266,7 @@ def delivery(tmp_path, monkeypatch):
 def test_registration_failure_leaves_no_untracked_delivery(delivery, monkeypatch):
     cache, export, out, _ = delivery
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise sqlite3.OperationalError("disk full")
 
     monkeypatch.setattr(cache, "register", fail)
@@ -311,7 +311,7 @@ def test_delivery_hit_refreshes_age_and_does_not_retry_destination_error(deliver
 def test_registration_failure_preserves_replacement(delivery, monkeypatch):
     cache, export, out, _ = delivery
 
-    def replace_and_fail(key, kind, path):
+    def replace_and_fail(key, kind, path, **kwargs):
         replacement = path.with_suffix(".new")
         replacement.write_bytes(b"other writer")
         replacement.replace(path)
@@ -796,12 +796,12 @@ def test_renamed_cache_stage_is_no_longer_owned(delivery, monkeypatch, fail):
     stage = out.parent / "delivery-stage.mp4"
     register = cache.register
 
-    def reuse_name(key, kind, path):
+    def reuse_name(key, kind, path, **kwargs):
         assert not stage.exists()
         stage.write_bytes(b"other writer")
         if fail:
             raise sqlite3.OperationalError("disk full")
-        register(key, kind, path)
+        register(key, kind, path, **kwargs)
 
     monkeypatch.setattr(cache, "register", reuse_name)
     export()
@@ -816,7 +816,7 @@ def test_cache_rollback_stays_in_open_directory(delivery, monkeypatch):
     other = out.parent / "other"
     other.mkdir()
 
-    def redirect_and_fail(key, kind, path):
+    def redirect_and_fail(key, kind, path, **kwargs):
         path.parent.rename(moved)
         (other / path.name).hardlink_to(moved / path.name)
         path.parent.symlink_to(other, target_is_directory=True)
@@ -917,7 +917,7 @@ def test_registration_rollback_after_root_swap_preserves_replacement(delivery, m
     cache, export, out, _ = delivery
     moved = out.parent / "moved"
 
-    def swap(key, kind, path):
+    def swap(key, kind, path, **kwargs):
         cache.root.rename(moved)
         path.parent.mkdir(parents=True)
         path.hardlink_to(moved / "delivery" / path.name)
@@ -1034,3 +1034,32 @@ def test_retargeted_project_alias_cannot_hide_a_swap_at_sqlite_path(tmp_path, mo
     with pytest.raises(renderer.RedirectedCache):
         renderer.Cache(alias)
     assert (project / ".ve/cache/index.sqlite").stat().st_size == 0
+
+
+@pytest.mark.parametrize("stage", ["delivery", "audio", "reused_audio"])
+def test_export_does_not_register_another_writers_file(video_export, tmp_path, monkeypatch, stage):
+    export, _ = video_export
+    if stage == "reused_audio":
+        export([1, 2])
+    register = renderer.Cache.register
+    replaced = []
+
+    def swap(cache, key, kind, path, *args, **kwargs):
+        if not replaced and kind.startswith(stage.removeprefix("reused_") + ":"):
+            # Eviction can drop a previous registration while this render still has its private link.
+            cache.evict_lru(0)
+            other = path.with_suffix(".new")
+            other.write_bytes(b"other writer")
+            other.replace(path)
+            replaced.append(path)
+        register(cache, key, kind, path, *args, **kwargs)
+
+    monkeypatch.setattr(renderer.Cache, "register", swap)
+    assert export([1, 2])
+    [path] = replaced
+    cache = renderer.Cache(tmp_path)
+    try:
+        cache.evict_lru(0)
+        assert path.read_bytes() == b"other writer"
+    finally:
+        cache.db.close()
