@@ -91,7 +91,7 @@ const html = fs.readFileSync(process.argv[2], "utf8");
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
 // Stub automatic drawing, keeping the real tick for explicit timeline checks.
 const page = vm.runInContext(
-  script.replace("const params =", "const renderTick = tick; drawAll = drawPicker = drawStatus = drawNotes = tick = () => {};\nconst params =") +
+  script.replace("const params =", "const renderTick = tick, renderNotes = drawNotes; drawAll = drawPicker = drawStatus = drawNotes = tick = () => {};\nconst params =") +
     "\n({ get A() { return A; }, get B() { return B; }, retarget, openCompare })",
   context,
 );
@@ -119,6 +119,45 @@ const answer = async (request, data, ok) => { request.reply(data, ok); await set
 const open = async (rev = 1, opts) => { await answer(states()[0], snap(rev, opts)); };
 
 const scenarios = {
+  async comment_jumps_keep_unrelated_rows_and_restore_drafts() {
+    await open();
+    const comments = ["c1", "c2", "c3", "c4"].map((id, i) => ({
+      id, status: i === 3 ? "resolved" : "open", frame: i * 30, time_s: i, replies: [], text: id,
+    }));
+    page.B.notes = { comments };
+    const rows = document.getElementById("rows");
+    rows.contains = () => false;
+    rows.querySelector = (selector) => {
+      const row = rows.children.find((r) => selector.includes(`[data-id="${r.dataset.id}"]`));
+      if (row) {
+        row.replaceWith = (next) => { rows.children[rows.children.indexOf(row)] = next; };
+        row.scrollIntoView = () => {};
+      }
+      return row;
+    };
+    const run = (code) => vm.runInContext(code, context);
+    run("drawNotes = renderNotes; drawNotes(); selectNote('c1')");
+    const untouched = rows.children[2];
+    const box = rows.children[0].children.at(-1);
+    box.value = "draft";
+    box.oninput();
+    run("jump(1)");
+    assert.equal(run("frameAt(B.S, T)"), 30);
+    assert.equal(rows.children[2], untouched);
+    assert.equal(rows.children[0].children.at(-1).tag, "div");
+    assert.equal(rows.children[1].children.at(-1).tag, "textarea");
+    assert.equal(ids["l-notes"].querySelector('[data-note="c2"]').classList.contains("sel"), true);
+    run("jump(-1)");
+    assert.equal(run("frameAt(B.S, T)"), 0);
+    assert.equal(rows.children[0].children.at(-1).value, "draft");
+    assert.equal(ids["l-notes"].querySelector('[data-note="c2"]').classList.contains("sel"), false);
+    run("selectNote('c4'); selectNote('missing')");
+    assert.deepEqual(Array.from(rows.children, (r) => r.dataset.id), ["c4"]);
+    comments[0].text = "updated";
+    run("selectNote('c1')");
+    assert.equal(rows.children[0].children[1].textContent, "updated");
+  },
+
   async transport_only_schedules_while_playing() {
     await open();
     assert.equal(frames.size, 0);

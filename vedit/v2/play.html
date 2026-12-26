@@ -92,7 +92,7 @@ textarea:focus { border-color: var(--cyan); }
 .rail #rail { display: flex; }
 #filters { display: flex; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 #filters button { height: 22px; font: 11px var(--mono); border-radius: 11px; }
-#rows { flex: 1; min-height: 0; overflow-y: auto; }
+#rows { contain: size; flex: 1; min-height: 0; overflow-y: auto; }
 .trunc { padding: 5px 12px; font: 10px var(--mono); color: var(--faint); border-bottom: 1px solid var(--line); }
 .none { padding: 20px 12px; color: var(--faint); text-align: center; }
 .row { position: relative; padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
@@ -1314,11 +1314,22 @@ function selectNote(id) {
   if (!c) return;
   stopShuttle();
   if (playing) stop();
+  const previous = selected;
   selected = id;
   toggleRail(true);
-  setFilter(c.status);
+  if (filter !== c.status) {
+    setFilter(c.status);
+  } else if (previous !== id) {
+    // Only the old and new selections change their reply box and timeline marker.
+    for (const note of active.notes.comments) {
+      if (note.id !== previous && note.id !== id) continue;
+      const key = CSS.escape(note.id);
+      $("rows").querySelector(`.row[data-id="${key}"]`)?.replaceWith(noteRow(note));
+      $("l-notes").querySelector(`[data-note="${key}"]`)?.classList.toggle("sel", note === c);
+    }
+  }
   seek(noteTime(c));
-  $("rows").querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+  $("rows").querySelector(`.row[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
 function toggleRail(force) {
