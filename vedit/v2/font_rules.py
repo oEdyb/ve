@@ -5,6 +5,7 @@ import os
 import re
 from functools import cache, lru_cache
 from pathlib import Path
+from threading import Lock
 
 from vedit import media
 
@@ -103,11 +104,38 @@ def _inventory() -> str | None:
         return None
 
 
-@lru_cache(maxsize=8)
-def _faces(captions: tuple[Op, ...]) -> dict[Op, str]:
-    # Keep one lazy selection per text track. Resolving each shot independently
-    # would churn the per-charset cache on a timeline with 129 different titles.
-    return {}
+class _TrackFaces:
+    """Reuse the same track without rehashing every caption for each chunk."""
+
+    def __init__(self) -> None:
+        self._recent: list[tuple[tuple[Op, ...], dict[Op, str]]] = []
+        self._lock = Lock()
+
+    def __call__(self, captions: tuple[Op, ...]) -> dict[Op, str]:
+        with self._lock:
+            for i, (track, faces) in enumerate(self._recent):
+                if track is captions:
+                    if i:
+                        self._recent.insert(0, self._recent.pop(i))
+                    return faces
+
+            # Reloaded projects can have equal tracks in a fresh tuple.
+            for i, (track, _) in enumerate(self._recent):
+                if track == captions:
+                    _, faces = self._recent.pop(i)
+                    break
+            else:
+                faces = {}
+            self._recent.insert(0, (captions, faces))
+            del self._recent[8:]
+            return faces
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._recent.clear()
+
+
+_faces = _TrackFaces()
 
 
 def caption_stamp(captions: tuple[Op, ...], single: Op | None = None) -> tuple[object, ...]:
