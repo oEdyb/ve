@@ -20,11 +20,15 @@ class Cache:
         self.root = global_dir or project_dir / ".ve/cache"
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
-        self.db.executescript("""
+        try:
+            self.db.executescript("""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
     CREATE TABLE IF NOT EXISTS artifacts(key TEXT PRIMARY KEY,kind,path TEXT UNIQUE,size_bytes,last_used_at,pinned);
     CREATE TABLE IF NOT EXISTS grids(dev,ino,size,mtime_ns,ctime_ns,rate,ticks,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns,rate));
     """)
+        except BaseException:
+            self.db.close()
+            raise
 
     def file_fingerprint(self, path: Path) -> str:
         def identity() -> tuple[int, ...]:
