@@ -361,3 +361,77 @@ def test_chunk_claim_does_not_wait_for_a_pipe_reader(tmp_path):
         os.close(reader)
         cache.db.close()
     assert pipe.is_fifo()
+
+
+@pytest.fixture
+def stripe_cache(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        yield cache
+    finally:
+        cache.db.close()
+
+
+def test_new_chunk_lock_respects_regular_file_permissions(stripe_cache):
+    previous = os.umask(0o022)
+    try:
+        with stripe_cache.claim("00", 0):
+            assert (stripe_cache.root / "locks/00.lock").stat().st_mode & 0o777 == 0o644
+    finally:
+        os.umask(previous)
+
+
+def test_pipe_reader_sees_eof_before_unlocked_encode(stripe_cache):
+    pipe = stripe_cache.root / "locks/00.lock"
+    pipe.parent.mkdir()
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with stripe_cache.claim("00", 0) as claimed:
+            assert claimed
+            assert os.read(reader, 1) == b""
+    finally:
+        os.close(reader)
+
+
+def test_cancel_after_claim_sleep_prevents_acquiring_freed_lock(stripe_cache, monkeypatch):
+    parent = media.Owner()
+    path = stripe_cache.root / "locks/00.lock"
+    path.parent.mkdir()
+    with path.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+
+        def wake(_):
+            parent.cancel()
+            fcntl.flock(held, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(cache_module, "time", SimpleNamespace(monotonic=lambda: 0, sleep=wake))
+        with parent.owns(), pytest.raises(media.ToolStopped), stripe_cache.claim("00", 1):
+            pytest.fail("cancelled claim proceeded after waking")
+
+
+def test_redirected_stripes_never_create_external_lock(stripe_cache, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (stripe_cache.root / "locks").symlink_to(outside)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed
+        assert not list(outside.iterdir())
+
+
+def test_unreadable_stripe_stat_falls_back_unlocked(stripe_cache, monkeypatch):
+    path = stripe_cache.root / "locks/00.lock"
+    path.parent.mkdir()
+    path.touch()
+    stripe = path.stat()
+    stat = os.fstat
+
+    def fail_on_file(fd):
+        found = stat(fd)
+        if os.path.samestat(found, stripe):
+            raise OSError(errno.EIO, "cannot inspect lock")
+        return found
+
+    monkeypatch.setattr(os, "fstat", fail_on_file)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed

@@ -165,6 +165,19 @@ class Cache:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.executemany("UPDATE artifacts SET last_used_at=? WHERE key=?", [(now + i, key) for i, key in enumerate(keys)])
 
+    def _open_stripe(self, name: str, flags: int) -> int:
+        # Pin both directories so a swap between mkdir and open cannot redirect the create.
+        if "/" in name:
+            raise OSError(errno.EINVAL, "Invalid lock name", name)
+        with ExitStack() as dirs:
+            root = self._pinned_root(self.root)
+            dirs.callback(os.close, root)
+            with suppress(FileExistsError):
+                os.mkdir("locks", dir_fd=root)
+            folder = os.open("locks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            dirs.callback(os.close, folder)
+            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, 0o666, dir_fd=folder)
+
     @contextmanager
     def claim(self, key: str, wait: float) -> Generator[bool]:
         """Lock the stripe of an artifact key, so two processes rarely make the same artifact at once.
@@ -175,16 +188,12 @@ class Cache:
         media.check_cancelled("chunk claim")
         with ExitStack() as stack:
             try:
-                folder = self.root / "locks"
-                folder.mkdir(exist_ok=True)
-                # A replaced stripe must not wait for a pipe reader before we can even try flock.
-                path = folder / f"{key[-2:]}.lock"
-                extra = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
-                handle = stack.enter_context(open(path, "a", opener=lambda name, flags: os.open(name, flags | extra)))
+                handle = stack.enter_context(open(f"{key[-2:]}.lock", "a", opener=self._open_stripe))
+                if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise OSError(errno.EINVAL, "Not a regular lock file", handle.name)
             except OSError:
-                yield True
-                return
-            if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+                stack.close()  # In particular, never hold a FIFO writer through the encode.
+                media.check_cancelled("chunk claim")
                 yield True
                 return
             deadline = time.monotonic() + wait
@@ -200,6 +209,8 @@ class Cache:
                 if claimed or time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+                media.check_cancelled("chunk claim")
+            media.check_cancelled("chunk claim")
             yield claimed
 
     def chunk(self, key: str) -> Path:
