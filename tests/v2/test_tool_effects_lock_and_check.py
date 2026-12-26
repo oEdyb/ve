@@ -409,6 +409,23 @@ def test_final_check_refuses_bad_streams_before_scanning(rendered, monkeypatch):
     assert ve("check", "--final", code=4)["error"] == INVALID
 
 
+def test_final_check_rechecks_output_on_probe_failure(rendered, monkeypatch):
+    _, ve = rendered
+    probe = cli.probe
+
+    monkeypatch.setattr(cli, "probe", fail(media.ToolFailed("ffprobe")))
+    assert ve("check", "--final", code=4)["error"] == "Unreadable render"
+
+    def replace_before_probe(path):
+        replacement = path.with_suffix(".partial")
+        replacement.write_bytes(b"partial export")
+        replacement.replace(path)
+        return probe(path)
+
+    monkeypatch.setattr(cli, "probe", replace_before_probe)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
 def test_final_check_rejects_mid_scan_output_replacement(rendered, monkeypatch):
     out, ve = rendered
     real_loudness = media.loudness
