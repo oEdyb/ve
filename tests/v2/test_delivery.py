@@ -889,3 +889,79 @@ def test_cache_gc_continues_past_a_soundtrack_loop(tmp_path):
         assert cache.verify() == ["loop"]
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_preexisting_redirect_cannot_evict_another_project(tmp_path, redirect, explicit):
+    project, other = tmp_path / "project", tmp_path / "other"
+    original = renderer.Cache(other)
+    track = original.soundtrack("old")
+    track.parent.mkdir()
+    track.write_bytes(b"keep")
+    original.register("old", "audio:old", track)
+    original.db.close()
+    link = project / redirect
+    link.parent.mkdir(parents=True)
+    link.symlink_to(other / redirect, target_is_directory=True)
+    with pytest.raises(renderer.Refused, match="cache"):
+        cache = renderer.Cache(project, global_dir=project / ".ve/cache" if explicit else None)
+        try:
+            cache.evict_lru(0)
+        finally:
+            cache.db.close()
+    assert track.read_bytes() == b"keep"
+
+
+def test_registration_rollback_after_root_swap_preserves_replacement(delivery, monkeypatch):
+    cache, export, out, _ = delivery
+    moved = out.parent / "moved"
+
+    def swap(key, kind, path):
+        cache.root.rename(moved)
+        path.parent.mkdir(parents=True)
+        path.hardlink_to(moved / "delivery" / path.name)
+        raise sqlite3.OperationalError("moved")
+
+    monkeypatch.setattr(cache, "register", swap)
+    export()
+    assert out.read_bytes() == (cache.root / "delivery/test.mp4").read_bytes() == b"finished"
+    assert not (moved / "delivery/test.mp4").exists()
+
+
+def test_soundtrack_does_not_replace_a_file_in_a_swapped_root(tmp_path, monkeypatch):
+    cache = renderer.Cache(tmp_path)
+    timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
+    work = tmp_path / "work"
+    work.mkdir()
+    track = cache.soundtrack("test")
+    monkeypatch.setattr(renderer, "_audio_key", lambda *args: "test")
+    monkeypatch.setattr(renderer, "_span", lambda *args, **kwargs: None)
+
+    def encode(args, **kwargs):
+        args[-1].write_bytes(b"fresh")
+        cache.root.rename(tmp_path / "moved")
+        track.parent.mkdir(parents=True)
+        track.write_bytes(b"keep")
+
+    monkeypatch.setattr(media, "run", encode)
+    try:
+        assert renderer._soundtrack(timeline, 0, 1, False, tmp_path, cache, work, b"build").read_bytes() == b"fresh"
+        assert track.read_bytes() == b"keep"
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_explicit_project_cache_cannot_redirect_audio(video_export, tmp_path, monkeypatch, foreign):
+    export, _ = video_export
+    good = export([1, 2])
+    directory = tmp_path / ".ve/cache"
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    [track] = (moved / "audio").glob("*.m4a")
+    track.write_bytes(b"keep")
+    cache = renderer.Cache
+    monkeypatch.setattr(renderer, "Cache", lambda root: cache(tmp_path / "elsewhere" if foreign else root, global_dir=root / ".ve/cache"))
+    assert export([1, 2]) == good
+    assert track.read_bytes() == b"keep"

@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache
+from .cache import Cache, RedirectedCache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -1284,7 +1284,7 @@ def _soundtrack(
     """Return an AAC track inside folder, where gc cannot remove it."""
     tools = tools or _tools()
     # Only reuse project soundtracks when the caller supplied the matching project cache.
-    key = _audio_key(t, start, stop, tools) if cache.root == root / ".ve/cache" else None
+    key = _audio_key(t, start, stop, tools) if cache.is_project_cache(root) else None
     path = cache.soundtrack(key or "")
     # Cache reads and publication are optional. A failed link or a changed entry must still allow a fresh mix.
     with suppress(OSError, sqlite3.Error):
@@ -1692,8 +1692,14 @@ def _chunked(
     if shots is None:
         shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
-    cache = Cache(root)
-    try:
+    with ExitStack() as stack:
+        try:
+            cache = Cache(root)
+        except RedirectedCache:
+            # Exports can run without persistent cache data. Keep all scratch files away from redirected folders.
+            root = Path(stack.enter_context(TemporaryDirectory(dir=out.parent)))
+            cache = Cache(root)
+        stack.callback(cache.db.close)
         with TemporaryDirectory(dir=cache.root) as work:
             folder = Path(work)
             for encoder in _encoders(codec):
@@ -1712,5 +1718,3 @@ def _chunked(
             audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
             _mux(t, out, listing, audio, None if proxy else cache, tools)
             return dict(total=total, rendered=rendered, reused=total - rendered)
-    finally:
-        cache.db.close()
