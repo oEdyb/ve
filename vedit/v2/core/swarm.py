@@ -146,31 +146,35 @@ def collide(left: Iterable[Pin], right: Iterable[Pin]) -> None:
     for pin in right:
         by_field.setdefault(FIELDS[pin[0].name], []).append(pin)
 
-    coverage: dict[str, list[Interval]] = {}
+    coverage: dict[tuple[str, str, str], tuple[list[Pin], list[Interval], set[str]]] = {}
     for x, a, b in left:
         field = FIELDS[x.name]
         candidates = by_field.get(field)
         if not candidates:
             continue
-        # Audio effects can conflict by target alone. For other lanes only the
-        # last merged span starting before b can reach into [a, b).
-        if field != "audio_fx":
-            if field not in coverage:
-                coverage[field] = merge((c, d) for _, c, d in candidates)
-            spans = coverage[field]
-            end = bisect_left(spans, (b,))
-            if not end or spans[end - 1][1] <= a or b <= a:
-                continue
+        lane, target, track = effect_slot(x) if field == "audio_fx" else ("", "", "")
+        key = field, lane, track
+        if key not in coverage:
+            targets: set[str] = set()
+            if field == "audio_fx":
+                compatible: list[Pin] = []
+                for pin in candidates:
+                    other_lane, other_target, other_track = effect_slot(pin[0])
+                    if lane == other_lane and {track, other_track} != {"microphone", "system"}:
+                        compatible.append(pin)
+                        targets.add(other_target)
+                candidates = compatible
+            coverage[key] = candidates, merge((c, d) for _, c, d in candidates), targets
+        candidates, spans, targets = coverage[key]
+        same_target = x.name == "audio-fx" and target in targets
+        end = bisect_left(spans, (b,))
+        if not same_target and (not end or spans[end - 1][1] <= a or b <= a):
+            continue
 
         # Preserve edit order in the first conflict reported to the caller.
         for y, c, d in candidates:
-            if field == "audio_fx":
-                x_lane, x_pin, x_track = effect_slot(x)
-                y_lane, y_pin, y_track = effect_slot(y)
-                if x_lane != y_lane or {x_track, y_track} == {"microphone", "system"}:
-                    continue
-                if x.name == "audio-fx" and x_pin == y_pin:
-                    raise Conflict(f"audio-fx target {x_pin} ({x.id}, {y.id})", TRACKS)
+            if same_target and target == y.args[0]:
+                raise Conflict(f"audio-fx target {target} ({x.id}, {y.id})", TRACKS)
             if max(a, c) < min(b, d):
                 raise Conflict(f"{field}: {x.id} [{a},{b}) overlaps {y.id} [{c},{d})", TRACKS)
 
