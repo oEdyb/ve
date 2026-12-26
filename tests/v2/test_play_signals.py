@@ -576,15 +576,32 @@ def test_cached_curves_survive_a_new_device_number(project, monkeypatch):
 
 
 def test_a_redirected_cache_leaves_the_stage_open_without_curves(project, tmp_path):
-    """The cache refuses a linked .ve/cache. The stage must still open, without curves and without writing there."""
+    """The cache refuses a linked .ve/cache. The stage must still open, without curves, decodes or writes there."""
     stage_state(project)
     elsewhere = tmp_path / "elsewhere"
     shutil.move(project / ".ve/cache", elsewhere)
     (project / ".ve/cache").symlink_to(elsewhere)
     before = sorted(p.name for p in elsewhere.iterdir())
     worker = signals.CurveWorker(project, threading.Event())
-    for state in (stage_state(project), stage_state(project, curves=worker)):
-        assert state["signals"] == dict(bucket_s=state["signals"]["bucket_s"], audio=[], motion=[])
-        assert "signals_pending" not in state
+    state = stage_state(project, curves=worker)
+    assert state["signals"] == dict(bucket_s=state["signals"]["bucket_s"], audio=[], motion=[])
+    assert "signals_pending" not in state
+    with pytest.raises(cache_module.RedirectedCache):  # Without the stage, the refusal stands: no silence passed off as curves.
+        stage_state(project)
     until(lambda: not worker.threads)
     assert sorted(p.name for p in elsewhere.iterdir()) == before
+
+
+@pytest.mark.parametrize("flags", [[], ["--quick"], ["--wait"]])
+def test_show_map_refuses_a_redirected_cache_instead_of_mapping_silence(project, tmp_path, monkeypatch, capsys, flags):
+    elsewhere = tmp_path / "elsewhere"
+    shutil.move(project / ".ve/cache", elsewhere)
+    (project / ".ve/cache").symlink_to(elsewhere)
+    before = sorted(p.name for p in elsewhere.iterdir())
+    decoded = []
+    monkeypatch.setattr(signals, "_decode", lambda *a: decoded.append(a) or [0.0])
+    monkeypatch.setattr("sys.argv", ["ve", "show", "map", *flags])
+    code = main()
+    out = json.loads(capsys.readouterr().out)
+    assert code != 0 and not out["ok"] and "Redirected project cache" in out["error"] and "beats" not in json.dumps(out)
+    assert decoded == [] and sorted(p.name for p in elsewhere.iterdir()) == before

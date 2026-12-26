@@ -211,11 +211,7 @@ def analyze_timeline(
     audio = [0.0] * count
     motion = [0.0] * count
     seen = {"audio": False, "motion": False}
-    try:
-        cache = Cache(root)
-    except RedirectedCache:
-        # The cache refuses a linked folder. Show the stage without curves rather than fail it; renders explain the refusal.
-        return Signals(bucket_s=step, audio=[], motion=[])
+    cache = Cache(root)
     curves: dict[tuple[str, str, int | None], list[float] | None] = {}
 
     def add(shot: Shot, src: SourceTrack, kind: str, out: list[float], left: float, right: float) -> None:
@@ -366,7 +362,12 @@ class CurveWorker:
             missing[kind].update({key: job for key, job in found.items() if time.monotonic() >= self.failed.get(key, -math.inf) + RETRY_S})
             return values
 
-        signals = analyze_timeline(t, self.root, curve=read)
+        try:
+            signals = analyze_timeline(t, self.root, curve=read)
+        except RedirectedCache:
+            # The cache refuses a linked folder. Open the stage without curves rather than fail it: nothing is read,
+            # decoded or written there, and renders and `ve show map` still report the refusal and its fix.
+            return Signals(bucket_s=0.5, audio=[], motion=[]), None
         if not any(missing.values()):
             return signals, None
         self._request(missing["audio"], missing["motion"])
