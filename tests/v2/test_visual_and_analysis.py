@@ -381,6 +381,30 @@ def test_import_respects_degenerate_saved_restrictions(tmp_path, start, end):
     assert read_index(Path(result.artifacts["c0"])).events == (left, right)
 
 
+requires_motion_cache = pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Motion caching needs /proc/self/fd")
+
+
+def test_motion_without_proc_decodes_the_original_path_each_time(project, ve, monkeypatch):
+    is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda path: path != Path("/proc/self/fd") and is_dir(path))
+    decode = media.run
+    inputs = []
+
+    def track(args, **kwargs):
+        if "rawvideo" in args:
+            inputs.append((args[args.index("-i") + 1], kwargs.get("pass_fds", ())))
+        return decode(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", track)
+    source = load(project).sources["c0"].media
+    first = ve("run", "analyze", "frames=false")["data"]["artifacts"]
+    assert read_index(Path(first["c0"])).events
+    assert ve("run", "analyze", "frames=false")["data"]["artifacts"] == first
+    assert inputs == [(source, ()), (source, ())]
+    assert not list(project.glob(".ve/cache/motion-*.json"))
+
+
+@requires_motion_cache
 def test_motion_reuse_requires_the_same_permitted_window(project, ve, monkeypatch):
     decode = media.run
     windows = []
@@ -407,6 +431,7 @@ def test_motion_reuse_requires_the_same_permitted_window(project, ve, monkeypatc
     assert windows == [(0, 10), (0, 2), (3, 7)]
 
 
+@requires_motion_cache
 def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monkeypatch):
     from types import SimpleNamespace
 
@@ -472,6 +497,7 @@ def test_motion_does_not_cache_a_temporary_symlink_target(tmp_path, monkeypatch)
     assert len(candidates(tmp_path, src, 0, 2, [], None, 0)) > 1
 
 
+@requires_motion_cache
 def test_motion_preserves_fractional_scores_and_rejects_bad_payloads(tmp_path, monkeypatch):
     import base64
     import hashlib
