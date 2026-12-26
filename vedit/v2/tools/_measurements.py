@@ -28,6 +28,11 @@ def _build(decoder: tuple[str, tuple[int, ...], str]) -> bytes:
     return media.run([decoder[0], "-version"]).stdout
 
 
+def decoder_identity() -> bytes:
+    decoder = _decoder()
+    return msgspec.json.encode((decoder, np.__version__, _build(decoder)))
+
+
 def _recording(path: Path) -> tuple[int, ...] | None:
     # A playlist can be named .wav. Trust only local WAVE and ISO media
     # with a leading file-type box (FFmpeg disables external drefs).

@@ -141,6 +141,11 @@ def vram_mb(decoders: int, encoders: int) -> int:
     return 300 + 450 * decoders + 350 * encoders
 
 
+def check_cancelled(tool: str = "GPU allocation") -> None:
+    if any(owner.cancelled for owner in _OWNERS.get()):
+        raise ToolStopped(f"{tool} cancelled")
+
+
 def run(
     args: Sequence[str | Path],
     *,
