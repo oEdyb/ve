@@ -66,6 +66,7 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
     shots: tuple[Shot, ...]
     findings: tuple[Finding, ...]
     pins: tuple[tuple[Op, int, int], ...]
+    voice_only: bool = False
 
     @property
     def frames(self) -> int:
@@ -580,9 +581,11 @@ def audio_sources(t: CompiledTimeline, shot: Shot) -> list[SourceTrack]:
         if cam and cam.audio and not any(s.role != "system" for s in separate):
             separate.append(msgspec.structs.replace(cam, role="microphone"))
         screen = tracks[0]
-        if cam and screen.role == "screen" and screen.audio and not any(s.role == "system" for s in separate):
+        if (cam or separate) and screen.role == "screen" and screen.audio and not any(s.role == "system" for s in separate):
             separate.append(msgspec.structs.replace(screen, role="system"))
-    return separate or [s for s in tracks if s.audio][:1]
+    selected = separate or [s for s in tracks if s.audio][:1]
+    # Filter after routing so omitting a stem never reactivates an embedded fallback.
+    return [s for s in selected if s.role != "system"] if t.voice_only else selected
 
 
 def span_fingerprint(t: CompiledTimeline, lo: int, hi: int) -> str:

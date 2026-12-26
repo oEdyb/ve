@@ -45,7 +45,7 @@ def voice(ctx: ToolCtx) -> float | None:
     voice_only = replace(
         t,
         pins=tuple(p for p in t.pins if p[0].name == "audio-fx"),
-        doc=replace(t.doc, sources={k: replace(src, audio=False) if src.role == "system" else src for k, src in t.doc.sources.items()}),
+        voice_only=True,
     )
     with TemporaryDirectory() as folder:
         try:

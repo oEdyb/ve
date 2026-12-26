@@ -707,9 +707,10 @@ def test_duck_noop_is_per_target(tmp_path):
 
 
 @pytest.mark.parametrize(("extra", "audible"), [
-    ([], {400, 1000}),
-    (["system=other.wav"], {400, 700}),
-    (["dialogue=other.wav"], {700, 1000}),
+    (["camera=cam.mp4"], {400, 1000}),
+    (["camera=cam.mp4", "system=other.wav"], {400, 700}),
+    (["camera=cam.mp4", "dialogue=other.wav"], {700, 1000}),
+    (["camera=cam.mp4", "mic=other.wav"], {700, 1000}),
     (["mic=other.wav"], {700, 1000}),
 ])
 def test_raw_pair_sound(tmp_path, monkeypatch, capsys, extra, audible):
@@ -717,7 +718,7 @@ def test_raw_pair_sound(tmp_path, monkeypatch, capsys, extra, audible):
     for name, hz in (("screen.mp4", 1000), ("cam.mp4", 400), ("other.wav", 700)):
         video = ["-f", "lavfi", "-i", "color=s=128x72:d=2:r=30"] if name.endswith(".mp4") else []
         media.run(["ffmpeg", "-v", "error", *video, "-f", "lavfi", "-i", f"sine=f={hz}:d=2:r=48000", name])
-    monkeypatch.setattr(sys, "argv", ["ve", "init", "screen=screen.mp4", "camera=cam.mp4", *extra, "--preset", "split"])
+    monkeypatch.setattr(sys, "argv", ["ve", "init", "screen=screen.mp4", *extra, "--preset", "split"])
     assert main() == 0, capsys.readouterr()
     sound = pcm(load(tmp_path), tmp_path)
     for hz in (400, 700, 1000):

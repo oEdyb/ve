@@ -366,3 +366,16 @@ def test_tighten_closes_cache(tmp_path, monkeypatch, case):
     assert len(connections) == 1
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         connections[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize("extra", [[], ["system=screen.mp4"], ["mic=cam.mp4"]])
+def test_music_bed_measures_quiet_webcam_without_loud_screen(ve, extra):
+    for name, gain in (("screen.mp4", 1), ("cam.mp4", 0.1)):
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=128x72:d=5:r=30",
+                   "-f", "lavfi", "-i", "sine=f=440:d=5:r=48000", "-af", f"volume={gain}", name])
+    ve("init", "screen=screen.mp4", "camera=cam.mp4", *extra, "--preset", "split")
+    result = ve("run", "music-bed", "from=k1", "to=k1", "file=screen.mp4", "--dry")
+    # Same tone at one tenth of the amplitude is 20 dB quieter. Music goes another 26 LU below it.
+    assert result["voice_measured"]
+    assert result["voice_lufs"] == pytest.approx(result["song_lufs"] - 20, abs=0.5)
+    assert result["gain_db"] == pytest.approx(-46, abs=0.5)
