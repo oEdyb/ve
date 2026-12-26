@@ -1,6 +1,7 @@
 """Reusing a completed mux must give the same bytes as a fresh export."""
 
 import os
+import signal
 import sqlite3
 
 import pytest
@@ -239,7 +240,7 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
         if warm:
             export()
         out.write_bytes(b"previous")
-        digest = media.sha256
+        digest = renderer._delivery_digest
 
         def change_after_read(path):
             result = digest(path)
@@ -252,7 +253,7 @@ def test_delivery_rejects_rewrites_but_allows_gc(tmp_path, monkeypatch, warm, ch
                     shared.write_bytes(b"two")
             return result
 
-        monkeypatch.setattr(media, "sha256", change_after_read)
+        monkeypatch.setattr(renderer, "_delivery_digest", change_after_read)
         if change in ("gc", "link"):
             export()
             assert out.read_bytes() == b"one"
@@ -311,7 +312,7 @@ def test_retry_fits_one_private_copy_per_repeated_shot(tmp_path, monkeypatch, li
         cache.db.close()
 
 
-@pytest.mark.parametrize("replacement", [b"one", b"bad"])
+@pytest.mark.parametrize("replacement", [b"one", b"bad", "fifo", "symlink"])
 def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, replacement):
     timeline = compile_timeline(ProjectDoc(canvas=Canvas(160, 90)), {})
     listing, audio, out = (tmp_path / name for name in ("list.txt", "audio.m4a", "out.mp4"))
@@ -329,7 +330,12 @@ def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, 
         result = copy(src, dst)
         if src == first:
             revised = tmp_path / "revised.mp4"
-            revised.write_bytes(replacement)
+            if replacement == "fifo":
+                os.mkfifo(revised)
+            elif replacement == "symlink":
+                revised.symlink_to(first)
+            else:
+                revised.write_bytes(replacement)
             revised.replace(again)
         return result
 
@@ -341,14 +347,35 @@ def test_retry_rechecks_repeat_replaced_after_first_copy(tmp_path, monkeypatch, 
     monkeypatch.setattr(renderer.shutil, "copyfile", replace_repeat)
     monkeypatch.setattr(renderer, "_join", join)
     cache = renderer.Cache(tmp_path)
+
+    def timeout(*_):
+        pytest.fail("Retry blocked opening a replacement pipe")
+
+    if replacement == "fifo":
+        previous = signal.signal(signal.SIGALRM, timeout)
     try:
-        if replacement == b"bad":
+        if replacement == "fifo":
+            signal.alarm(2)
+        if replacement != b"one":
             with pytest.raises(renderer.Refused, match="changed"):
                 renderer._mux(timeline, out, listing, audio, cache, b"build")
             assert out.read_bytes() == b"previous"
         else:
             renderer._mux(timeline, out, listing, audio, cache, b"build")
             assert out.read_bytes() == b"oneone"
-        assert not again.samefile(first)
+        assert again.is_symlink() or not again.samefile(first)
     finally:
+        if replacement == "fifo":
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
         cache.db.close()
+
+
+def test_delivery_wont_hash_a_redirected_clip(tmp_path):
+    listing = tmp_path / "list.txt"
+    listing.write_text("file clip.mp4\nduration 0.500000\n")
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"audio")
+    (tmp_path / "clip.mp4").symlink_to(audio)
+    with pytest.raises(renderer.Refused, match="changed"):
+        renderer._delivery_inputs(listing, audio)

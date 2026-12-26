@@ -16,7 +16,7 @@ from functools import lru_cache, partial
 from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
-from stat import S_ISLNK
+from stat import S_ISLNK, S_ISREG
 from statistics import median
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from tempfile import TemporaryDirectory
@@ -1265,6 +1265,22 @@ DeliveryIdentity = tuple[tuple[int, ...], str]  # File stamp and content digest.
 DeliveryInputs = dict[Path, DeliveryIdentity]
 
 
+def _delivery_digest(path: Path) -> str:
+    # A replacement may be a pipe or symlink. Check and hash the same open file without waiting for a writer.
+    def open_input(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+    try:
+        with open(path, "rb", opener=open_input) as stream:
+            if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise Refused("A mux input changed while rendering", "Render again")
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        if exc.errno == ELOOP:
+            raise Refused("A mux input changed while rendering", "Render again") from exc
+        raise
+
+
 def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], DeliveryInputs]:
     listing_stamp = play_cache.file_stamp(listing)
     manifest = listing.read_bytes()
@@ -1273,7 +1289,7 @@ def _delivery_inputs(listing: Path, audio: Path) -> tuple[bytes, list[Path], Del
     # The list holds order and rounded durations. Hash the actual linked inputs, even when a chunk was rebuilt under the same key.
     inputs: DeliveryInputs = {listing: (listing_stamp, hashlib.sha256(manifest).hexdigest())}
     for path, stamp in stamps.items():
-        inputs[path] = stamp, media.sha256(path)
+        inputs[path] = stamp, _delivery_digest(path)
     return manifest, chunks, inputs
 
 
@@ -1303,7 +1319,7 @@ def _delivery_stable(inputs: DeliveryInputs) -> bool:
     for path, (stamp, digest) in inputs.items():
         if play_cache.file_stamp(path) != stamp:
             stable = False
-            if media.sha256(path) != digest:
+            if _delivery_digest(path) != digest:
                 raise Refused("A mux input changed while rendering", "Render again")
     return stable
 
