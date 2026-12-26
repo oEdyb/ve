@@ -191,3 +191,26 @@ def test_hashless_assets_on_other_devices_keep_their_own_pieces(tmp_path, stats,
         )
 
     assert _key(doc("a.png")) != _key(doc("b.png"))
+
+
+def test_sources_sharing_a_digest_on_other_devices_keep_their_own_pieces(tmp_path, stats):
+    # Normalized proxies inherit the original's digest. Their own files still differ.
+    a, b = _doc(tmp_path, "a.mkv", sha="same"), _doc(tmp_path, "b.mkv", sha="same")
+    stats.twin(tmp_path / "b.mkv", tmp_path / "a.mkv")
+    assert _key(a) != _key(b)
+
+
+def test_hashless_plates_ignore_digests_of_unused_aliases(tmp_path, stats):
+    for name in ("a.png", "b.png", "plate.png"):
+        (tmp_path / name).write_bytes(name.encode())
+    stats.twin(tmp_path / "b.png", tmp_path / "a.png")
+
+    def doc(name: str) -> ProjectDoc:
+        path = str(tmp_path / name)
+        return replace(
+            _doc(tmp_path),
+            assets={"p": AssetItem(path, "png", ""), "alias": AssetItem(path, "png", "stale")},
+            tracks=Tracks(overlays=(parse_op("place k1 p"),)),
+        )
+
+    assert _key(doc("a.png")) != _key(doc("b.png"))

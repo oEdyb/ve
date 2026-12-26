@@ -33,7 +33,7 @@ from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
 from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
-from .cache import Cache, persistent_stamp, saved_identity
+from .cache import Cache, saved_identity
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
@@ -962,17 +962,15 @@ def _input_stamp(path: Path) -> tuple[int, ...] | None:
 
 
 def _identity(src: SourceTrack) -> tuple[object, ...]:
-    return src.sha256, _saved_file(play_cache.opened_media(src.media), src.sha256), src.offset_s, src.duration_s, src.width, src.height
+    return src.sha256, _saved_file(src.media), src.offset_s, src.duration_s, src.width, src.height
 
 
-def _saved_file(path: Path, digest: str) -> tuple[object, ...]:
-    """A file's part of a saved key. Omit st_dev, which a reboot can renumber, and name the file by path without a digest."""
-    return persistent_stamp(path) if digest else saved_identity(path)
+def _saved_file(name: str) -> tuple[object, ...]:
+    """The opened file's part of a saved key: its resolved path and stamp, without st_dev, which a reboot can renumber.
 
-
-def _asset_file(t: CompiledTimeline, path: str) -> tuple[object, ...]:
-    digest = next((a.sha256 for a in t.doc.assets.values() if a.path == path and a.sha256), "")
-    return digest, _saved_file(play_cache.opened_media(path), digest)
+    A recorded digest cannot stand in for the path. Normalized proxies inherit the original's digest.
+    """
+    return saved_identity(play_cache.opened_media(name))
 
 
 PIECE_S = 30
@@ -1139,10 +1137,10 @@ def _chunk_key(
             raw = t.doc.assets[name].path if name in t.doc.assets else name
             if media.literal_protocol_path(raw):
                 stamps.append("literal")  # Older chunks could contain the URL target instead.
-            stamps.append(_asset_file(t, raw))
+            stamps.append(_saved_file(raw))
         if opts.get("depth") == "behind":
             matte, origin = matte_for(t, opts.get("matte", ""), lo, hi)
-            stamps.append((_asset_file(t, matte), origin - start))
+            stamps.append((_saved_file(matte), origin - start))
         args = tuple(a for a in op.args[1:] if not a.startswith(("to=", "dur=")))
         ops.append((op.name, args, lo - start, hi - start, stamps))
     camera = None
