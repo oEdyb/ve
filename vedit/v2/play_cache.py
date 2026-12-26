@@ -23,7 +23,7 @@ from .core.scene import prefers_native
 from .core.schema import ProjectDoc
 from .font_rules import caption_stamp
 
-CACHE_VERSION = 8
+CACHE_VERSION = 9  # Music ducking changes the audio of previously cached previews.
 KEY = re.compile("[0-9a-f]{12}")
 
 

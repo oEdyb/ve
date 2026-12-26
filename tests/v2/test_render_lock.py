@@ -501,3 +501,22 @@ def test_final_rechecks_receipt_after_scan(ve, project, monkeypatch):
 
     monkeypatch.setattr(cli, "_measure_render", change_receipt)
     assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
+def test_final_reports_changed_and_missing_files_separately(ve, project):
+    ve(*RENDER)
+    path = project / "render.mp4"
+    path.write_bytes(path.read_bytes())
+    assert ve("check", "--final", code=4)["reason"] == "Render file changed or was replaced"
+    path.unlink()
+    assert ve("check", "--final", code=4)["reason"] == "Render file missing or unreadable"
+
+
+def test_render_points_to_matching_verification(ve, project):
+    import shlex
+
+    ve("do", "version demo")
+    result = ve(*RENDER, "--alt", "demo")
+    command = shlex.split(result["next"])
+    assert command[0] == "ve" and command[-4:] == ["check", "--final", "--alt", "demo"]
+    assert ve(*command[1:])["data"]["render_verified"]

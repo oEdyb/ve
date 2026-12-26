@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Callable
 from fractions import Fraction
 from functools import cache
+from itertools import islice
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
 from typing import cast
@@ -27,7 +28,7 @@ from .cache import Cache, file_stamp, saved_stamp
 from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
-from .core.ops import apply_batch, apply_ops, parse_op, versioned
+from .core.ops import BRANCH_FIX, apply_batch, apply_ops, parse_op, versioned
 from .core.otio import to_otio
 from .core.review import digest, review_section, visible_indexes
 from .core.schema import BackendUnavailable, Finding, ProjectDoc, Refused, VersionPatch, transition
@@ -64,7 +65,7 @@ def success(
             key=lambda f: 0 if f.code in ("MUTED_SPEECH", "BROKEN_THOUGHT", "BEAT_LOST", "PAYOFF_WITHOUT_SETUP") else 1,
         )[:5],
         findings_total=len(t.findings) + len(missing) + len(extra),
-        next="ve show findings" if t.findings or missing else (next_step or "ve show status"),
+        next=next_step or ("ve show findings" if t.findings or missing else "ve show status"),
     )
 
 
@@ -72,18 +73,26 @@ def initialize(args: Namespace) -> dict[str, object]:
     root: Path = args.project.resolve()
     if (root / "ve.json").exists():
         raise Refused("Already initialized", "ve show status")
-    paths: list[Path] = args.sources
-    path = paths[0]
+    paths: list[str] = args.sources
+    path = Path(paths[0])
     if path.is_dir():
+        if not (path / "handoff.json").is_file():
+            raise Refused(f"No handoff.json in {path}", "Pass media files or a folder containing handoff.json")
         path = path / "handoff.json"
-    script = args.script.read_text().splitlines() if args.script else None
-    if path.name == "handoff.json":
+    try:
+        script = read_project_bytes(args.script).decode().splitlines() if args.script else None
+    except (OSError, UnicodeError) as exc:
+        raise Refused(f"Cannot read script: {args.script}", "Pass a readable UTF-8 text file with --script") from exc
+    if path.name == "handoff.json" and path.is_file():
         if len(paths) != 1:
             raise Refused("Expected one handoff", "ve init handoff.json")
         doc = ingest_handoff(path, root, args.preset, args.clean, script)
     else:
         doc = ingest_media(paths, root, args.preset, script)
-    return success(doc, dict(project=str(root)))
+    data = dict(project=str(root), cuts=len(doc.cuts), sources={k: s.role for k, s in islice(doc.sources.items(), 20)})
+    if len(doc.sources) > 20:
+        data.update(sources_total=len(doc.sources), truncated=True)
+    return success(doc, data, next_step="ve show schema")
 
 
 def edit(root: Path, doc: ProjectDoc, args: Namespace) -> dict[str, object]:
@@ -167,7 +176,7 @@ def write(
         if args.scope:
             raise Refused("Out of scope: branch operation", "ve do --help")
         if alt or len(ops) != 1:
-            raise Refused("Use a standalone branch operation on main", "ve do --help")
+            raise Refused("Use a standalone branch operation on main", BRANCH_FIX)
         updated, changes = integrate(doc, ops[0], read_words(doc))
     else:
         flow_edit = any(o.name in ("keep", "skip", "edge", "drop", "move", "pace", "air", "mute", "audio-fx", "remove") for o in ops)
@@ -260,24 +269,24 @@ def find_tool(root: Path, name: str, trust: bool, issues: list[Finding] | None =
     return tool
 
 
-def tool_help(argv: list[str]) -> str | None:
-    """Help for `ve run NAME --help`, or None for every other command. argparse stops at --help, before it returns NAME."""
+def help_context(argv: list[str]) -> tuple[Path, str | None]:
+    """Recover project and tool name when argparse stops at --help."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     parser.add_argument("-C", "--project", type=Path, default=Path.cwd())
     # The rest are known only so that the tool name is found wherever it stands.
     for flag in ("--trust-project-tools", "--dry", "--merge"):
         parser.add_argument(flag, action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
-    for flags in (("-m", "--msg"), ("--by",), ("--scope",), ("--rev",)):
+    for flags in (("-m", "--msg"), ("--by",), ("--scope",), ("--rev",), ("--alt",)):
         parser.add_argument(*flags)
     parser.add_argument("words", nargs="*")
     try:
         args, _ = parser.parse_known_intermixed_args(argv)
     except argparse.ArgumentError:
-        return None
-    if len(args.words) < 2 or args.words[0] != "run":
-        return None
+        return Path.cwd(), None
     root: Path = args.project.resolve()
+    if len(args.words) < 2 or args.words[0] != "run":
+        return root, None
     # Plugins may print while they load. Stdout carries only the JSON response.
     with contextlib.redirect_stdout(sys.stderr):
         tool = find_tool(root, args.words[1], args.trust_project_tools)
@@ -291,8 +300,8 @@ def tool_help(argv: list[str]) -> str | None:
             lines.append(f"  {key + '=VALUE':<{width}}  {spec.help}{' (required)' if spec.required else ''}")
     else:
         lines.append("parameters: none")
-    lines += ["", "Options shared by all tools, such as --dry and --scope: ve run --help", ""]
-    return "\n".join(lines)
+    lines += ["", "Options shared by all tools, such as --dry, --alt and --scope: ve run --help", ""]
+    return root, "\n".join(lines)
 
 
 def _project_flag(root: Path, args: Namespace) -> list[str]:
@@ -336,13 +345,15 @@ def check_effects(tool: ToolSpec, result: Result) -> None:
 
 def _preserve_run_flags(fix: str, tool_name: str, args: Namespace, root: Path) -> str:
     prefix = f"ve run {tool_name} "
-    if not fix.startswith(prefix):
+    if not fix.startswith((prefix, "ve do ")):
         return fix
     try:
         tokens = shlex.split(fix)
     except ValueError:
         return fix
     extra: list[str] = []
+    if args.alt and "--alt" not in tokens:
+        extra += ["--alt", args.alt]
     if args.dry and "--dry" not in tokens:
         extra.append("--dry")
     if args.by and "--by" not in tokens:
@@ -354,7 +365,7 @@ def _preserve_run_flags(fix: str, tool_name: str, args: Namespace, root: Path) -
     if args.scope and "--scope" not in tokens:
         for scope in args.scope:
             extra += ["--scope", scope]
-    if args.trust_project_tools and "--trust-project-tools" not in tokens:
+    if tokens[1] == "run" and args.trust_project_tools and "--trust-project-tools" not in tokens:
         extra.append("--trust-project-tools")
     head_flags = _project_flag(root, args) if "-C" not in tokens and "--project" not in tokens else []
     return shlex.join(["ve", *head_flags, *tokens[1:], *extra])
@@ -408,18 +419,19 @@ def _run_tool(
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
-    words = cache(lambda: read_words(doc))
-    compiled = compile_timeline(doc, words())
+    current = versioned(doc, args.alt)
+    words = cache(lambda: read_words(current))
+    compiled = compile_timeline(current, words())
     services = ToolServices(
         words,
-        cache(lambda: visible_indexes(compiled, read_indexes(doc))),
+        cache(lambda: visible_indexes(compiled, read_indexes(current))),
         cache(lambda: planned_audio(compiled)),
         cache(lambda: analyze_joins(compiled, words())),
-        cache(lambda: doc.sections),
-        cache(lambda: doc.beats),
+        cache(lambda: current.sections),
+        cache(lambda: current.beats),
         cache(cache_dir),
     )
-    result = tool.run(ToolCtx(root, args.dry, doc, compiled, services), params)
+    result = tool.run(ToolCtx(root, args.dry, current, compiled, services), params)
     if not isinstance(result, Result):
         return preview(doc, doc, dict(result=result, created=[]), args, tuple(issues), compiled=compiled)
     check_effects(tool, result)
@@ -558,6 +570,12 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
     return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
 
 
+class StaleRender(HardCheck):
+    def __init__(self, reason: str, alt: str | None):
+        super().__init__("Stale or missing render", "ve render --final" + (f" --alt {shlex.quote(alt)}" if alt else ""))
+        self.reason = reason
+
+
 def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimeline) -> tuple[Path, tuple[int, ...]]:
     try:
         # Both reads hold the locks and must reject replacement pipes without blocking.
@@ -566,20 +584,24 @@ def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimelin
         if not isinstance(name, str) or not name:
             raise ValueError
         path = Path(name)
+    except (OSError, ValueError) as exc:
+        raise StaleRender("Invalid render receipt", alt) from exc
+    try:
         stamp = file_stamp(path)
     except (OSError, ValueError) as exc:
-        raise HardCheck("Stale or missing render", "ve render --final") from exc
+        raise StaleRender("Render file missing or unreadable", alt) from exc
     if record.get("proxy"):
         raise HardCheck("Proxy render cannot pass final check", "ve render --final")
+    if record.get("rev") != rev or record.get("alt") != alt:
+        raise StaleRender("Render belongs to a different revision or version", alt)
     if (
-        record.get("rev") != rev
-        or record.get("alt") != alt
-        or not path.is_file()
+        not path.is_file()
         or (record.get("size"), record.get("mtime_ns")) != stamp[:2]
         or ("output" in record and record["output"] != list(saved_stamp(stamp)))
-        or not _inputs_unchanged(record, t)
     ):
-        raise HardCheck("Stale or missing render", "ve render --final")
+        raise StaleRender("Render file changed or was replaced", alt)
+    if not _inputs_unchanged(record, t):
+        raise StaleRender("Source media changed or is missing", alt)
     return path, stamp
 
 
@@ -711,16 +733,22 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                 streams = probe(path).streams
             except (OSError, media.ToolFailed) as exc:
                 raise HardCheck("Unreadable render", "ve render --final") from exc
-            stale = HardCheck("Stale or missing render", "ve render --final")
+
+            def check_again() -> None:
+                try:
+                    if _checked_output(receipt, doc.rev, args.alt, t) == (path, stamp):
+                        return
+                except StaleRender:
+                    pass
+                raise HardCheck("Stale or missing render", "ve render --final")
+
             try:
                 lufs, peak = _measure_render(path, streams, t)
-            except (HardCheck, media.ToolFailed, OSError, TimeoutExpired) as exc:
-                # A scan of a file replaced under it can fail too. Name the replacement, not the scan.
-                if _checked_output(receipt, doc.rev, args.alt, t) != (path, stamp):
-                    raise stale from exc
+            except (HardCheck, media.ToolFailed, OSError, TimeoutExpired):
+                # A replacement during the scan takes precedence over a scan error.
+                check_again()
                 raise
-            if _checked_output(receipt, doc.rev, args.alt, t) != (path, stamp):
-                raise stale
+            check_again()
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
             data.update(render_verified=True, frames=t.frames, lufs=lufs, peak_dbfs=peak)
@@ -800,7 +828,12 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                     inputs=inputs,
                 ),
             )
-    return success(doc, result, args.alt, compiled=t)
+    step = None
+    if verb == "render" and not args.proxy:
+        project = ["-C", str(root)] if root != args._caller_cwd else []
+        version = ["--alt", args.alt] if args.alt else []
+        step = shlex.join(["ve", *project, "check", "--final", *version])
+    return success(doc, result, args.alt, compiled=t, next_step=step)
 
 
 def _terminate(signum: int, _frame: object) -> None:
@@ -828,10 +861,18 @@ def _main() -> int:
     try:
         try:
             args = parse()
-        except Help:
-            if (text := tool_help(sys.argv[1:])) is None:
-                raise
-            raise Help(text) from None
+        except Help as e:
+            root, text = help_context(sys.argv[1:])
+            rev, state, step = 0, "empty", "ve init --help"
+            if (root / "ve.json").exists():
+                try:
+                    head = head_header(root)
+                    rev, state, step = head.rev, head.state, "ve show schema"
+                except (OSError, Refused):
+                    state, step = "unknown", "ve show status"
+            return_help = dict(ok=True, rev=rev, state=state, data=dict(help=text or str(e)), findings=[], findings_total=0, next=step)
+            print(msgspec.json.encode(return_help).decode())
+            return 0
         if args.verb == "play":
             from .play import serve
 
@@ -840,10 +881,6 @@ def _main() -> int:
         with contextlib.redirect_stdout(sys.stderr):
             result = dispatch(args)
         payload = msgspec.json.encode(result)
-    except Help as e:
-        payload = msgspec.json.encode(
-            dict(ok=True, rev=0, state="empty", data=dict(help=str(e)), findings=[], findings_total=0, next="ve init --help")
-        )
     except Refused as e:
         code = 4 if isinstance(e, HardCheck) else 3 if isinstance(e, BackendUnavailable) else 2
         payload = msgspec.json.encode(
@@ -852,6 +889,7 @@ def _main() -> int:
                 code="CONFLICT" if isinstance(e, Conflict) else {2: "REFUSED", 3: "MISSING_MEDIA_OR_BACKEND", 4: "HARD_CHECK"}[code],
                 error=str(e),
                 fix=e.fix,
+                **({"reason": e.reason} if isinstance(e, StaleRender) else {}),
             )
         )
     except Exception as e:

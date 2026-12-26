@@ -20,6 +20,8 @@ from vedit.v2.tools.registry import Result, ToolSpec
 @pytest.fixture
 def ve(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    # init validates the input file before the mocked probe supplies offline metadata.
+    (tmp_path / "a").touch()
     monkeypatch.setattr(ingest, "track", lambda *a, **kw: SourceTrack("c0", "screen", "offline.mp4", duration_s=6))
 
     def invoke(*args, error=False):

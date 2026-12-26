@@ -32,10 +32,10 @@ from vedit import gpu, media
 from vedit.v2.core.schema import BackendUnavailable, HardCheck
 
 from . import klippt, play_cache
-from .audio_craft import FF, HOP, PCM, duck_gain, splice
+from .audio_craft import FF, HOP, PCM, Effect, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
-from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
+from .core.ops import duck_buses, duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, segment_pin_indices, transition_bounds
@@ -635,7 +635,7 @@ def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: f
 
 def _audio_master(
     t: CompiledTimeline, start: float, stop: float, filters: list[str], add: AddInput, folder: Path, cache: Cache | None, pcm: _PcmInputs
-) -> tuple[int, _Windows | None]:
+) -> tuple[int, _Windows | None, str | None]:
     c = t.doc.canvas
 
     def sample(f: float) -> int:
@@ -647,32 +647,52 @@ def _audio_master(
     effects = [(op, sample(a), sample(b)) for op, a, b in t.pins if op.name == "duck"]
     max_release = max((duration(options(op.args).get("release", "350ms")) for op, _, _ in effects), default=0.0)
     preroll = round(min(first / RATE, max(1.0, 3 * max_release)) * RATE)
-    ducks = [x for x in effects if x[1] < last and x[2] > first - preroll]
     system = [s for s in spans if s.span.src.role == "system"]
     voices = [s for s in spans if s.span.src.role != "system"]
-    if not ducks or not system or not voices:
-        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio", pcm)
-
     begin = (first - preroll) // HOP * HOP
     finish = min(sample(t.frames), ((last + HOP - 1) // HOP) * HOP)
+    has_music = any(op.name == "music" and lo < stop and hi > start for op, lo, hi in t.pins)
+    sys_ducks: list[Effect] = []
+    music_ducks: list[Effect] = []
+    for effect in effects:
+        op, lo, hi = effect
+        if lo >= finish or hi <= begin:
+            continue
+        duck_system, duck_music = duck_buses(op, bool(system), has_music)
+        if duck_system:
+            sys_ducks.append(effect)
+        if duck_music:
+            music_ducks.append(effect)
+    if not voices or not any(a < last and b > first - preroll for _, a, b in sys_ducks + music_ducks):
+        return samples, _bus(spans, first, last, filters, add, folder, cache, "audio", pcm), None
+
     # The duck reads the whole voice, so it is written to a file, as one graph did.
     voice = folder / "voice.pcm"
     with voice.open("wb") as stream:
         _Windows(voices, _edges(voices, begin, finish), folder, cache, "voice").write(stream.fileno())
-    gain = duck_gain(voice, folder, begin, finish, [x for x in effects if x[1] < finish and x[2] > begin])
-    windows = _bus(system, first, last, filters, add, folder, cache, "system", pcm)
-    vi = add(voice, 0, (finish - begin) / RATE)
-    gi = add(gain, 0, (finish - begin) / RATE)
     trim = f"atrim=start_sample={first - begin}:end_sample={last - begin},asetpts=N/SR/TB"
-    filters.extend(
-        [
-            f"[{vi}:a]{trim}[voice]",
-            f"[{gi}:a]aresample=48000,pan=stereo|c0=c0|c1=c0,aformat=channel_layouts=stereo,{trim}[duckgain]",
-            "[system][duckgain]amultiply[sys_ducked]",
-            "[voice][sys_ducked]amix=inputs=2:duration=first:normalize=0[audio]",
-        ]
-    )
-    return samples, windows
+
+    def control(ducks: list[Effect], label: str, *, music: bool = False) -> None:
+        gain = duck_gain(voice, folder, begin, finish, ducks, music=music).rename(folder / f"{label}.wav")
+        gi = add(gain, 0, (finish - begin) / RATE)
+        filters.append(f"[{gi}:a]aresample=48000,pan=stereo|c0=c0|c1=c0,aformat=channel_layouts=stereo,{trim}[{label}]")
+
+    if sys_ducks:
+        windows = _bus(system, first, last, filters, add, folder, cache, "system", pcm)
+        vi = add(voice, 0, (finish - begin) / RATE)
+        filters.append(f"[{vi}:a]{trim}[voice]")
+        control(sys_ducks, "duckgain")
+        filters.extend(
+            [
+                "[system][duckgain]amultiply[sys_ducked]",
+                "[voice][sys_ducked]amix=inputs=2:duration=first:normalize=0[audio]",
+            ]
+        )
+    else:
+        windows = _bus(spans, first, last, filters, add, folder, cache, "audio", pcm)
+    if music_ducks:
+        control(music_ducks, "music_dg", music=True)
+    return samples, windows, "[music_dg]" if music_ducks else None
 
 
 def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int, rate: str) -> str:
@@ -806,7 +826,9 @@ def _encode(
     with TemporaryDirectory(dir=scratch) as folder, _PcmInputs(seek_pcm) as pcm:
         cache = Cache(root) if root and audio and any(o.name == "mute" for o, _, _ in t.pins) else None
         try:
-            samples, windows = _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None)
+            samples, windows, duck_music = (
+                _audio_master(t, start, stop, filters, add, Path(folder), cache, pcm) if audio else (0, None, None)
+            )
             if v:
                 label, count = picture(t, start, stop, args, filters, count, Path(folder), w, h)
                 filters.append(
@@ -814,7 +836,7 @@ def _encode(
                     + ("," + video_filter if video_filter else "")
                     + "[out]"
                 )
-            mix = soundtrack(t, start, stop, args, filters, count) if audio else ""
+            mix = soundtrack(t, start, stop, args, filters, count, duck_music) if audio else ""
             args += ["-/filter_complex", graph]
             if v:
                 args += ["-map", "[out]"]

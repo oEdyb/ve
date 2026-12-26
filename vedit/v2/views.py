@@ -16,7 +16,7 @@ from .core.comments import Comment
 from .core.flow import analyze_joins, issues, join_data
 from .core.index import hits_in_span
 from .core.map import timeline_map
-from .core.ops import ARITY, FIELDS, LAYOUTS, duration, options, versioned
+from .core.ops import ARITY, FIELDS, LAYOUTS, OP_USAGE, duration, options, versioned
 from .core.review import visible_hits
 from .core.schema import Finding, ProjectDoc, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, WordTiming, beat_status, compile_timeline, screen_plate, segments
@@ -323,8 +323,14 @@ def show(t: CompiledTimeline, args: Namespace, words: dict[str, list[WordTiming]
                 air="air CUT DURATION [soft=12ms] extends picture and system with microphone room tone.",
                 mute="mute SPAN [dur=DURATION | to=PIN] [soft=12ms] [track=microphone|system|all] replaces audio with room tone.",
                 audio_fx="audio-fx PIN_OR_CUT gain=XdB [track=all|microphone|system] [ramp=DURATION] [dur=DURATION | to=PIN] eases gain back to unity.",
-                duck="duck PIN_OR_SPAN [depth=-10dB] [release=350ms] [threshold=-35dB] [attack=30ms] [dur=DURATION | to=PIN] lowers system under voice.",
-                keep="keep START END [after=kN | before=kN]",
+                init="ve init role=PATH ... (screen=, camera=, mic=, system=, dialogue=). Each screen starts a take. --preset split pairs two unlabeled files.",
+                music=OP_USAGE["music"] + ". Add a separate duck 0s track=music to lower music under voice.",
+                duck=OP_USAGE["duck"] + " lowers system or music under voice. Defaults to system when present, otherwise music. Threshold defaults to -35dB for system and -45dB for music.",
+                cam="cam PIN fullscreen [dur=DURATION] enlarges the screen recording. Use layout PIN camera for the webcam.",
+                versions='ve do "version NAME", then ve do or ve run with --alt NAME. Finish with a separate ve do "promote NAME".',
+                keep=OP_USAGE["keep"] + " appends by default. To trim an existing cut use edge k1 end c0@4s.",
+                text=OP_USAGE["text"],
+                edge=OP_USAGE["edge"],
                 skip="skip CUT LAST_KEPT NEXT_KEPT retains both endpoint words and removes the middle.",
                 examples=[
                     "place k1 plate.mp4 depth=screen cue=500ms",

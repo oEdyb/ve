@@ -440,3 +440,127 @@ def test_bad_handoff_is_refused_before_project_creation(cli, tmp_path, data):
     assert path.read_bytes() == data
     assert not (tmp_path / "ve.json").exists()
     assert not (tmp_path / ".ve/history").exists()
+
+
+@pytest.mark.parametrize("order", [("screen.mp4", "cam.mp4"), ("cam.mp4", "screen.mp4")])
+def test_split_pair(cli, tmp_path, order):
+    for name in order:
+        video(name)
+    cli("init", *order, "--preset", "split")
+    doc = load(tmp_path)
+    assert [(c.id, c.source) for c in doc.cuts] == [("k1", "c0")]
+    assert {k: (s.role, s.group, Path(s.path).name) for k, s in doc.sources.items()} == {
+        "c0": ("screen", "c0", "screen.mp4"),
+        "c0.camera": ("camera", "c0", "cam.mp4"),
+    }
+
+
+def test_grouped_takes(cli, tmp_path):
+    video("a.mp4")
+    cli("init", "CAM:a.mp4", "a.mp4", "sys=a.mp4", "screen=a.mp4", "camera=a.mp4", "mic=a.mp4", "dialogue=a.mp4")
+    doc = load(tmp_path)
+    assert [(c.id, c.source) for c in doc.cuts] == [("k1", "c0"), ("k2", "c1")]
+    assert {k: (s.role, s.group) for k, s in doc.sources.items()} == {
+        "c0": ("screen", "c0"),
+        "c0.camera": ("camera", "c0"),
+        "c0.system": ("system", "c0"),
+        "c1": ("screen", "c1"),
+        "c1.camera": ("camera", "c1"),
+        "c1.microphone": ("microphone", "c1"),
+        "c1.dialogue": ("dialogue", "c1"),
+    }
+
+
+def test_primary_cameras_and_duplicate_role(cli, tmp_path):
+    video("a.mp4")
+    assert "Duplicate camera" in cli("init", "screen=a.mp4", "camera=a.mp4", "webcam=a.mp4", code=2)["error"]
+    cli("init", "camera:a.mp4", "camera=a.mp4")
+    doc = load(tmp_path)
+    assert [c.source for c in doc.cuts] == ["c0", "c1"]
+    assert all(s.role == "camera" and s.group == key for key, s in doc.sources.items())
+
+
+@pytest.mark.parametrize("arg", ["missing.mp4", "mic=missing.wav", "handoff.json", "."])
+def test_missing_init(cli, arg):
+    result = cli("init", arg, code=2)
+    assert result["code"] == "REFUSED"
+    assert result["error"].startswith("No handoff.json" if arg == "." else "Missing media file:")
+
+
+def test_branch_tools(cli, tmp_path):
+    from vedit.v2.core.ops import versioned
+
+    cli("init", video("src.mp4"))
+    cli("do", "version punchy")
+    cli("do", "keep c0@0s c0@1s", "--alt", "punchy")
+    Path("plate.html").write_text("<p>Test</p>")
+    html = ("run", "html", "target=punchy:k1", "file=plate.html", "dur=0.3s", "fps=10")
+    assert "--alt" in cli("run", "--alt", "punchy", "html", "--help")["help"]
+    assert cli(*html, "--alt", "unknown", code=2)["error"] == "Unknown version"
+    before = load(tmp_path)
+    cli(*html, "--alt", "punchy", "--dry")
+    assert load(tmp_path) == before
+    cli(*html, "--alt", "punchy")
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=1100:r=48000:d=7", "song.wav"])
+    cli("run", "music-bed", "from=k1", "to=punchy:k1", "file=song.wav", "fade=0.2s", "--alt", "punchy")
+    doc = load(tmp_path)
+    assert not doc.tracks.overlays and not doc.tracks.music
+    branch = versioned(doc, "punchy")
+    assert len(branch.tracks.overlays) == len(branch.tracks.music) == 1
+    asset = branch.tracks.overlays[0].args[1]
+    assert asset in doc.assets
+    cli("do", "promote punchy")
+    main_doc = load(tmp_path)
+    assert [item.args[1] for item in main_doc.tracks.overlays] == [asset]
+    assert len(main_doc.tracks.music) == 1
+
+
+def test_usage_in_refusals(cli):
+    cli("init", video("src.mp4"))
+    music = cli("do", "music 0s song.wav duck=on", code=2)
+    assert "Wrong arguments for music: unknown option duck=on" in music["error"]
+    assert "music PIN FILE" in music["fix"] and "duck 0s track=music" in music["fix"]
+    for line in ("duck 0s gain=-5", "duck 0s track=foo"):
+        assert "track=all|system|music" in cli("do", line, code=2)["fix"]
+    batch = cli("do", "promote punchy", "drop k1", code=2)
+    assert batch["error"].startswith("Use a standalone branch operation")
+    assert 've do "promote NAME"' in batch["fix"]
+
+
+def test_reject_incomplete_pair_before_saving(cli, tmp_path):
+    video("interface-demo.mp4")
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", "audio.wav"])
+    for args in (("mic=audio.wav",), ("interface-demo.mp4", "audio.wav", "--preset", "split"),
+                 ("interface-demo.mp4", "--script", "missing.txt")):
+        assert cli("init", *args, code=2)["code"] == "REFUSED"
+        assert not (tmp_path / "ve.json").exists()
+    video("me.mp4")
+    result = cli("init", "interface-demo.mp4", "me.mp4", "--preset", "split")
+    assert result["sources"] == {"c0": "screen", "c0.camera": "camera"}
+    assert load(tmp_path).sources["c0"].path.endswith("interface-demo.mp4")
+
+
+def test_failed_alt_tool_keeps_edit_on_alt(cli, monkeypatch):
+    import shlex
+
+    cli("init", video("src.mp4"))
+    cli("do", "version demo")
+    Path("p.html").write_text("<p>Test</p>")
+
+    def fail(*args, **kwargs):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(media, "run", fail)
+    result = cli("run", "html", "--alt", "demo", "file=p.html", "target=0s", code=2)
+    assert "Chrome rasterization failed" in result["error"]
+    assert shlex.split(result["fix"]) == ["ve", "do", "place 0s plate.png", "--alt", "demo"]
+
+
+def test_schema_teaches_trim_and_text_duration(cli, tmp_path):
+    cli("init", video("src.mp4"))
+    schema = cli("show", "schema")
+    assert "append" in schema["keep"] and "edge k1 end" in schema["keep"]
+    assert "dur=" in schema["text"]
+    cli("do", "edge k1 end c0@1.5s", "text 0s Hello dur=1s")
+    assert len(load(tmp_path).cuts) == 1
+    assert cli("show", "at", "0.5s")["active"][0]["to_f"] == 30

@@ -18,7 +18,7 @@ Only **3 Python runtime dependencies** (`msgspec`, `numpy`, `pillow`) plus `ffmp
   - `air kN 0.35s [soft=12ms]` extends a cut's picture and system audio while swapping only the trailing voice tail for room tone from the same take (with equal-power crossfades and cut-owned tracking across trims, splits, moves, and drops).
   - `mute <span|cut> [soft=12ms] [track=microphone|system|all]` replaces unwanted speech/breaths with nearest quiet room tone from the same take (two-pass search with adaptive floor, seamless looping for long mutes, and digital-silence fallback on gated takes).
   - `audio-fx PIN gain=-5dB [track=microphone|system|all] [ramp=1.3s]` applies per-track gain with optional sample-accurate equal-power cosine ramps (`gain * cos(pi/2 * t / ramp)`).
-  - `duck PIN [depth=-10dB] [release=0.35s] [threshold=-35dB]` auto-ducks `system` audio under the edited voice bus with smooth release across partial renders.
+  - `duck PIN [track=system|music|all] [depth=-10dB] [release=0.35s] [threshold=XdB]` lowers system audio under voice by default, falling back to music when there is no system audio. Use `track=all` for both. The default trigger is -35 dB for system and -45 dB for music to catch quieter speech. Set `threshold=` to override both.
 - **Thought-aware join flow, webcam guards & audition reels (`ve show joins`, `ve listen join jN --variants`):** Every `ve do` cut, mute, or `audio-fx` edit returns an instant Flow Receipt showing words gained/lost, interrupted phrases or stray pickups (`BROKEN_THOUGHT`), retained words silenced by `mute` or extreme negative microphone `audio-fx` (`<= -24 dB`, respecting cosine `ramp=`, `MUTED_SPEECH`), nearby omitted continuations, and labeled repair ops. `CAM_DROPPED` flags sudden `screen`-only cuts when the webcam is otherwise live (suggesting the cut's prior/adjacent framing intact) and camera-expecting layouts whose camera track is missing or ended, with zero false positives on intentional `screen`-only videos. `ve listen join jN --variants` renders up to 3 editorial candidates into one level-matched A/B reel WAV without mutating `ve.json`. Edge-fingerprinted acceptances (`ve do "accept ..."`) survive earlier cut inserts and branch promotion while re-triggering if the join edge, gain, or layout changes. Opt-in cached acoustic checks (`ve show joins --analyze`, `ve check --audio`) surface sustained voice steps (`SOUND_JUMP`) without flagging isolated vocal emphasis.
 - **Sections, Beat Ledger & Privacy-Enforced Review (`section`, `beat`, `index`, `ve review section`, `ve show digest`):** Anchor named sections to cut IDs with optional raw take windows and hard role allowlists (`raw=c5@1439s-1749s:camera,microphone` enforces privacy across paths, transcripts, indexes, and extracted frames). Pin editorial intent with `beat` (`BEAT_LOST`, `PAYOFF_WITHOUT_SETUP`), attach external source indexes (`ve do "index c4 events.json"`, `ve show index --unused`), and package compact section reviews (`ve review section <name> [--full] [--pack]`) or whole-video overviews (`ve show digest`).
 - **Versioned Plugin Platform (`ve tools`, `ve run <name>`):** Drop-in Python plugins in `~/.config/ve/tools/` or `.ve/tools/` (`ToolSpec` with `api_version=1` and `kind`: `recipe | analyzer | check | generator`) receive lazy `ToolCtx.services` (`words`, `indexes`, `planned_audio`, `joins`, `sections`, `beats`, `cache_dir`). Includes offline `ve run analyze` (burned-in timecode frame extraction + JSON index import).
@@ -55,6 +55,11 @@ uv tool install .
 
 ```bash
 # 1. Initialize a project from raw clips (or a Klippt handoff.json)
+# Split pairs two files automatically (screen, webcam). Label tracks to group multiple takes.
+# Webcam audio supplies voice and screen audio supplies system sound.
+# Explicit mic= or dialogue= and system= replace the respective embedded streams.
+ve init screen=screen.mp4 camera=cam.mp4 mic=voice.wav --preset split
+# Alternatively, start with sequential clips.
 ve init clip1.mp4 clip2.mp4 --preset short   # presets: short | split | youtube
 
 # 2. Inspect pacing, droughts, and voice/motion beats
@@ -93,6 +98,7 @@ ve do "sfx 3.2s whoosh.wav" "audio-fx k1 gain=1.5" \
 
 # Or build isolated beat/hook branches and merge them cleanly
 ve do "version hook-a" "version hook-b"
+# Tools also accept --alt. Generated assets are shared, placements stay on that branch.
 ve do "hook 0s 'Option A' dur=2.5s" --alt hook-a --by opus
 ve do "sfx 0.2s hit.wav" --alt hook-b --by codex
 ve do "merge hook-a hook-b"

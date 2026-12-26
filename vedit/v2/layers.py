@@ -69,10 +69,13 @@ def plate_input(
     return path, seek, last / t.fps + 1 - seek, f"{timing}setpts={frame}+{round(max(0, lo - start))},scale={width}:-2"
 
 
-def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int) -> str:
+def soundtrack(
+    t: CompiledTimeline, start: float, stop: float, args: list[str | Path], filters: list[str], index: int, duck_music: str | None = None
+) -> str:
     c = t.doc.canvas
     first, last = (sample_at(f, c.fps_num, c.fps_den) for f in (start, stop))
     labels = ["[audio]"]
+    music_labels: list[str] = []
     for op, lo, hi in t.pins:
         if op.name not in ("music", "sfx") or hi <= start or lo >= stop:
             continue
@@ -98,8 +101,18 @@ def soundtrack(t: CompiledTimeline, start: float, stop: float, args: list[str | 
             chain.append(f"afade=t=out:ss={total - release}:ns={release}")
         chain.extend(["asetpts=N", f"adelay={delay}S:all=1"])
         filters.append(f"[{index}:a]" + ",".join(chain) + label)
-        labels.append(label)
+        if duck_music and op.name == "music":
+            music_labels.append(label)
+        else:
+            labels.append(label)
         index += 1
+    if duck_music and music_labels:
+        music = music_labels[0]
+        if len(music_labels) > 1:
+            music = "[music_bus]"
+            filters.append("".join(music_labels) + f"amix=inputs={len(music_labels)}:normalize=0{music}")
+        filters.append(f"{music}{duck_music}amultiply[music_ducked]")
+        labels.insert(1, "[music_ducked]")
     if len(labels) == 1:
         return "[audio]"
     filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0[mix]")

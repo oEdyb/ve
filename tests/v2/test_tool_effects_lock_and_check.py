@@ -550,3 +550,12 @@ def test_accept_cannot_rebase_and_music_asset_scope_is_checked(ve, root):
     plugin(root, "swap_song", 'Result({}, assets={"song.wav": AssetItem("song.wav", "audio", "newsha")})', ', effects=("assets",)')
     scoped = ve("run", "swap_song", "size=1", "--scope", "k1", TRUST, code=2)
     assert "Out of scope: song.wav" in scoped["error"]
+
+
+def test_help_reads_project_state(invoke, root):
+    status = invoke("-C", root, "show", "status")
+    for args in [("-C", root, "--help"), ("run", "html", "-C", root, "--help")]:
+        result = invoke(*args)
+        assert result["state"] == status["state"] != "empty"
+        assert result["rev"] == status["rev"]
+        assert result["next"] == "ve show schema"

@@ -17,6 +17,10 @@ class Parser(argparse.ArgumentParser):
     def parse_known_args(self, *args: Any, **kwargs: Any) -> tuple[Any, list[str]]:
         # A subcommand normally hands its unknown options up to the top-level parser, which would point at the wrong help.
         known, unknown = super().parse_known_args(*args, **kwargs)
+        # argparse stops collecting nargs="*" at the first option after the tool name.
+        if self.prog == "ve run" and unknown and all("=" in x and not x.startswith("-") for x in unknown):
+            known.params.extend(unknown)
+            unknown = []
         if unknown:
             self.error(f"unrecognized arguments: {' '.join(unknown)}")
         return known, unknown
@@ -43,10 +47,15 @@ def _check_target(args: argparse.Namespace) -> None:
 
 
 def parse() -> argparse.Namespace:
-    parser = Parser(prog="ve")
+    parser = Parser(prog="ve", description="Start with ve init. Inspect edits with ve show schema. Render with ve render --final, then ve check --final.")
     verbs = parser.add_subparsers(dest="verb", required=True)
     init = verbs.add_parser("init")
-    init.add_argument("sources", nargs="+", type=Path)
+    init.add_argument(
+        "sources",
+        nargs="+",
+        help="Media files, handoff.json, or role=PATH pairs (screen=, camera=, mic=, system=, dialogue=). "
+        "In --preset split, two unlabeled files pair as screen + camera.",
+    )
     init.add_argument("--preset", choices=list(PRESETS), default="short")
     parser.add_argument("-C", "--project", type=Path, default=Path.cwd())
     init.add_argument("--script", type=Path)
@@ -111,7 +120,11 @@ def parse() -> argparse.Namespace:
             subcommand.add_argument("text", help="Review message")
         if mode == "resolve":
             subcommand.add_argument("text", nargs="?", default="", help="Optional resolution note")
-    edit = verbs.add_parser("do")
+    edit = verbs.add_parser(
+        "do",
+        description='Batch edits, e.g. ve do "edge k1 end c0@4s" "text 0s Hello dur=1s". '
+        "keep appends a cut. Use edge to trim one. Run promote and merge separately.",
+    )
     edit.add_argument("ops", nargs="*", help="Quoted operations, one per argument (see ve show schema)")
     log = verbs.add_parser("log")
     log.add_argument("--limit", type=int, default=20, help="Entries per page (1–200, default 20)")
@@ -163,7 +176,7 @@ def parse() -> argparse.Namespace:
     export.add_argument("mode", choices=["otio"])
     for p in (render, export):
         p.add_argument("--out", type=Path)
-    for p in (edit, review, show, look, listen, play, render, export, check):
+    for p in (edit, run, review, show, look, listen, play, render, export, check):
         p.add_argument("--alt")
     cache = verbs.add_parser("cache")
     cache.add_argument("mode", nargs="?", default="status", choices=["status", "gc", "verify"])

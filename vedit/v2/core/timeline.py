@@ -11,7 +11,7 @@ import msgspec
 
 from . import ops as edit_ops
 from .index import Interval, fraction, kept
-from .ops import CUT_ID, FIELDS, duration, fades, join_targets, options, source_name, span_pin, split_range, versioned
+from .ops import CUT_ID, FIELDS, duck_buses, duration, fades, join_targets, options, source_name, span_pin, split_range, versioned
 from .ops import WordTiming as WordTiming
 from .ops import seconds as seconds
 from .schema import CutItem, Finding, Op, ProjectDoc, Refused, SourceTrack, parse_pin
@@ -428,12 +428,12 @@ def compile_timeline(
     cut_edges = {s.start_frame for s in shots} | {s.end_frame for s in shots}
     if any(op.name == "duck" for op in doc.tracks.audio_fx):
         buses = {src.role == "system" for shot in shots for src in audio_sources(t, shot)}
-        if len(buses) < 2:
-            for duck in doc.tracks.audio_fx:
-                if duck.name == "duck":
-                    findings.append(
-                        Finding("DUCK_NOOP", "advisory", duck.id, "Duck has no system or voice track to process", "ve show status")
-                    )
+        has_voice, has_system = False in buses, True in buses
+        for duck in doc.tracks.audio_fx:
+            if duck.name == "duck" and (not has_voice or not any(duck_buses(duck, has_system, bool(doc.tracks.music)))):
+                findings.append(
+                    Finding("DUCK_NOOP", "advisory", duck.id, "Duck needs voice and a matching system or music track", "ve show status")
+                )
     for field in sorted(set(FIELDS.values())):
         ops: tuple[Op, ...] = getattr(doc.tracks, field)
         for op in ops:
@@ -573,6 +573,15 @@ def audio_window(shot: Shot, src: SourceTrack, fps: float, left: float, right: f
 def audio_sources(t: CompiledTimeline, shot: Shot) -> list[SourceTrack]:
     tracks = t.tracks(shot)
     separate = [s for s in tracks if s.role in ("microphone", "system", "audio", "dialogue") and s.audio]
+    if t.doc.over.get("paired_audio"):
+        # Raw paired recordings carry voice in the webcam and system sound in the screen.
+        # Explicit stems replace their respective embedded streams. Keep handoff routing intact.
+        cam = camera(t, shot)
+        if cam and cam.audio and not any(s.role != "system" for s in separate):
+            separate.append(msgspec.structs.replace(cam, role="microphone"))
+        screen = tracks[0]
+        if cam and screen.role == "screen" and screen.audio and not any(s.role == "system" for s in separate):
+            separate.append(msgspec.structs.replace(screen, role="system"))
     return separate or [s for s in tracks if s.audio][:1]
 
 

@@ -2,7 +2,7 @@
 
 Air extends picture and system together, replacing only the new voice tail.
 Mutes preserve nonzero ambience. Track gains follow a cosine in dB. Duck
-detects edited voice and attenuates only system. Preview uses the master clock.
+detects edited voice and attenuates system or music. Preview uses the master clock.
 """
 
 import json
@@ -670,3 +670,66 @@ def test_mute_preview_keeps_final_fade_packet_boundaries(tmp_path):
     assert len(master) == frames * 1600
     preview = pcm(doc, tmp_path, 51, frames)
     assert np.array_equal(preview, master[51 * 1600 :])
+
+
+@pytest.mark.parametrize(
+    ("system", "target", "music_db", "system_db"),
+    [
+        (False, "", -10, None),
+        (False, "track=music", -10, None),
+        (True, "", 0, -10),
+        (True, "track=music", -10, 0),
+        (True, "track=all", -10, -10),
+        (True, "track=music", -10, -5),
+    ],
+)
+def test_music_duck(tmp_path, system, target, music_db, system_db):
+    doc = take(tmp_path, system=system, pause=2)
+    for name, hz in (("song", 1500), ("hit", 2000)):
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=f={hz}:r=48000:d=4", tmp_path / f"{name}.wav"])
+    doc = edit(doc, f"music 0s {tmp_path}/song.wav dur=4s", f"sfx 0s {tmp_path}/hit.wav dur=4s")
+    baseline = pcm(doc, tmp_path)
+    ducked = edit(doc, f"duck 0s dur=3s {target}")
+    if system_db == -5:
+        ducked = edit(ducked, "duck 0s track=system depth=-5dB")
+    assert not any(f.code == "DUCK_NOOP" for f in compile_timeline(ducked, {}).findings)
+    result = pcm(ducked, tmp_path)
+    for hz, expected in ((1500, music_db), (1000, system_db), (2000, 0), (400, 0)):
+        if expected is not None:
+            assert tone(result, hz, 1) - tone(baseline, hz, 1) == pytest.approx(expected, abs=0.1)
+    assert tone(result, 1500, 3.8) == pytest.approx(tone(baseline, 1500, 3.8), abs=0.2)
+
+
+def test_duck_noop_is_per_target(tmp_path):
+    doc = take(tmp_path)
+    doc = edit(doc, f"music 0s {tmp_path}/c0.wav", "duck 0s track=music", "duck 0s track=system")
+    assert [f.at for f in compile_timeline(doc, {}).findings if f.code == "DUCK_NOOP"] == ["afx2"]
+
+
+@pytest.mark.parametrize(("extra", "audible"), [
+    ([], {400, 1000}),
+    (["system=other.wav"], {400, 700}),
+    (["dialogue=other.wav"], {700, 1000}),
+    (["mic=other.wav"], {700, 1000}),
+])
+def test_raw_pair_sound(tmp_path, monkeypatch, capsys, extra, audible):
+    monkeypatch.chdir(tmp_path)
+    for name, hz in (("screen.mp4", 1000), ("cam.mp4", 400), ("other.wav", 700)):
+        video = ["-f", "lavfi", "-i", "color=s=128x72:d=2:r=30"] if name.endswith(".mp4") else []
+        media.run(["ffmpeg", "-v", "error", *video, "-f", "lavfi", "-i", f"sine=f={hz}:d=2:r=48000", name])
+    monkeypatch.setattr(sys, "argv", ["ve", "init", "screen=screen.mp4", "camera=cam.mp4", *extra, "--preset", "split"])
+    assert main() == 0, capsys.readouterr()
+    sound = pcm(load(tmp_path), tmp_path)
+    for hz in (400, 700, 1000):
+        db = tone(sound, hz, 1, 0.2)
+        assert db > -26 if hz in audible else db < -55
+
+
+def test_quiet_voice_ducks_music_and_respects_override(tmp_path):
+    # A sine of peak 0.016 is -39 dB RMS. Compare with the same mix during its quiet tail.
+    doc = take(tmp_path, loud=0.016, pause=2)
+    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=1500:d=4:r=48000", tmp_path / "bed.wav"])
+    base = edit(doc, f"music 0s {tmp_path}/bed.wav dur=4s")
+    for option, delta in (("", -10), ("threshold=-35dB", 0)):
+        sound = pcm(edit(base, f"duck 0s track=music {option}"), tmp_path)
+        assert tone(sound, 1500, 1) - tone(sound, 1500, 3.9) == pytest.approx(delta, abs=0.1)

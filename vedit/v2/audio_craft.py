@@ -227,7 +227,7 @@ def splice(
     return path
 
 
-def duck_gain(voice: Path, folder: Path, first: int, last: int, ducks: list[Effect]) -> Path:
+def duck_gain(voice: Path, folder: Path, first: int, last: int, ducks: list[Effect], *, music: bool = False) -> Path:
     """One control sample per ms, with 10 ms RMS blocks anchored to program zero."""
     pcm = np.memmap(voice, dtype="<f4", mode="r").reshape(-1, 2)
     n = math.ceil((last - first) / 48)
@@ -245,7 +245,7 @@ def duck_gain(voice: Path, folder: Path, first: int, last: int, ducks: list[Effe
         opts = options(op.args)
         window = slice(max(0, math.ceil((a - first) / 48)), min(n, math.ceil((b - first) / 48)))
         floor = 10 ** (float(opts.get("depth", "-10").removesuffix("dB")) / 20)
-        threshold = 10 ** (float(opts.get("threshold", "-35").removesuffix("dB")) / 20)
+        threshold = 10 ** (float(opts.get("threshold", "-45" if music else "-35").removesuffix("dB")) / 20)
         active = (control_rms[window] > threshold) & (target[window] > floor)
         target[window][active] = floor
         attack[window][active] = math.exp(-0.001 / duration(opts.get("attack", "30ms")))

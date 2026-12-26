@@ -81,6 +81,37 @@ ARITY = {
 CUT_ID = re.compile(r"(?:[\w-]+:)?k\d+")
 PAIR = re.compile(rf"({CUT_ID.pattern}):({CUT_ID.pattern})")
 HELP = "ve show schema"
+BRANCH_FIX = 'Run promote or merge as its own command on main, e.g. ve do "promote NAME"'
+OP_USAGE: dict[str, str] = {
+    "keep": "keep START END [before=CUT | after=CUT]",
+    "skip": "skip CUT LAST_KEPT NEXT_KEPT",
+    "drop": "drop CUT",
+    "edge": "edge CUT start|end SOURCE_PIN",
+    "pace": "pace CUT speed=RATE [lead=DURATION] [trail=DURATION]",
+    "move": "move CUT INDEX",
+    "air": "air CUT DURATION [soft=12ms]",
+    "mute": "mute PIN_OR_SPAN [dur=DURATION | to=PIN] [track=microphone|system|all] [soft=12ms]",
+    "audio-fx": "audio-fx PIN gain=XdB [track=all|microphone|system] [ramp=DURATION] [dur=DURATION | to=PIN]",
+    "duck": "duck PIN_OR_SPAN [track=all|system|music] [depth=-10dB] [release=350ms] [threshold=XdB] [attack=30ms] [dur=DURATION | to=PIN]",
+    "music": "music PIN FILE [dur=DURATION | to=PIN] [cue=DURATION] [fade=IN[,OUT]] [gain=XdB]",
+    "sfx": "sfx PIN FILE [dur=DURATION | to=PIN] [cue=DURATION] [fade=IN[,OUT]] [gain=XdB]",
+    "text": "text PIN TEXT [dur=DURATION]",
+    "hook": "hook [PIN] TEXT [dur=DURATION]",
+    "place": "place PIN FILE [dur=DURATION] [depth=screen|front|behind]",
+    "layout": "layout PIN NAME [dur=DURATION]",
+    "zoom": "zoom PIN FACTOR [fx=0.5 fy=0.5] [dur=DURATION]",
+    "cam": "cam PIN MODE [dur=DURATION]",
+    "transition": "transition jN dip or transition kN fade-in|fade-out [dur=0.4s]",
+    "section": "section NAME SPAN [promise=TEXT] [raw=SOURCE_RANGE]",
+    "beat": "beat SOURCE_RANGE TEXT [role=ROLE] [after=ID]",
+    "index": "index SOURCE FILE",
+    "words": "words SOURCE FILE",
+    "version": "version NAME",
+    "promote": "promote NAME",
+    "merge": "merge NAME [NAME ...]",
+    "remove": "remove ID",
+    "accept": "accept CODE ID",
+}
 
 
 def join_targets(doc: ProjectDoc) -> Iterator[tuple[str, str]]:
@@ -183,7 +214,21 @@ def span_pin(pin: str) -> bool:
     return kind in ("range", "line") or (kind == "word" and not pin.endswith(("<", ">")))
 
 
+def duck_target(op: Op) -> str:
+    return options(op.args).get("track", "auto")
+
+
+def duck_buses(op: Op, has_system: bool, has_music: bool) -> tuple[bool, bool]:
+    target = duck_target(op)
+    return (
+        has_system and target in ("auto", "system", "all"),
+        has_music and (target in ("music", "all") or (target == "auto" and not has_system)),
+    )
+
+
 def track(op: Op) -> str:
+    if op.name == "duck":
+        return duck_target(op)
     return options(op.args).get("track", "microphone" if op.name == "mute" else "all")
 
 
@@ -213,7 +258,7 @@ def parse_op(line: str) -> Op:
     flags = ("speed=", "lead=", "trail=") if name in ("keep", "pace", "edge") else ("dur=", "to=") if name in FIELDS else ()
     if name in ("air", "mute"):
         flags += ("soft=",)
-    if name in ("mute", "audio-fx"):
+    if name in ("mute", "audio-fx", "duck"):
         flags += ("track=",)
     if name == "mute":
         flags += ("cut=",)
@@ -259,7 +304,12 @@ def parse_op(line: str) -> Op:
                 args.insert(0, "0s")
     lo, hi = ARITY.get(name, (2, 100 if name in ("text", "hook") else 2))
     if not lo <= len(args) <= hi or len(opts) != len(params) or ("dur" in opts and "to" in opts) or (name == "pace" and not params):
-        raise Refused(f"Wrong arguments for {name}", HELP)
+        unknown = [x for x in args if re.match(r"[\w-]+=", x) and not (name == "audio-fx" and x.startswith("gain="))]
+        detail = f": unknown option {', '.join(unknown)}" if unknown else ""
+        fix = OP_USAGE.get(name, HELP)
+        if name == "music" and any(x.startswith("duck=") for x in unknown):
+            fix += "; use a separate duck op: duck 0s track=music depth=-10dB"
+        raise Refused(f"Wrong arguments for {name}{detail}", fix)
     if name == "layout":
         if args[1] not in LAYOUTS:
             raise Refused(f"Unknown layout {args[1]}", HELP)
@@ -310,6 +360,8 @@ def parse_op(line: str) -> Op:
         source_name(args[2])
     if name in ("version", "promote", "merge") and not all(re.fullmatch(r"[\w-]+", arg) for arg in args):
         raise Refused("Invalid version", HELP)
+    if name == "duck" and "track" in opts and opts["track"] not in ("system", "music", "all"):
+        raise Refused(f"Invalid duck track: {opts['track']}", OP_USAGE[name])
     try:
         for k, v in opts.items():
             if k in ("before", "after", "cut"):
@@ -318,7 +370,7 @@ def parse_op(line: str) -> Op:
                 duration(v, zero=k == "soft")
                 continue
             if k == "track":
-                if v not in ("microphone", "system", "all"):
+                if name != "duck" and v not in ("microphone", "system", "all"):
                     raise ValueError
                 continue
             if name == "duck" and k in ("depth", "threshold"):
@@ -661,7 +713,7 @@ def _apply(
     name, a = op.name, op.args
     key = a[0]
     if name in ("merge", "promote"):
-        raise Refused("Use a standalone branch operation", HELP)
+        raise Refused("Use a standalone branch operation", BRANCH_FIX)
     if name == "section":
         section = parse_section(a)
         if any(span.source not in doc.sources for span in section.sources):

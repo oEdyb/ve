@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -57,8 +58,10 @@ class Handoff(msgspec.Struct):
     transcript: dict[str, object] = {}
 
 
-def _finish(root: Path, preset: Preset, sources: dict[str, SourceTrack], cuts: list[CutItem], script: list[str] | None) -> ProjectDoc:
+def _finish(root: Path, preset: Preset, sources: dict[str, SourceTrack], cuts: list[CutItem], script: list[str] | None, *, paired_audio: bool = False) -> ProjectDoc:
     doc = replace(PRESETS[preset], state=transition("empty", "ingest"), rev=1, next_id=len(cuts) + 1, sources=sources, cuts=tuple(cuts))
+    if paired_audio:
+        doc = replace(doc, over={**doc.over, "paired_audio": True})
     if script is not None:
         doc = replace(doc, over={**doc.over, "script": script})
     # Reject malformed handoff transcripts before publishing the first revision.
@@ -66,16 +69,57 @@ def _finish(root: Path, preset: Preset, sources: dict[str, SourceTrack], cuts: l
     return save(root, doc, CommitInfo("init", now_utc()))
 
 
-def ingest_media(paths: Sequence[Path], project_dir: Path, preset: Preset, script: list[str] | None = None) -> ProjectDoc:
+ROLE = re.compile(r"(screen|camera|cam|webcam|microphone|mic|system|sys|dialogue)[=:](.+)", re.I)
+ALIASES = {"cam": "camera", "webcam": "camera", "mic": "microphone", "sys": "system"}
+CAMERA = re.compile(r"(?:^|[_. -])(?:cam(?:era)?|webcam|facecam|selfie)(?=$|[_. 0-9-])", re.I)
+
+
+def _media(raw: Path | str) -> tuple[str | None, Path]:
+    path = Path(raw)
+    role = None
+    if not path.exists() and (match := ROLE.fullmatch(str(raw))):
+        name = match[1].lower()
+        role, path = ALIASES.get(name, name), Path(match[2])
+    if not path.is_file():
+        raise Refused(f"Missing media file: {path}", "Check the path or pass role=PATH (screen=, camera=, mic=, system=)")
+    return role, path
+
+
+def ingest_media(paths: Sequence[Path | str], project_dir: Path, preset: Preset, script: list[str] | None = None) -> ProjectDoc:
+    files = [_media(raw) for raw in paths]
+    grouped = any(role for role, _ in files)
+    if not grouped and preset == "split" and len(files) == 2:
+        first, second = (path for _, path in files)
+        if CAMERA.search(first.stem) and not CAMERA.search(second.stem):
+            first, second = second, first
+        files = [("screen", first), ("camera", second)]
+        grouped = True
+    primary = "screen" if any(role in (None, "screen") for role, _ in files) else "camera"
+    if not any((label or "screen") == primary for label, _ in files):
+        raise Refused("Missing primary video track", "Include screen=PATH or camera=PATH before the audio tracks")
     cache = Cache(project_dir)
     sources: dict[str, SourceTrack] = {}
     cuts: list[CutItem] = []
-    for i, path in enumerate(paths):
-        key = f"c{i}"
-        src = track(cache, path, key, "screen", fps=PRESETS[preset].canvas.fps_num)
+    take = "c0"
+    for label, path in files:
+        role = label or "screen"
+        if role == primary:
+            take = f"c{len(cuts)}"
+            key = take
+        else:
+            key = f"{take}.{role}"
+        if key in sources:
+            raise Refused(f"Duplicate {role} track: {key}", "Use one track per role or start another take with screen=PATH")
+        group = take if grouped else ""
+        src = track(cache, path, key, role, group=group, fps=PRESETS[preset].canvas.fps_num)
+        if role in ("system", "microphone", "dialogue") and not src.audio:
+            raise Refused(f"No audio in {role} track: {path}", "Use a file containing an audio stream")
+        if role == "camera" and not src.width:
+            raise Refused(f"No video in camera track: {path}", "Use camera=VIDEO or mic=AUDIO")
         sources[key] = src
-        cuts.append(CutItem(f"k{i + 1}", key, f"{key}@0s", f"{key}@{src.duration_s:.9f}s"))
-    return _finish(project_dir, preset, sources, cuts, script)
+        if role == primary:
+            cuts.append(CutItem(f"k{len(cuts) + 1}", key, f"{key}@0s", f"{key}@{src.duration_s:.9f}s"))
+    return _finish(project_dir, preset, sources, cuts, script, paired_audio=grouped)
 
 
 def ingest_handoff(
