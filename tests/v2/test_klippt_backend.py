@@ -440,3 +440,21 @@ def test_native_caption_work_follows_output(worker, tmp_path, monkeypatch):
 
     render(t, tmp_path / "movie.mp4")
     assert laid_out == ["one", "two", "three", "four"]
+
+
+def test_scene_matches_local_captions_without_scanning_every_shot():
+    comparisons = 0
+
+    class End(int):
+        def __le__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__le__(other)
+
+    n = 100
+    t = timeline()
+    t = compile_timeline(replace(t.doc, cuts=tuple(replace(t.doc.cuts[0], id=f"k{i}") for i in range(n))), {})
+    pins = tuple((Op("text", ("0s", "Title"), f"t{i}"), i * 60, End((i + 1) * 60)) for i in reversed(range(n)))
+    scene = compile_scene(replace(t, pins=pins))
+    assert [(a["clipIndex"], a["id"]) for a in scene["annotations"]] == [(i, f"t{i}") for i in range(n)]
+    assert comparisons < n * 10

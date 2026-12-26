@@ -35,7 +35,7 @@ from .audio_craft import FF, HOP, PCM, duck_gain, splice
 from .cache import Cache
 from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_audio, sample_at
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
-from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt
+from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
 from .core.schema import Op, Refused, SourceTrack
 from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
 from .font_rules import caption_stamp
@@ -981,26 +981,7 @@ _Pins = tuple[tuple[Op, int, int], ...]
 
 
 def _picture_pins(pins: _Pins, spans: Iterable[tuple[int, int]]) -> Iterator[_Pins]:
-    """Sweep by start frame, but yield overlaps in framing order, including duplicates."""
-    if not pins:
-        yield from (() for _ in spans)
-        return
-    entering = sorted((i for i, pin in enumerate(pins) if pin[0].name in PICTURE_OPS), key=lambda i: pins[i][1])
-    active: list[int] = []
-    pos = previous = 0
-    for start, end in spans:
-        if start < previous:  # A caller can request shots out of order.
-            pos = 0
-            active.clear()
-        previous = end
-        active = [i for i in active if pins[i][2] > start]
-        while pos < len(entering) and pins[entering[pos]][1] < end:
-            i = entering[pos]
-            pos += 1
-            if pins[i][2] > start:
-                active.append(i)
-        active.sort()
-        yield tuple(pins[i] for i in active)
+    return overlapping_pins(tuple(pin for pin in pins if pin[0].name in PICTURE_OPS), spans)
 
 
 def _pieces(t: CompiledTimeline, shot: Shot, cache: Cache | None = None, *, pins: _Pins | None = None) -> list[tuple[int, int]]:

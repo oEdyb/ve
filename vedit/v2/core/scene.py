@@ -1,6 +1,6 @@
 """Translate frozen timeline data to openscreen-compositor Scene v1."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from math import ceil
 from unicodedata import category
 
@@ -106,6 +106,29 @@ def text_height(lines: int, width: int, height: int) -> float:
     return min(1.0, max(0.4, lines * 1.4 * width / (18 * height)))
 
 
+def overlapping_pins(pins: Sequence[tuple[Op, int, int]], spans: Iterable[tuple[int, int]]) -> Iterator[tuple[tuple[Op, int, int], ...]]:
+    """Sweep by start frame, but yield overlaps in framing order, including duplicates."""
+    if not pins:
+        yield from (() for _ in spans)
+        return
+    entering = sorted(range(len(pins)), key=lambda i: pins[i][1])
+    active: list[int] = []
+    pos = previous = 0
+    for start, end in spans:
+        if start < previous:  # A caller can request shots out of order.
+            pos = 0
+            active.clear()
+        previous = end
+        active = [i for i in active if pins[i][2] > start]
+        while pos < len(entering) and pins[entering[pos]][1] < end:
+            i = entering[pos]
+            pos += 1
+            if pins[i][2] > start:
+                active.append(i)
+        active.sort()
+        yield tuple(pins[i] for i in active)
+
+
 def compile_scene(
     compiled: CompiledTimeline,
     proxy: bool = False,
@@ -137,7 +160,8 @@ def compile_scene(
         if not audio_only
         and (op.name in ("zoom", "cam") or (op.name in ("text", "hook") and (still_frame is None or lo - 1 <= still_frame <= hi)))
     ]
-    for i, s in enumerate(t.shots):
+    by_shot = overlapping_pins(regions, ((s.start_frame, s.end_frame) for s in t.shots))
+    for i, (s, active) in enumerate(zip(t.shots, by_shot, strict=True)):
         tracks = t.tracks(s)
         screen = tracks[0]
         cam = next((x for x in tracks[1:] if x.role == "camera"), None)
@@ -176,9 +200,7 @@ def compile_scene(
             clips[-1]["volume"] = gains[s.id]
         if s.speed != 1:
             speeds.append(dict(clipIndex=i, startSec=first, endSec=last, speed=s.speed))
-        for op, lo, hi in regions:
-            if hi <= s.start_frame or lo >= s.end_frame:
-                continue
+        for op, lo, hi in active:
             region = dict(
                 clipIndex=i, startSec=max(first, s.source_at(lo, t.fps) - offset), endSec=min(last, s.source_at(hi, t.fps) - offset)
             )
