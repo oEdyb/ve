@@ -742,3 +742,29 @@ def test_entries_under_a_symlinked_global_root_spelling_stay_listed_from_its_tar
         assert entry.exists() and cache.verify() == []
     finally:
         cache.db.close()
+
+
+def test_eviction_closes_root_on_fstat_error(tmp_path, monkeypatch):
+    cache = Cache(tmp_path)
+    entry = cache.soundtrack("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"old")
+    cache.register("old", "audio:old", entry)
+    stat = os.fstat
+    checked = []
+
+    def fail(fd):
+        checked.append(fd)
+        raise OSError("Transient I/O error")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", fail)
+            removed = cache.evict_lru(0)
+        assert removed == []
+        assert entry.exists() and cache.status()["count"] == 1
+        [fd] = checked
+        with pytest.raises(OSError):
+            stat(fd)
+    finally:
+        cache.db.close()

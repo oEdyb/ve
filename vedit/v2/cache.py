@@ -190,7 +190,11 @@ class Cache:
 
     def _pinned_root(self, folder: Path, flags: int = 0) -> int:
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | flags)
-        found = os.fstat(fd)
+        try:
+            found = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
         if (found.st_dev, found.st_ino) == self._root_id:
             return fd
         os.close(fd)
