@@ -76,7 +76,7 @@ class Cache:
             found = os.fstat(fd)
             self._root_id = found.st_dev, found.st_ino
             self._root_real = self.root.resolve(strict=True)
-            self.db = self._connect(fd)
+            self.db = self._connect(fd, create=True)
         finally:
             os.close(fd)
         try:
@@ -103,11 +103,19 @@ class Cache:
             if not S_ISREG(info.st_mode):
                 raise RedirectedCache(f"Unsafe cache file: {name}", "Use regular files for the cache database and its sidecars")
 
-    def _connect(self, folder: int) -> sqlite3.Connection:
+    def _connect(self, folder: int, *, create: bool = False) -> sqlite3.Connection:
         # sqlite3 accepts a pathname, not a directory descriptor. These checks catch existing redirects
         # and lasting swaps before schema writes, but cannot make SQLite's own file opens atomic.
         self._check_index(folder)
-        db = sqlite3.connect(self._root_real / "index.sqlite", timeout=30)
+        index = self._root_real / "index.sqlite"
+        if create:
+            db = sqlite3.connect(index, timeout=30)
+        else:
+            # A worker may only reopen an existing database, even if the directory changes during connect.
+            try:
+                db = sqlite3.connect(f"{index.as_uri()}?mode=rw", uri=True, timeout=30)
+            except sqlite3.OperationalError as exc:
+                raise RedirectedCache("Cannot reopen the cache index", "Render again") from exc
         try:
             try:
                 os.close(self._root_fd())
@@ -296,7 +304,10 @@ class Cache:
 
     def link_chunk(self, key: str, path: Path, link: Path, chunks: int) -> bool:
         """Check the linked file too, since the folder behind the name can change after the first check."""
-        if not self.reusable(key, path):
+        try:
+            if not self.reusable(key, path):
+                return False
+        except OSError:
             return False
         try:
             os.link(path.name, link, src_dir_fd=chunks, follow_symlinks=False)
@@ -308,7 +319,7 @@ class Cache:
             row = self.artifact(key, path)
             if row is not None and _matches(link, *row):
                 return True
-        link.unlink()
+        link.unlink(missing_ok=True)
         return False
 
     def _evict(self, key: str, path: Path) -> bool:

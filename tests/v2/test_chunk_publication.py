@@ -1,5 +1,6 @@
 """Chunk publication and reuse never follow a cache folder redirected outside the cache."""
 
+import errno
 import os
 import sqlite3
 import threading
@@ -236,3 +237,93 @@ def test_reopen_closes_new_connection_on_directory_close_error(tmp_path, monkeyp
         cache.db.close()
         for db in opened:
             db.close()
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
+@pytest.mark.parametrize("when", ["after_open", "during_encode"])
+def test_chunked_keeps_work_outside_redirected_cache(tmp_path, timeline, monkeypatch, redirect, when):
+    outside = tmp_path / "outside"
+    (outside / "cache").mkdir(parents=True)
+    original = Cache.__init__
+    encode = renderer._span
+    seen = []
+
+    def swap():
+        path = tmp_path / redirect
+        path.rename(tmp_path / "moved")
+        path.symlink_to(outside, target_is_directory=True)
+
+    def opened(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        if when == "after_open":
+            swap()
+
+    def span(t, out, *args, **kwargs):
+        if not seen and when == "during_encode":
+            swap()
+        seen.append(out)
+        assert not out.resolve().is_relative_to(outside)
+        encode(t, out, *args, **kwargs)
+
+    def soundtrack(*args):
+        path = args[-2] / "master.m4a"
+        assert not path.resolve().is_relative_to(outside)
+        path.write_bytes(b"audio")
+        return path
+
+    def mux(t, out, listing, audio, *args):
+        assert not listing.resolve().is_relative_to(outside)
+        assert audio.read_bytes() == b"audio"
+        assert [
+            (listing.parent / line.split()[1]).read_bytes() for line in listing.read_text().splitlines() if line.startswith("file ")
+        ] == _expected(t)
+
+    monkeypatch.setattr(Cache, "__init__", opened)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["libx264"])
+    monkeypatch.setattr(renderer, "_span", span)
+    monkeypatch.setattr(renderer, "_soundtrack", soundtrack)
+    monkeypatch.setattr(renderer, "_tools", lambda: b"tools")
+    monkeypatch.setattr(renderer, "_mux", mux)
+    assert renderer._chunked(timeline, tmp_path / "out.mp4", tmp_path, True, "h264")["rendered"] == SHOTS
+    assert len(seen) == SHOTS and not seen[0].parent.exists()
+    assert list(outside.rglob("*")) == [outside / "cache"]
+
+
+def test_reopen_does_not_create_index_during_connect_swap(tmp_path, monkeypatch):
+    cache = Cache(tmp_path / "a?#% project")
+    connect = sqlite3.connect
+    try:
+        worker = cache.reopen()
+        worker.db.close()
+
+        def swap(*args, **kwargs):
+            cache.root.rename(tmp_path / "old")
+            cache.root.mkdir()
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", swap)
+        with pytest.raises(renderer.RedirectedCache):
+            cache.reopen()
+        assert not list(cache.root.iterdir())
+    finally:
+        cache.db.close()
+
+
+def test_cross_device_publication_leaves_only_private_inputs(tmp_path, timeline, monkeypatch):
+    cache = Cache(tmp_path)
+    replace = os.replace
+    attempts = []
+
+    def cross_device(src, dst, **kwargs):
+        if kwargs.get("dst_dir_fd") is not None:
+            attempts.append(src)
+            raise OSError(errno.EXDEV, "cross-device link")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    try:
+        assert _render(tmp_path, timeline, cache, "libx264") == _expected(timeline)
+        assert len(attempts) == SHOTS and not any(path.exists() for path in attempts)
+        assert cache.status()["count"] == 0
+    finally:
+        cache.db.close()

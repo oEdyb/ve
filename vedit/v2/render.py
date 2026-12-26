@@ -1647,7 +1647,10 @@ def _chunks(
                                         with suppress(OSError, sqlite3.Error):
                                             published = link.lstat()
                                             fresh.hardlink_to(link)
-                                            os.replace(fresh, path.name, dst_dir_fd=chunks)
+                                            try:
+                                                os.replace(fresh, path.name, dst_dir_fd=chunks)
+                                            finally:
+                                                fresh.unlink(missing_ok=True)
                                             if os.path.samestat(os.fstat(chunks), path.parent.lstat()):
                                                 cache.register(key, "chunk", path, published=published)
                                     rendered += 1
@@ -1717,28 +1720,33 @@ def _chunked(
         shots = t.shots
     out.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
+        # Keep the private render inputs outside .ve, even if its directories change after Cache opens.
+        # Prefer the project filesystem for hard links. Cross-device cache writes are optional.
+        try:
+            work = stack.enter_context(TemporaryDirectory(dir=root, prefix=".ve-render-"))
+        except (PermissionError, FileNotFoundError):
+            work = stack.enter_context(TemporaryDirectory())
+        folder = Path(work)
         try:
             cache = Cache(root)
         except RedirectedCache:
             # Exports can run without persistent cache data. Keep all scratch files away from redirected folders.
-            root = Path(stack.enter_context(TemporaryDirectory(dir=out.parent)))
+            root = folder
             cache = Cache(root)
         stack.callback(cache.db.close)
-        with TemporaryDirectory(dir=cache.root) as work:
-            folder = Path(work)
-            for encoder in _encoders(codec):
-                try:
-                    listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
-                    break
-                except media.ToolStopped:
+        for encoder in _encoders(codec):
+            try:
+                listing, rendered, total = _chunks(t, shots, cache, folder, proxy, codec, encoder, inputs)
+                break
+            except media.ToolStopped:
+                raise
+            except media.ToolFailed:
+                if not encoder.endswith("_nvenc"):
                     raise
-                except media.ToolFailed:
-                    if not encoder.endswith("_nvenc"):
-                        raise
-            else:
-                raise media.ToolFailed("No video encoder available")
-            start, stop = shots[0].start_frame, shots[-1].end_frame
-            tools = _tools()
-            audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
-            _mux(t, out, listing, audio, None if proxy else cache, tools)
-            return dict(total=total, rendered=rendered, reused=total - rendered)
+        else:
+            raise media.ToolFailed("No video encoder available")
+        start, stop = shots[0].start_frame, shots[-1].end_frame
+        tools = _tools()
+        audio = _soundtrack(t, start, stop, proxy, root, cache, folder, tools)
+        _mux(t, out, listing, audio, None if proxy else cache, tools)
+        return dict(total=total, rendered=rendered, reused=total - rendered)

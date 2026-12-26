@@ -155,8 +155,9 @@ def test_gc_around_publishing_a_new_chunk(tmp_path, timeline, chunks, monkeypatc
 
     def spanned(*args, **kwargs):
         span(*args, **kwargs)
-        if moment == "before link":
-            gc()
+        if moment == "before link" and not raced:
+            raced.append(True)
+            args[1].unlink()
 
     def registered(self, *args, **kwargs):
         if moment == "before register":
