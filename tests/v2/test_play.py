@@ -1,6 +1,8 @@
+import contextlib
 import http.client
 import json
 import time
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from pathlib import Path
 
@@ -147,32 +149,32 @@ def test_events_push_rev(server, project: Path):
     conn.close()
 
 
-def _events(srv, timeout: float = 10.0):
-    """Yield each event's lines. Fails on a closed stream, and once `timeout` seconds pass without a real event."""
+@contextlib.contextmanager
+def _events(srv, timeout: float = 10.0) -> Iterator[Callable[[], dict]]:
+    """Open the event stream. Each call of the yielded function returns the next rev event's data, and fails if the
+    stream closes or `timeout` seconds pass first, however many other events and keepalives arrive meanwhile."""
     conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=timeout)
     try:
         conn.request("GET", "/events")
         res = conn.getresponse()
-        deadline = time.monotonic() + timeout
-        while True:
-            lines = []
-            while (raw := res.fp.readline()) not in (b"\n", b"\r\n"):
+
+        def rev() -> dict:
+            deadline = time.monotonic() + timeout
+            lines: list[str] = []
+            while True:
+                raw = res.fp.readline()
+                assert time.monotonic() < deadline, "no rev event before the deadline"
                 assert raw, "event stream closed"
-                if not raw.startswith(b":"):
+                if raw in (b"\n", b"\r\n"):
+                    if lines[:1] == ["event: rev"]:
+                        return json.loads(lines[1].removeprefix("data: "))
+                    lines = []  # comments, decoded curves or a keepalive
+                elif not raw.startswith(b":"):
                     lines.append(raw.decode().rstrip("\n"))
-            if lines:
-                yield lines
-                deadline = time.monotonic() + timeout
-            assert time.monotonic() < deadline, "no event before the deadline"
+
+        yield rev
     finally:
         conn.close()
-
-
-def _rev(stream) -> dict:
-    """The next rev event. Comments and decoded curves have their own events."""
-    while (lines := next(stream))[0] != "event: rev":
-        pass
-    return json.loads(lines[1].removeprefix("data: "))
 
 
 def _replace(path: Path) -> None:
@@ -182,27 +184,20 @@ def _replace(path: Path) -> None:
 
 
 def test_events_announce_a_replaced_source(server, project: Path):
-    stream = _events(server)
-    try:
-        hello = _rev(stream)
+    with _events(server) as rev:
+        hello = rev()
         _replace(project / "a.mp4")
-        replaced = _rev(stream)
+        replaced = rev()
         assert replaced["fp"] == hello["fp"] and replaced["sources"] != hello["sources"]
-    finally:
-        stream.close()
 
 
 def test_live_state_carries_the_announced_source_stamp(server, project: Path):
     state = json.loads(request(server, "GET", "/api/state")[2])
-    stream = _events(server)
-    try:
-        hello = _rev(stream)
-        assert state["sources"] == hello["sources"]
+    with _events(server) as rev:
+        assert rev()["sources"] == state["sources"]
         _replace(project / "a.mp4")
-        assert _rev(stream)["sources"] != state["sources"]
+        assert rev()["sources"] != state["sources"]
         assert json.loads(request(server, "GET", "/api/state")[2])["sources"] != state["sources"]
-    finally:
-        stream.close()
     assert "sources" not in json.loads(request(server, "GET", "/api/state?rev=1")[2])
 
 
