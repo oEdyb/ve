@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -30,9 +31,14 @@ def feature_key(src: SourceTrack) -> str:
     return hashlib.sha256(f"room-v2:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
 
 
-def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
-    path = Path(src.media)
-    key = feature_key(src)
+def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: int | None = None) -> FloatArray:
+    if native_fd is None:
+        key = feature_key(src)
+    else:
+        # A symlink can change after pinning. Identify the open recording, never the current target.
+        st = os.fstat(native_fd)
+        identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        key = hashlib.sha256(f"room-fd-v1:{identity}".encode()).hexdigest()
     dest = (cache.root if cache else folder) / f"room-{key}.f32"
     if not dest.exists() or (cache and not cache.reusable(key, dest)):
         # FFmpeg streams the take. Only one scalar per 10 ms crosses into Python.
@@ -42,9 +48,11 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None) -> FloatArray:
             "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
             f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file={log.name}"
         )
+        source = f"/dev/fd/{native_fd}" if native_fd is not None else Path(src.media).resolve()
         media.run(
-            [*FF, "-i", path.resolve(), "-map", "0:a:0", "-af", filters, "-f", "null", "-"],
+            [*FF, "-i", source, "-map", "0:a:0", "-af", filters, "-f", "null", "-"],
             cwd=folder,
+            pass_fds=(native_fd,) if native_fd is not None else (),
             timeout=7200,
             nice=True,
         )
@@ -115,9 +123,9 @@ def fade(n: int) -> FloatArray:
     return np.sin(np.linspace(0, np.pi / 2, n, dtype=np.float32))
 
 
-def _decode_room(src: SourceTrack, offset: int, size: int) -> FloatArray:
+def _decode_room(source: str, offset: int, size: int, *, pass_fds: tuple[int, ...]) -> FloatArray:
     raw = media.run(
-        [*FF, "-ss", str(offset / RATE), "-i", src.media, "-map", "0:a:0", "-t", str(size / RATE), *PCM, "-"], timeout=7200
+        [*FF, "-ss", str(offset / RATE), "-i", source, "-map", "0:a:0", "-t", str(size / RATE), *PCM, "-"], timeout=7200, pass_fds=pass_fds
     ).stdout
     return np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
 
@@ -155,15 +163,16 @@ def splice(
     native_fd: int | None = None,
 ) -> Path:
     src = span.src
-    pick = _patch_picker(envelope(src, folder, cache))
+    pick = _patch_picker(envelope(src, folder, cache, native_fd=native_fd))
     path = folder / f"{uuid4()}.pcm"
     seek = (lo - span.origin) * span.shot.speed / RATE
     source = f"/dev/fd/{native_fd}" if native_fd is not None else src.media
+    pass_fds = (native_fd,) if native_fd is not None else ()
     media.run(
         [*FF, "-ss", str(seek), "-i", source, "-map", "0:a:0", "-af", ",".join(chain), *PCM, path],
         timeout=7200,
         nice=True,
-        pass_fds=(native_fd,) if native_fd is not None else (),
+        pass_fds=pass_fds,
     )
     audio = np.memmap(path, dtype="<f4", mode="r+", shape=(hi - lo, 2))
 
@@ -171,7 +180,7 @@ def splice(
     # recording within this splice, before looping it to each hold's length.
     @lru_cache(maxsize=4)
     def short_room(offset: int, size: int) -> FloatArray:
-        return _decode_room(src, offset, size)
+        return _decode_room(source, offset, size, pass_fds=pass_fds)
 
     # Only native, unit-speed PCM maps source samples directly into this buffer.
     # Work left to right and never borrow from a region we might have overwritten.
@@ -181,7 +190,7 @@ def splice(
         start = offset + span.origin
         if native_fd is not None and untouched <= start and start + size <= hi:
             return audio[start - lo : start - lo + size]
-        return short_room(offset, size) if size <= RATE else _decode_room(src, offset, size)
+        return short_room(offset, size) if size <= RATE else _decode_room(source, offset, size, pass_fds=pass_fds)
 
     # Merge touching holds, then take the maximum of intersecting soft edges.
     regions: list[tuple[int, int, int, int]] = []

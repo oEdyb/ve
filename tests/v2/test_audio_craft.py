@@ -6,6 +6,7 @@ detects edited voice and attenuates only system. Preview uses the master clock.
 """
 
 import json
+import os
 import sys
 import wave
 
@@ -540,9 +541,9 @@ def test_local_room_uses_original_samples_without_extra_decodes(tmp_path, monkey
     reads = []
     original = audio_craft._decode_room
 
-    def record(src, offset, size):
+    def record(src, offset, size, **kwargs):
         reads.append(offset)
-        return original(src, offset, size)
+        return original(src, offset, size, **kwargs)
 
     monkeypatch.setattr(audio_craft, "_decode_room", record)
     x = pcm(doc, tmp_path)
@@ -567,3 +568,60 @@ def test_later_mute_reads_original_room_after_earlier_replacement(tmp_path):
     x = pcm(doc, tmp_path)
     assert np.all(x[SR // 2 : SR // 2 + SR // 5] == -90 / 32768)
     assert np.all(x[SR : SR + SR // 5] == 60 / 32768)
+
+
+@pytest.mark.parametrize("swap", ["before_analysis", "after_analysis", "never"])
+def test_room_splice_keeps_one_recording_and_releases_it(tmp_path, monkeypatch, swap):
+    from vedit.v2 import render as renderer
+
+    doc = take(tmp_path)
+    path = tmp_path / "c0.wav"
+    path.rename(tmp_path / "original.wav")
+    for name, quiet, start in (("original.wav", 60, 0), ("replacement.wav", -90, 3)):
+        data = np.full(4 * SR, 9000, dtype="<i2")
+        data[start * SR : start * SR + SR // 5] = quiet
+        with wave.open(str(tmp_path / name), "wb") as w:
+            w.setparams((2, 2, SR, 0, "NONE", ""))
+            w.writeframes(data.repeat(2).tobytes())
+    path.symlink_to("original.wav")
+
+    def redirect():
+        path.unlink()
+        path.symlink_to("replacement.wav")
+
+    pin = renderer._PcmInputs.pin
+    run = media.run
+    pinned = []
+    inherited = []
+
+    def capture(self, source, end):
+        fd = pin(self, source, end)
+        assert fd is not None
+        pinned.append(fd)
+        if swap == "before_analysis":
+            redirect()
+        return fd
+
+    def record(args, **kwargs):
+        if "-/filter_complex" in args:
+            inherited.extend(kwargs.get("pass_fds", ()))
+            for fd in pinned:
+                try:
+                    stat = os.fstat(fd)
+                except OSError:
+                    continue
+                assert not os.path.samestat(stat, (tmp_path / "original.wav").stat())
+        done = run(args, **kwargs)
+        if swap == "after_analysis" and "-af" in args and "astats=" in args[args.index("-af") + 1]:
+            redirect()
+        return done
+
+    monkeypatch.setattr(renderer._PcmInputs, "pin", capture)
+    monkeypatch.setattr(media, "run", record)
+    doc = edit(doc, *(f"mute {t}s dur=200ms soft=0ms" for t in (0.5, 1, 1.5, 2)))
+    x = pcm(doc, tmp_path)
+    assert pinned
+    # The first hold can borrow from the buffer. Later ones need the original file.
+    for start in (SR // 2, SR, 3 * SR // 2, 2 * SR):
+        assert np.all(x[start : start + SR // 5] == 60 / 32768)
+    assert not inherited

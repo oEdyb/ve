@@ -440,8 +440,10 @@ def _mix(
         mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
             # For several holds the codec probe costs less than decoding each room patch separately.
-            native = pcm.pin(Path(src.media), hi - span.origin) if pcm and shot.speed == 1 and len(mutes) >= 4 else None
-            path = splice(span, lo, hi, chain, mutes, folder, cache, native_fd=native)
+            with _PcmInputs(pcm is not None and pcm.enabled and shot.speed == 1 and len(mutes) >= 4) as recording:
+                native = recording.pin(Path(src.media), hi - span.origin)
+                path = splice(span, lo, hi, chain, mutes, folder, cache, native_fd=native)
+                recording.verify()
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
