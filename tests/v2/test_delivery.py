@@ -752,3 +752,22 @@ def test_cache_wrapper_failure_releases_staging_file(delivery, monkeypatch):
     assert not list(out.parent.glob("delivery-*.mp4"))
     assert cache.status()["count"] == 0
     assert out.read_bytes() == b"finished"
+
+
+def test_soundtrack_eviction_skips_symlink_loop(tmp_path):
+    cache = renderer.Cache(tmp_path)
+    try:
+        loop = cache.soundtrack("old")
+        loop.parent.mkdir()
+        loop.write_bytes(b"old")
+        cache.register("old", "audio:old", loop)
+        loop.unlink()
+        loop.symlink_to(loop.name)
+        other = cache.soundtrack("other")
+        other.write_bytes(b"other")
+        cache.register("other", "audio:other", other)
+        cache.keep_recent("audio:", 0)
+        assert loop.is_symlink() and not other.exists()
+        assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()

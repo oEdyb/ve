@@ -143,9 +143,9 @@ class Cache:
             query = "SELECT key,path FROM artifacts WHERE substr(kind,1,?)=? AND pinned=0 ORDER BY last_used_at DESC LIMIT -1 OFFSET ?"
             for k, p in self.db.execute(query, (len(kind), kind, count)).fetchall():
                 path = Path(p)
-                if path.resolve().is_relative_to(self.root.resolve()):
-                    # Housekeeping during a render must not fail it. An entry that cannot be removed is left for gc.
-                    with suppress(OSError):
+                # A symlink loop can raise RuntimeError during resolution. Leave unreadable entries for gc.
+                with suppress(OSError, RuntimeError):
+                    if path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
                         path.unlink(missing_ok=True)
                         self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
 
