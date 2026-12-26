@@ -4,7 +4,7 @@ import shlex
 from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from functools import cached_property
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -83,10 +83,14 @@ PAIR = re.compile(rf"({CUT_ID.pattern}):({CUT_ID.pattern})")
 HELP = "ve show schema"
 
 
+def join_targets(doc: ProjectDoc) -> Iterator[tuple[str, str]]:
+    for i, (left, right) in enumerate(pairwise(doc.cuts), 1):
+        yield f"j{i}", f"{left.id}:{right.id}"
+
+
 def join_target(doc: ProjectDoc, target: str) -> str:
-    for i, (left, right) in enumerate(zip(doc.cuts, doc.cuts[1:], strict=False), 1):
-        pair = f"{left.id}:{right.id}"
-        if target in (f"j{i}", pair):
+    for label, pair in join_targets(doc):
+        if target in (label, pair):
             return pair
     raise Refused("Expected adjacent cuts for dip", "ve show cuts")
 
