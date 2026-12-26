@@ -163,11 +163,7 @@ def render(
             out.parent.mkdir(parents=True, exist_ok=True)
             for op, pin_start, pin_end in t.pins:
                 if op.name == "zoom" and zoom_follow(op) == "cursor":
-                    first = bisect_right(t.shots, pin_start, key=lambda shot: shot.end_frame)
-                    for i in range(first, len(t.shots)):
-                        shot = t.shots[i]
-                        if shot.start_frame >= pin_end:
-                            break
+                    for shot in t.overlapping_shots(pin_start, pin_end):
                         klippt.link_cursor(t.doc.sources[shot.source])
             klippt.render(
                 scene,

@@ -124,6 +124,17 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
                 groups.setdefault(track.group, []).append(track)
         return groups
 
+    def overlapping_shots(self, start: int, end: int) -> Iterator[Shot]:
+        """Yield shots in program order that intersect [start, end)."""
+        if start >= end:
+            return
+        first = bisect_right(self.shots, start, key=lambda shot: shot.end_frame)
+        for i in range(first, len(self.shots)):
+            shot = self.shots[i]
+            if shot.start_frame >= end:
+                break
+            yield shot
+
     def tracks(self, shot: Shot) -> list[SourceTrack]:
         src = self.doc.sources[shot.source]
         cut = self.cut_by_id[shot.id]
@@ -475,7 +486,7 @@ def compile_timeline(
                 findings.append(Finding("PIN_DRIFT", "hard", target, "Unresolved track target", "ve show tracks"))
                 continue
             if op.name == "layout" and "zoom" in opts:
-                cameras = (src for s in shots if s.start_frame < hi and s.end_frame > lo for src in t.tracks(s) if src.role == "camera")
+                cameras = (src for s in t.overlapping_shots(lo, hi) for src in t.tracks(s) if src.role == "camera")
                 if any(src.width and src.height and min(src.width, src.height) < 2 * float(opts["zoom"]) for src in cameras):
                     raise Refused("Webcam crop smaller than two pixels", "Reduce layout zoom")
             if op.name == "place" and cut_edges:
