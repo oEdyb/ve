@@ -28,6 +28,8 @@ def test_camera_checks_keep_plate_order_and_cues(monkeypatch, tmp_path, extra):
             (Op("place", ("k1", "a.mp4", "cue=2s"), "late"), 24, 40),
             (Op("place", ("k1", "a.mp4", "cue=500ms"), "early"), 6, 24),
             (Op("place", ("k1", "ignored.png"), "ignored"), 0, 60),
+            (Op("place", ("k1", "empty.png"), "empty"), 10, 10),
+            (Op("place", ("k1", "reversed.png"), "reversed"), 11, 10),
             (Op("place", ("k1", "before.png"), "before"), 0, 6),
             *((Op("place", ("k1", "before.png"), f"extra{i}"), 0, 6) for i in range(extra)),
             (Op("place", ("k2", "after.png"), "after"), 36, 60),

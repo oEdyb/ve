@@ -105,6 +105,8 @@ def camera_findings(t: CompiledTimeline, root: Path) -> tuple[Finding, ...]:
         spans = list(_inset_spans(t, min(lo for _, lo, _ in plates), max(hi for _, _, hi in plates)))
 
     def overlapping(lo: int, hi: int) -> Iterator[tuple[Shot, float, float, str]]:
+        if lo >= hi:
+            return
         if spans is None:
             yield from _inset_spans(t, lo, hi)
             return
