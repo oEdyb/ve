@@ -636,7 +636,7 @@ def test_eviction_fails_closed_when_the_cache_root_cannot_be_read(tmp_path, monk
         cache.db.close()
 
 
-def _linked_back(tmp_path, cache):
+def _linked_back(cache):
     """Register an entry, then make a folder named like its parent link back to the original root."""
     entry = cache.soundtrack("old")
     entry.parent.mkdir()
@@ -651,7 +651,7 @@ def test_eviction_refuses_a_swapped_root_that_links_back_to_the_original(tmp_pat
     from pathlib import Path
 
     cache = Cache(tmp_path)
-    entry, _ = _linked_back(tmp_path, cache)
+    entry, _ = _linked_back(cache)
     original = tmp_path / "original"
     unrelated = original / entry.name
     real = Path.resolve
@@ -680,7 +680,7 @@ def test_eviction_refuses_a_swapped_root_that_links_back_to_the_original(tmp_pat
 @pytest.mark.parametrize("alias", ["other folder", "symlinked cache"])
 def test_eviction_refuses_an_alias_whose_cache_is_not_this_root(tmp_path, alias):
     cache = Cache(tmp_path / "project")
-    entry, unrelated = _linked_back(tmp_path, cache)
+    entry, unrelated = _linked_back(cache)
     spoof = tmp_path / "alias/.ve/cache"
     if alias == "other folder":
         # A real folder named like a cache, whose audio folder links back to this root.
@@ -766,5 +766,26 @@ def test_eviction_closes_root_on_fstat_error(tmp_path, monkeypatch):
         [fd] = checked
         with pytest.raises(OSError):
             stat(fd)
+    finally:
+        cache.db.close()
+
+
+def test_eviction_refuses_a_root_moved_below_its_original_location(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project)
+    cache = Cache(alias)
+    entry, _ = _linked_back(cache)
+    cache.db.close()
+    cache = Cache(project)
+    try:
+        saved = cache.root.rename(tmp_path / "saved")
+        cache.root.mkdir()
+        moved = saved.rename(cache.root / "audio")
+        unrelated = moved / entry.name
+        assert cache.evict_lru(0) == []
+        assert unrelated.read_bytes() == b"keep me"
+        assert cache.status()["count"] == 1
     finally:
         cache.db.close()

@@ -201,25 +201,17 @@ class Cache:
         raise OSError(errno.ESTALE, "Not this cache's folder", str(folder))
 
     def _open_root(self, path: Path) -> tuple[int, Path]:
-        """Open this cache's root where a stored entry path names it, by the identity recorded at open.
+        """Pin the original cache directory even when the project was opened through an alias.
 
-        The root's own spelling and its resolved path may pass through symlinked project or global folders.
-        Either one that no longer opens the root fails closed, with no further search. A project or global
-        root opened under another alias stored paths under that spelling. Search those top-down for a real
-        folder that is the root, skipping only symlinks: a link inside the cache back to the root never
-        counts, and any other error fails closed. So does a spelling whose last folder, the root itself, is
-        a link. Folders below the root are walked without following symlinks.
+        Match both location and identity. The original directory may have moved inside
+        a replacement cache. Never treat a link inside the cache as its root.
         """
         for anchor in (self.root.absolute(), self._root_real):
             if path.is_relative_to(anchor):
                 return self._pinned_root(anchor), anchor
         for folder in reversed(path.parents):
-            try:
+            if folder.resolve(strict=True) == self._root_real:
                 return self._pinned_root(folder, os.O_NOFOLLOW), folder
-            except OSError as error:
-                # ESTALE: another real folder, such as one above the root. ELOOP or ENOTDIR: a symlinked alias.
-                if error.errno not in (errno.ESTALE, errno.ELOOP, errno.ENOTDIR):
-                    raise
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
 
     def _unlink_inside(self, path: Path) -> None:
