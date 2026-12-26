@@ -178,7 +178,8 @@ def _raw_side(t: CompiledTimeline, shot: Shot, edge: float, side: str, dest: Pat
         end = min(src.duration_s, cut + (7 if side == "left" else 2))
         offset = cut - start
         if end > start:
-            path = _packet_audio(packets, Path(src.media), start, end - start, dest)
+            source = Path(src.media).absolute() if media.literal_protocol_path(src.media) else Path(src.media)
+            path = _packet_audio(packets, source, start, end - start, dest)
     return {
         f"{side}_raw_wav": path,
         f"{side}_edge_s": cut,
