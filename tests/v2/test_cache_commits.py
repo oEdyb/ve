@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from threading import Barrier, Lock
 
 import pytest
 
@@ -368,5 +369,59 @@ def test_legacy_unstamped_rows_rebuild_once_without_failing_verify(tmp_path):
         assert not cache.reusable("legacy", chunk)
         chunk.write_bytes(b"short")
         assert cache.verify() == ["legacy"]
+    finally:
+        cache.db.close()
+
+
+def test_cold_nvenc_overlaps_two_chunks_and_muxes_in_order(tmp_path, timeline, monkeypatch):
+    monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
+    # Different lock stripes so this tests scheduling independently of claim contention.
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    gate = Barrier(2, timeout=3)
+    lock = Lock()
+    active = peak = 0
+
+    def span(t, out, start, *args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+        if start in (0, 20):
+            gate.wait()
+        out.write_bytes(b"chunk %d" % start)
+        with lock:
+            active -= 1
+
+    monkeypatch.setattr(renderer, "_span", span)
+    cache = Cache(tmp_path)
+    try:
+        for misses in (SHOTS, 0):
+            folder = tmp_path / str(misses)
+            folder.mkdir()
+            listing, count, _ = renderer._chunks(timeline, timeline.shots, cache, folder, True, "h264", "h264_nvenc")
+            assert count == misses
+            names = [line.split()[1] for line in listing.read_text().splitlines() if line.startswith("file ")]
+            assert [(folder / name).read_bytes() for name in names] == expected(timeline)
+            assert peak == 2
+    finally:
+        cache.db.close()
+
+
+def test_parallel_chunks_refuse_changed_input_before_publication(tmp_path, timeline, monkeypatch):
+    monkeypatch.setattr(renderer.media, "_cpus", lambda: 2)
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    gate = Barrier(2, timeout=3, action=lambda: (tmp_path / "source.mp4").write_bytes(b"replacement"))
+
+    def span(t, out, *args, **kwargs):
+        out.write_bytes(b"stale")
+        gate.wait()
+
+    monkeypatch.setattr(renderer, "_span", span)
+    cache = Cache(tmp_path)
+    try:
+        with pytest.raises(renderer.Refused, match="input changed"):
+            renderer._chunks(timeline, timeline.shots, cache, tmp_path, True, "h264", "h264_nvenc")
+        assert not list((cache.root / "chunks").glob("*.mp4"))
+        assert not (tmp_path / "list.txt").exists()
     finally:
         cache.db.close()
