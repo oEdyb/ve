@@ -126,6 +126,8 @@ def visible_words(t: CompiledTimeline, src: str, words: list[WordTiming]) -> lis
 
     def visible(w: WordTiming) -> bool:
         """A word ending exactly at a restricted start is hidden too."""
+        if math.isnan(w.start_s) or math.isnan(w.end_s):
+            return True
         pos = bisect_right(hidden, (w.end_s, math.inf))
         return not pos or hidden[pos - 1][1] <= w.start_s
 

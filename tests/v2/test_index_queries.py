@@ -147,6 +147,8 @@ def test_restrictions_keep_distinct_word_and_event_boundaries():
     doc = ProjectDoc(sources={"c0": SourceTrack("c0", "screen", "video.mp4", duration_s=10)}, sections=(Section("one", sources=spans),))
     timeline = compile_timeline(doc, {})
     words = [WordTiming(a, b) for a in range(10) for b in range(a, 10)]
+    nan = float("nan")
+    words.extend([WordTiming(nan, 5), WordTiming(3, nan), WordTiming(nan, nan)])
     assert visible_words(timeline, "c0", words) == [
         w for w in words if not any(w.start_s < r.end_s and w.end_s >= r.start_s for r in spans if "microphone" not in r.roles)
     ]
