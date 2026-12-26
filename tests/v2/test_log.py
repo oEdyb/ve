@@ -389,3 +389,34 @@ def test_corrupt_snapshot_recovery_is_consistent_across_cli_commands(ve, tmp_pat
     ve("init", "a")
     (tmp_path / "ve.json").write_bytes(b"{")
     assert ve("show", "comments", error=True) == ve("show", "status", error=True)
+
+
+def test_log_uses_one_published_head_during_an_edit(ve, tmp_path, monkeypatch, capsys):
+    ve("init", "a")
+    first = store.load(tmp_path)
+    ve("do", "text k1 hi")
+    second = store.load(tmp_path)
+    assert first.state != second.state
+    # History is written before the head becomes visible. Publish it during the first read.
+    head = tmp_path / "ve.json"
+    store.atomic(head, first)
+    read = store.read_project_bytes
+    reads = 0
+
+    def publish(path):
+        nonlocal reads
+        data = read(path)
+        if path == head:
+            reads += 1
+            if reads == 1:
+                store.atomic(head, second)
+        return data
+
+    monkeypatch.setattr(store, "read_project_bytes", publish)
+    monkeypatch.setattr(sys, "argv", ["ve", "log"])
+    assert cli.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["rev"], payload["state"]) == (first.rev, first.state)
+    assert [entry["rev"] for entry in payload["data"]["entries"]] == [first.rev]
+    assert reads == 1
+    assert ve("log")["head_rev"] == second.rev

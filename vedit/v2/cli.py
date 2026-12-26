@@ -664,7 +664,7 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
         return _comments(root, args)
     if verb == "log":
         head = head_header(root)
-        page = history(root, args.limit, args.before, args.by, args.alt)
+        page = history(root, args.limit, args.before, args.by, args.alt, head=head)
         return dict(ok=True, rev=page["head_rev"], state=head.state, data=page, findings=[], findings_total=0, next="ve show status")
     if verb == "run":
         return run_tool(root, args)
