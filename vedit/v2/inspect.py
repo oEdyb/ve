@@ -11,6 +11,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run timeout
 from tempfile import TemporaryDirectory
 
+import msgspec
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -24,6 +25,7 @@ from .core.schema import Refused
 from .core.timeline import CompiledTimeline, Shot, WordTiming, audio_sources, compile_timeline, resolve
 from .core.unused import source_range, target_gaps, unused_gaps
 from .ingest import read_words
+from .probe import Window
 from .render import _ffmpeg_url, _open_pcm, _pcm_stamp, auto_klippt, render  # pyright: ignore[reportPrivateUsage]
 from .store import atomic
 from .tiles import render_tiles
@@ -371,6 +373,58 @@ def look_comment(t: CompiledTimeline, c: Comment, folder: Path) -> dict[str, obj
     return dict(path=str(out), comment=c.id, frame=f, x=c.x, y=c.y, stale=stale)
 
 
+def _source_batch(path: str, seeks: list[float], scale: str) -> list[Image.Image] | None:
+    """Decode a long GOP once when both ends seek to the same sync sample."""
+    # Limit the extra probe to dense sheets with enough repeated seeks to amortize it.
+    if len(seeks) < 24 or seeks[-1] - seeks[0] > 120 or Path(path).suffix.lower() not in (".mp4", ".mov") or _ffmpeg_url(path):
+        return None
+    intervals = ",".join(f"{at:.9f}%+#1" for at in (seeks[0], seeks[-1]))
+    entries = "format=format_name,start_time:stream=codec_name,start_time,time_base:packet=pts_time,flags"
+    try:
+        probe = ["ffprobe", "-v", "error", "-select_streams", "v", "-read_intervals", intervals, "-show_entries", entries]
+        info = msgspec.json.decode(media.run([*probe, "-of", "json", path]).stdout, type=Window)
+        if len(info.streams) != 1 or len(info.packets) != 2:
+            return None
+        stream = info.streams[0]
+        first, last = info.packets
+        if (
+            not info.format.format_name.startswith("mov,")
+            or stream.codec_name != "h264"
+            or float(info.format.start_time) != 0
+            or float(stream.start_time) != 0
+            or not stream.time_base.startswith("1/")
+            or "K" not in first.flags
+            or "K" not in last.flags
+            or first.pts_time != last.pts_time
+            or float(first.pts_time) > seeks[0]
+        ):
+            return None
+        # -ss truncates to microseconds and rounds to stream ticks. Only take exact
+        # tick boundaries with ample room for that truncation, even at fractional fps.
+        hz = int(stream.time_base[2:])
+        ticks = [round(s * hz) for s in seeks]
+        if not 0 < hz <= 100_000 or any(abs(s * hz - p) > 1e-5 for s, p in zip(seeks, ticks, strict=True)):
+            return None
+        select = "+".join(f"eq(pts,{p})" for p in ticks)
+        args = ["ffmpeg", "-v", "error", "-copyts", "-ss", f"{seeks[0]:.9f}", "-t", str(seeks[-1] - seeks[0] + 1), "-i", path]
+        args += ["-vf", f"select='{select}',{scale}", "-fps_mode", "passthrough", "-enc_time_base", stream.time_base, "-frame_pts", "1"]
+        # Name images by actual presentation time. A gap or a filter restart must
+        # never silently shift a later picture into an earlier slot.
+        with TemporaryDirectory() as tmp:
+            result = media.run([*args, "-frames:v", str(len(ticks)), Path(tmp) / "%d.png"])
+            if result.stderr.strip():
+                return None
+            tiles: list[Image.Image] = []
+            for p in ticks:
+                with Image.open(Path(tmp) / f"{p}.png") as tile:
+                    tiles.append(tile.copy())
+            return tiles
+    except media.ToolStopped:
+        raise
+    except (media.ToolFailed, TimeoutExpired, OSError, ValueError, ArithmeticError, msgspec.DecodeError):
+        return None
+
+
 def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, object]:
     if re.fullmatch(r"j\d+", target):
         gaps = target_gaps(t, unused_gaps(t, 0)[0], target)
@@ -394,8 +448,9 @@ def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, obj
     path = folder / f"source-{digest}.jpg"
     folder.mkdir(parents=True, exist_ok=True)
 
+    scale = f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1"
+
     def extract(seek: float) -> Image.Image:
-        scale = f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1"
         args = ["ffmpeg", "-v", "error", "-threads", "1", "-ss", f"{seek:.9f}", "-i", src.media, "-frames:v", "1", "-vf", scale]
         try:
             raw = media.run([*args, "-f", "image2pipe", "-vcodec", "png", "-"]).stdout
@@ -405,7 +460,8 @@ def look_source(t: CompiledTimeline, target: str, folder: Path) -> dict[str, obj
             raise Refused(f"Cannot extract {key}@{src.offset_s + seek:.2f}s", "ve check") from exc
 
     seeks = [max(0, math.floor((a + i * step - src.offset_s) * fps + 1e-7) / fps) for i in range(count)]
-    for i, (seek, tile) in enumerate(zip(seeks, media.parallel(extract, seeks), strict=True)):
+    tiles = _source_batch(src.media, seeks, scale) or media.parallel(extract, seeks)
+    for i, (seek, tile) in enumerate(zip(seeks, tiles, strict=True)):
         stamp = src.offset_s + seek
         x, y = i % 6 * width, i // 6 * height
         sheet.paste(tile, (x + (width - tile.width) // 2, y + (height - tile.height) // 2))
