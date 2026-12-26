@@ -176,7 +176,14 @@ class Cache:
                 os.mkdir("locks", dir_fd=root)
             folder = os.open("locks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
             dirs.callback(os.close, folder)
-            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, 0o666, dir_fd=folder)
+            stripe = os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, 0o666, dir_fd=folder)
+            # The caller takes ownership only after directory cleanup succeeds.
+            try:
+                dirs.close()
+            except BaseException:
+                os.close(stripe)
+                raise
+            return stripe
 
     @contextmanager
     def claim(self, key: str, wait: float) -> Generator[bool]:

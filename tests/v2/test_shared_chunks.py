@@ -435,3 +435,36 @@ def test_unreadable_stripe_stat_falls_back_unlocked(stripe_cache, monkeypatch):
     monkeypatch.setattr(os, "fstat", fail_on_file)
     with stripe_cache.claim("00", 0) as claimed:
         assert claimed
+
+
+def test_directory_close_failure_releases_new_stripe(stripe_cache, monkeypatch):
+    opened = os.open
+    close = os.close
+    stripe = None
+    failed = False
+
+    def track(name, *args, **kwargs):
+        nonlocal stripe
+        fd = opened(name, *args, **kwargs)
+        if name == "00.lock":
+            stripe = fd
+        return fd
+
+    def fail_directory_close(fd):
+        nonlocal failed
+        close(fd)
+        if stripe is not None and fd != stripe and not failed:
+            failed = True
+            raise OSError(errno.EIO, "directory close failed")
+
+    monkeypatch.setattr(os, "open", track)
+    monkeypatch.setattr(os, "close", fail_directory_close)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed and failed and stripe is not None
+        try:
+            os.fstat(stripe)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            close(stripe)
+            pytest.fail("unlocked fallback leaked the stripe descriptor")
