@@ -245,10 +245,22 @@ def screen_plate(op: Op) -> bool:
 
 
 def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[Shot, float, float, list[Op]]]:
-    # Sweep forward once. Each pin enters `active` when reached and leaves when passed, always in t.pins order.
-    pins = [(op, lo, hi) for op, lo, hi in t.pins if lo < stop and hi > start]
-    edges = sorted({f for op, lo, hi in pins if op.name in ("layout", "cam", "zoom") or screen_plate(op) for f in (lo, hi)})
-    entering = sorted(range(len(pins)), key=lambda i: pins[i][1])
+    for shot, left, right, indices in segment_pin_indices(t, start, stop):
+        yield shot, left, right, [t.pins[i][0] for i in indices]
+
+
+def segment_pin_indices(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[Shot, float, float, list[int]]]:
+    """Keep original pin positions so the renderer can recover timing and layer order even for duplicate operations."""
+    pins = t.pins
+    entering: list[int] = []
+    boundaries: set[int] = set()
+    for i, (op, lo, hi) in enumerate(pins):
+        if lo < stop and hi > start:
+            entering.append(i)
+            if op.name in ("layout", "cam", "zoom") or screen_plate(op):
+                boundaries.update((lo, hi))
+    edges = sorted(boundaries)
+    entering.sort(key=lambda i: pins[i][1])
     entered = 0
     active: list[int] = []
     for shot in t.shots:
@@ -260,7 +272,7 @@ def segments(t: CompiledTimeline, start: float, stop: float) -> Iterator[tuple[S
                 insort(active, entering[entered])
                 entered += 1
             active = [i for i in active if left < pins[i][2]]
-            yield shot, left, right, [pins[i][0] for i in active]
+            yield shot, left, right, active.copy()
 
 
 def transition_bounds(t: CompiledTimeline, op: Op) -> tuple[int, int, int]:

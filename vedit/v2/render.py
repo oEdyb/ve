@@ -38,7 +38,7 @@ from .core.audio import RATE, AppliedEffect, AudioSpan, PlannedAudio, planned_au
 from .core.ops import duration, focus, gain_db, options, transition_color, zoom_follow
 from .core.scene import FALLBACK, compile_scene, klippt_unsupported, needs_klippt, overlapping_pins
 from .core.schema import Op, Refused, SourceTrack
-from .core.timeline import CompiledTimeline, Shot, active_layout, camera, transition_bounds
+from .core.timeline import CompiledTimeline, Shot, active_layout, camera, segment_pin_indices, transition_bounds
 from .font_rules import caption_stamp
 from .layers import matte_for, picture, plate_input, scene_text, screen_plate, segments, soundtrack
 from .mp4_index import frame_times
@@ -226,7 +226,8 @@ def _video_span(
     cursor: _CursorFocus,
 ) -> None:
     parts: list[str] = []
-    for i, (shot, a, b, active) in enumerate(segments(t, start, stop)):
+    for i, (shot, a, b, indices) in enumerate(segment_pin_indices(t, start, stop)):
+        active = [t.pins[k][0] for k in indices]
         n = round(b - a)
         duration = (b - a) * shot.speed / t.fps
         at = shot.source_at(a, t.fps)
@@ -263,8 +264,9 @@ def _video_span(
                 vf = f"color=black:s={w}x{height}:r={rate}"
             branch = f"{vf},trim=end_frame={n},setpts=PTS-STARTPTS"
             if src is screen:
-                for k, (op, lo, hi) in enumerate(t.pins):
-                    if not screen_plate(op) or not lo <= a < hi:
+                for k in indices:
+                    op, lo, hi = t.pins[k]
+                    if not screen_plate(op):
                         continue
                     path, seek, length, chain = plate_input(t, op, lo, hi, a, b, width, rate)
                     idx = add(path, seek, length)
