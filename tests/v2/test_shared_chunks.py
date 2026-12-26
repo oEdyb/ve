@@ -302,3 +302,169 @@ def test_preview_cancel_reaches_parallel_gpu_chunks(root, monkeypatch, state):
     finally:
         os.close(read)
         os.close(write)
+
+
+def test_cancel_superseded_preview_during_deferred_chunk_claim(root, monkeypatch):
+    parent = media.Owner()
+    t = timeline(root / "source.mp4", 6)
+    monkeypatch.setattr(renderer, "_encoders", lambda codec: ["h264_nvenc"])
+    monkeypatch.setattr(renderer, "_chunk_key", lambda t, shot, *args, **kwargs: f"{shot.start_frame:02x}")
+    monkeypatch.setattr(renderer, "CLAIM_WAIT_S", 0.1)
+    monkeypatch.setattr(media, "_cpus", lambda: 2)
+    attempts = 0
+
+    def flock(handle, flags):
+        nonlocal attempts
+        if Path(handle.name).name == "00.lock":
+            attempts += 1
+            if attempts == 2:
+                parent.cancel()
+            raise BlockingIOError
+        fcntl.flock(handle, flags)
+
+    def span(t, out, start, *args, **kwargs):
+        media.check_cancelled("chunk")
+        out.write_bytes(b"chunk %d" % start)
+
+    monkeypatch.setattr(cache_module, "fcntl", SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB))
+    monkeypatch.setattr(renderer, "_span", span)
+    with parent.owns(), pytest.raises(media.ToolStopped):
+        renderer.render(t, root / "preview.mp4", proxy=True, backend="ffmpeg")
+    # The initial nonblocking attempt and the deferred retry. No further polls after cancellation.
+    assert attempts == 2
+    assert not (root / "preview.mp4").exists()
+
+
+def test_chunk_claim_does_not_wait_for_a_pipe_reader(tmp_path):
+    from threading import Event, Thread
+
+    cache = Cache(tmp_path)
+    folder = cache.root / "locks"
+    folder.mkdir()
+    pipe = folder / "00.lock"
+    os.mkfifo(pipe)
+    finished = Event()
+
+    def claim():
+        with cache.claim("00", 0) as claimed:
+            if claimed:
+                finished.set()
+
+    worker = Thread(target=claim)
+    worker.start()
+    try:
+        assert finished.wait(1), "zero-wait claim blocked opening a pipe"
+    finally:
+        # Let the original blocking open finish even on a regression.
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        worker.join(3)
+        os.close(reader)
+        cache.db.close()
+    assert pipe.is_fifo()
+
+
+@pytest.fixture
+def stripe_cache(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        yield cache
+    finally:
+        cache.db.close()
+
+
+def test_new_chunk_lock_respects_regular_file_permissions(stripe_cache):
+    previous = os.umask(0o022)
+    try:
+        with stripe_cache.claim("00", 0):
+            assert (stripe_cache.root / "locks/00.lock").stat().st_mode & 0o777 == 0o644
+    finally:
+        os.umask(previous)
+
+
+def test_pipe_reader_sees_eof_before_unlocked_encode(stripe_cache):
+    pipe = stripe_cache.root / "locks/00.lock"
+    pipe.parent.mkdir()
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with stripe_cache.claim("00", 0) as claimed:
+            assert claimed
+            assert os.read(reader, 1) == b""
+    finally:
+        os.close(reader)
+
+
+def test_cancel_after_claim_sleep_prevents_acquiring_freed_lock(stripe_cache, monkeypatch):
+    parent = media.Owner()
+    path = stripe_cache.root / "locks/00.lock"
+    path.parent.mkdir()
+    with path.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+
+        def wake(_):
+            parent.cancel()
+            fcntl.flock(held, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(cache_module, "time", SimpleNamespace(monotonic=lambda: 0, sleep=wake))
+        with parent.owns(), pytest.raises(media.ToolStopped), stripe_cache.claim("00", 1):
+            pytest.fail("cancelled claim proceeded after waking")
+
+
+def test_redirected_stripes_never_create_external_lock(stripe_cache, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (stripe_cache.root / "locks").symlink_to(outside)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed
+        assert not list(outside.iterdir())
+
+
+def test_unreadable_stripe_stat_falls_back_unlocked(stripe_cache, monkeypatch):
+    path = stripe_cache.root / "locks/00.lock"
+    path.parent.mkdir()
+    path.touch()
+    stripe = path.stat()
+    stat = os.fstat
+
+    def fail_on_file(fd):
+        found = stat(fd)
+        if os.path.samestat(found, stripe):
+            raise OSError(errno.EIO, "cannot inspect lock")
+        return found
+
+    monkeypatch.setattr(os, "fstat", fail_on_file)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed
+
+
+def test_directory_close_failure_releases_new_stripe(stripe_cache, monkeypatch):
+    opened = os.open
+    close = os.close
+    stripe = None
+    failed = False
+
+    def track(name, *args, **kwargs):
+        nonlocal stripe
+        fd = opened(name, *args, **kwargs)
+        if name == "00.lock":
+            stripe = fd
+        return fd
+
+    def fail_directory_close(fd):
+        nonlocal failed
+        close(fd)
+        if stripe is not None and fd != stripe and not failed:
+            failed = True
+            raise OSError(errno.EIO, "directory close failed")
+
+    monkeypatch.setattr(os, "open", track)
+    monkeypatch.setattr(os, "close", fail_directory_close)
+    with stripe_cache.claim("00", 0) as claimed:
+        assert claimed and failed and stripe is not None
+        try:
+            os.fstat(stripe)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            close(stripe)
+            pytest.fail("unlocked fallback leaked the stripe descriptor")

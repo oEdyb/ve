@@ -4,7 +4,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -177,6 +177,26 @@ class Cache:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.executemany("UPDATE artifacts SET last_used_at=? WHERE key=?", [(now + i, key) for i, key in enumerate(keys)])
 
+    def _open_stripe(self, name: str, flags: int) -> int:
+        # Pin both directories so a swap between mkdir and open cannot redirect the create.
+        if "/" in name:
+            raise OSError(errno.EINVAL, "Invalid lock name", name)
+        with ExitStack() as dirs:
+            root, _ = self._open_root(self._root_real)
+            dirs.callback(os.close, root)
+            with suppress(FileExistsError):
+                os.mkdir("locks", dir_fd=root)
+            folder = os.open("locks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            dirs.callback(os.close, folder)
+            stripe = os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, 0o666, dir_fd=folder)
+            # The caller takes ownership only after directory cleanup succeeds.
+            try:
+                dirs.close()
+            except BaseException:
+                os.close(stripe)
+                raise
+            return stripe
+
     @contextmanager
     def claim(self, key: str, wait: float) -> Generator[bool]:
         """Lock the stripe of an artifact key, so two processes rarely make the same artifact at once.
@@ -184,26 +204,32 @@ class Cache:
         Yields False when another process still holds it after wait seconds. A dead process holds nothing.
         Without working locks it yields True unlocked, as if no other process ran. Keys sharing a stripe only wait for each other.
         """
-        try:
-            folder = self.root / "locks"
-            folder.mkdir(exist_ok=True)
-            handle = (folder / f"{key[-2:]}.lock").open("a")
-        except OSError:
-            yield True
-            return
-        with handle:
+        media.check_cancelled("chunk claim")
+        with ExitStack() as stack:
+            try:
+                handle = stack.enter_context(open(f"{key[-2:]}.lock", "a", opener=self._open_stripe))
+                if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise OSError(errno.EINVAL, "Not a regular lock file", handle.name)
+            except OSError:
+                stack.close()  # In particular, never hold a FIFO writer through the encode.
+                media.check_cancelled("chunk claim")
+                yield True
+                return
             deadline = time.monotonic() + wait
             while True:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     claimed = True
                 except BlockingIOError:
+                    media.check_cancelled("chunk claim")
                     claimed = False
                 except OSError:
                     claimed = True  # No working locks here.
                 if claimed or time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+                media.check_cancelled("chunk claim")
+            media.check_cancelled("chunk claim")
             yield claimed
 
     def chunk(self, key: str) -> Path:
