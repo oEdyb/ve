@@ -510,3 +510,48 @@ def test_eviction_never_follows_a_folder_swapped_in_after_the_check(tmp_path, mo
         assert cache.status()["count"] == 1
     finally:
         cache.db.close()
+
+
+@pytest.mark.parametrize("swapped", ["cache", ".ve"])
+def test_eviction_refuses_a_cache_root_swapped_before_it_is_pinned(tmp_path, monkeypatch, swapped):
+    cache = Cache(tmp_path)
+    entry = cache.soundtrack("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"old")
+    cache.register("old", "audio:old", entry)
+    folder = cache.root if swapped == "cache" else tmp_path / ".ve"
+    outside = tmp_path / "outside"
+    unrelated = outside / entry.relative_to(folder)
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(b"keep me")
+    real = os.open
+
+    def swap(path, *args, **kwargs):
+        if path == cache.root and not folder.is_symlink():
+            folder.rename(tmp_path / "moved")
+            folder.symlink_to(outside)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    try:
+        cache.evict_lru(0)
+    except sqlite3.Error:
+        pass  # The database moved with the swapped folder.
+    finally:
+        cache.db.close()
+    assert unrelated.read_bytes() == b"keep me"
+
+
+def test_eviction_forgets_an_entry_whose_folder_is_gone(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        entry = cache.soundtrack("old")
+        entry.parent.mkdir()
+        entry.write_bytes(b"old")
+        cache.register("old", "audio:old", entry)
+        entry.parent.rename(tmp_path / "gone")
+        # A stale row would keep counting against the budget and evict valid entries.
+        assert cache.evict_lru(0) == ["old"]
+        assert cache.status() == {"count": 0, "size_bytes": 0}
+    finally:
+        cache.db.close()

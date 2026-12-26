@@ -58,6 +58,9 @@ class Cache:
     def __init__(self, project_dir: Path, global_dir: Path | None = None):
         self.root = global_dir or project_dir / ".ve/cache"
         self.root.mkdir(parents=True, exist_ok=True)
+        # The folder this cache opened, through any symlinked project or global root. Eviction removes only inside it.
+        found = self.root.stat()
+        self._root_id = found.st_dev, found.st_ino
         self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
         try:
             self.db.executescript("""
@@ -199,8 +202,15 @@ class Cache:
             raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
         folder = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY)
         try:
+            # The root or a folder above it can be swapped before it is opened.
+            pinned = os.fstat(folder)
+            if (pinned.st_dev, pinned.st_ino) != self._root_id:
+                raise OSError(errno.ESTALE, "Cache folder changed during cleanup", str(anchor))
             for name in parts[:-1]:
-                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                try:
+                    inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                except FileNotFoundError:
+                    return  # Already gone with its folder, as unlink(missing_ok=True) treated it.
                 os.close(folder)
                 folder = inner
             with suppress(FileNotFoundError):
