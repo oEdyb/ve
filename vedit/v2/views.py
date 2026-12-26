@@ -2,6 +2,8 @@ import hashlib
 import math
 import re
 from argparse import Namespace
+from bisect import bisect_right
+from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
 
@@ -79,19 +81,47 @@ def covers_inset(root: Path, path: Path, layout: str, w: int, h: int, cue: float
     return covered
 
 
+def _inset_spans(t: CompiledTimeline, start: int, stop: int) -> Iterator[tuple[Shot, float, float, str]]:
+    for shot, left, right, active in segments(t, start, stop):
+        layout = next((x.args[1] for x in reversed(active) if x.name in ("layout", "cam")), str(t.doc.over.get("layout")))
+        if layout.startswith("inset"):
+            yield shot, left, right, layout
+
+
 def camera_findings(t: CompiledTimeline, root: Path) -> tuple[Finding, ...]:
     found: list[Finding] = []
     canvas = t.doc.canvas
-    for op, lo, hi in t.pins:
-        if op.name != "place" or screen_plate(op) or any(a.code == "CAM_COVERED" and a.at == op.id for a in t.doc.accepted):
-            continue
+    accepted = {a.at for a in t.doc.accepted if a.code == "CAM_COVERED"}
+    plates = [pin for pin in t.pins if pin[0].name == "place" and pin[0].id not in accepted and not screen_plate(pin[0])]
+    if not plates:
+        return ()
+
+    # Foreground plates clip a segment but never split it. Keep every renderer
+    # boundary (including zoom and screen plates), even for unchanged layouts.
+    # Sparse timelines (1,500 cuts with per-cut layouts) broke even around
+    # 48 plates. Below that, scan lazily to avoid indexing long unused gaps.
+    spans = None
+    if len(plates) > 48:
+        spans = list(_inset_spans(t, min(lo for _, lo, _ in plates), max(hi for _, _, hi in plates)))
+
+    def overlapping(lo: int, hi: int) -> Iterator[tuple[Shot, float, float, str]]:
+        if lo >= hi:
+            return
+        if spans is None:
+            yield from _inset_spans(t, lo, hi)
+            return
+        first = bisect_right(spans, lo, key=lambda span: span[2])
+        for i in range(first, len(spans)):
+            shot, left, right, layout = spans[i]
+            if left >= hi:
+                break
+            yield shot, max(lo, left), min(hi, right), layout
+
+    for op, lo, hi in plates:
         name = op.args[1]
         path = root / (t.doc.assets[name].path if name in t.doc.assets else name)
         cue = duration(options(op.args).get("cue", "0s"), zero=True)
-        for shot, a, b, active in segments(t, lo, hi):
-            layout = next((x.args[1] for x in reversed(active) if x.name in ("layout", "cam")), str(t.doc.over.get("layout")))
-            if not layout.startswith("inset"):
-                continue
+        for shot, a, b, layout in overlapping(lo, hi):
             cam = next((s for s in t.tracks(shot) if s.role == "camera" and s.width and s.height), None)
             if not cam or shot.source_at(a, t.fps) >= cam.offset_s + cam.duration_s or shot.source_at(b, t.fps) <= cam.offset_s:
                 continue
