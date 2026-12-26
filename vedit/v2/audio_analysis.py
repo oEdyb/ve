@@ -123,6 +123,13 @@ def _read_join(directory: int | None, name: str) -> Metrics | None:
     return None
 
 
+def _same_recording(left: PlannedAudio | None, right: PlannedAudio | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    a, b = left.span.src, right.span.src
+    return a.id == b.id and abs(a.offset_s - b.offset_s) < 1 / RATE
+
+
 def _analyze(
     t: CompiledTimeline, words: Words, root: Path, cache: Cache | None, directory: int | None, selected: set[str] | None
 ) -> tuple[dict[str, Metrics], dict[str, Finding]]:
@@ -142,6 +149,9 @@ def _analyze(
             and abs(left.end_s - right.start_s) < 1e-6
             and all(not p or not p.effects for p in pair)
             and abs(left.audio_end_s - right.audio_start_s) < 1 / RATE
+            # Restored footage can switch from cleaned dialogue to the raw mic mid-take.
+            and _same_recording(pair[0], pair[1])
+            and _same_recording(pair[2], pair[3])
         ):
             continue
         mic = pair[1]
