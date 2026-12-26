@@ -146,6 +146,30 @@ def test_events_push_rev(server, project: Path):
     conn.close()
 
 
+def test_events_announce_a_replaced_source(server, project: Path):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    conn.request("GET", "/events")
+    res = conn.getresponse()
+
+    def event():
+        lines = []
+        while (line := res.fp.readline().decode().rstrip("\n")) != "":
+            if not line.startswith(":"):
+                lines.append(line)
+        return lines
+
+    hello = json.loads(event()[1].removeprefix("data: "))
+    # A new file under the same name. The project file itself does not change.
+    (project / "b.mp4").write_bytes((project / "a.mp4").read_bytes() + b"\0")
+    (project / "b.mp4").replace(project / "a.mp4")
+    while not (lines := event()):
+        pass  # keepalive
+    assert lines[0] == "event: rev"
+    replaced = json.loads(lines[1].removeprefix("data: "))
+    assert replaced["fp"] == hello["fp"] and replaced["sources"] != hello["sources"]
+    conn.close()
+
+
 def test_finding_times_do_not_rescan_shots_and_pins(project, monkeypatch):
     from msgspec.structs import replace
 

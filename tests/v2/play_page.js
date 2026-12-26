@@ -713,6 +713,40 @@ const scenarios = {
     assert.deepEqual(media, [url(1)]);
   },
 
+  async replaced_source_renders_the_live_picture_again() {
+    await open(1);
+    const files = (sources) => stream.emit("rev", { data: JSON.stringify({ rev: 1, fp: "f1", sources }) });
+    files("s1");
+    await settle();
+    assert.equal(states().length, 1);
+    files("s2"); // same project file, a source file replaced under it
+    await settle();
+    assert.equal(states().length, 2);
+    await answer(states()[1], snap(1, { key: "k1b", ready: false }));
+    await answer(renders()[0], { ...rendered(1), key: "k1b", video_url: url(1, "k1b") });
+    assert.deepEqual(media, [url(1), url(1, "k1b")]);
+  },
+
+  async source_replaced_while_disconnected_is_picked_up_on_reconnect() {
+    await open(1);
+    stream.emit("rev", { data: JSON.stringify({ rev: 1, fp: "f1", sources: "s1" }) });
+    stream.emit("error");
+    stream.emit("open");
+    stream.emit("rev", { data: JSON.stringify({ rev: 1, fp: "f1", sources: "s2" }) });
+    await settle();
+    assert.equal(states().length, 2);
+  },
+
+  async pinned_revision_ignores_replaced_sources() {
+    page.retarget(page.B, { alt: null, rev: 1 });
+    await answer(states().at(-1), snap(1, { current: false }));
+    const before = states().length;
+    stream.emit("rev", { data: JSON.stringify({ rev: 2, fp: "f2", sources: "s1" }) });
+    stream.emit("rev", { data: JSON.stringify({ rev: 2, fp: "f2", sources: "s2" }) });
+    await settle();
+    assert.equal(states().length, before);
+  },
+
   async pruned_preview_is_rendered_and_loaded_again() {
     await open(1);
     announce(2);

@@ -279,6 +279,7 @@ let pendingLog = null;
 let diff = null;
 let pendingDiff = null;
 let decoded = null;      // newest curves the server has announced
+let sources;             // identity of the files the previews read, as last announced
 let draft = null;        // open composer: { pane, snap, frame, x, y, saving }
 let selected = null;     // comment id
 let filter = "open";
@@ -1521,9 +1522,12 @@ function connect() {
   es.addEventListener("comments", (ev) => freshNotes(JSON.parse(ev.data).generation));
   es.addEventListener("signals", (ev) => freshCurves(JSON.parse(ev.data).generation));
   es.addEventListener("rev", (ev) => {
-    const { fp, comments_generation, signals_generation } = JSON.parse(ev.data);
+    const { fp, sources: files, comments_generation, signals_generation } = JSON.parse(ev.data);
+    // A source replaced under the same name leaves ve.json as it was, so the snapshot alone would not show it.
+    const replaced = sources !== undefined && files !== undefined && files !== sources;
+    if (files !== undefined) sources = files;
     loadLog();
-    for (const p of panes()) if (!p.target.rev) p.refresh(fp);
+    for (const p of panes()) if (!p.target.rev) replaced ? p.load() : p.refresh(fp);
     if (comments_generation !== undefined) freshNotes(comments_generation);
     if (signals_generation !== undefined) freshCurves(signals_generation);
   });

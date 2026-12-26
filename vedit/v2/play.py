@@ -39,6 +39,7 @@ from .store import HistoryCache, history, load, read_project_bytes
 PAGE = Path(__file__).with_name("play.html")
 POLL_S = 0.4
 KEEPALIVE_S = 10.0
+SOURCES_POLL_S = 2.0  # Checks every file the previews read: about 0.6 ms for 90 sources.
 CHUNK = 256 * 1024
 VISUAL = ("place", "text", "hook", "zoom", "cam", "layout", "transition")
 # Render and storyboard resolve project-relative asset paths, so they run inside the project folder.
@@ -295,6 +296,34 @@ def _stamp(root: Path, cache: _StampCache | None = None) -> tuple[str, int]:
     if cache is not None:
         cache.entry = (raw, stamp) if len(raw) <= 8 * 1024 * 1024 else None
     return stamp
+
+
+class _Sources:
+    """Files the previews read. Replacing one leaves ve.json as it was, so its stamp alone would not announce it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.fp: str | None = None
+        self.paths: frozenset[str] = frozenset()
+
+    def stamp(self, fp: str) -> str:
+        if fp != self.fp:
+            self.fp, self.paths = fp, _media_paths(self.root)
+        return hashlib.sha256(msgspec.json.encode(play_cache.media_stamps(self.root, self.paths))).hexdigest()[:12]
+
+
+def _media_paths(root: Path) -> frozenset[str]:
+    try:
+        doc = load(root)
+    except (OSError, Refused):
+        return frozenset()
+    paths: set[str] = set()
+    for alt in (None, *doc.versions):
+        try:
+            paths |= play_cache.media_paths(versioned(doc, alt))
+        except Exception:  # noqa: BLE001, S112 - a branch that cannot be built has no preview to refresh
+            continue
+    return frozenset(paths)
 
 
 class StageServer(ThreadingHTTPServer):
@@ -602,7 +631,10 @@ class Handler(BaseHTTPRequestHandler):
         generation = comments.book_generation(root)
         decoded = curves.generation
         last = _stamp(root, self.stage.stamp_cache)
-        hello = dict(rev=last[1], fp=last[0], comments_generation=generation, signals_generation=decoded)
+        sources = _Sources(root)
+        files = sources.stamp(last[0])
+        checked = time.monotonic()
+        hello = dict(rev=last[1], fp=last[0], sources=files, comments_generation=generation, signals_generation=decoded)
         self.wfile.write(f"event: rev\ndata: {json.dumps(hello)}\n\n".encode())
         self.wfile.flush()
         quiet = time.monotonic()
@@ -619,9 +651,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 quiet = time.monotonic()
             now = _stamp(root, self.stage.stamp_cache)
-            if now != last:
-                last = now
-                self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': now[1], 'fp': now[0]})}\n\n".encode())
+            moved, replaced = now != last, files
+            if moved or time.monotonic() - checked >= SOURCES_POLL_S:
+                checked = time.monotonic()
+                replaced = sources.stamp(now[0])
+                moved = moved or replaced != files
+            if moved:
+                last, files = now, replaced
+                self.wfile.write(f"event: rev\ndata: {json.dumps({'rev': now[1], 'fp': now[0], 'sources': files})}\n\n".encode())
                 self.wfile.flush()
                 quiet = time.monotonic()
             elif time.monotonic() - quiet > KEEPALIVE_S:

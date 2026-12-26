@@ -41,22 +41,7 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
     effective = replace(
         versioned(doc, alt), rev=0, parent_rev=None, next_id=1, counters={}, state="edited", versions={}, accepted=(), commit=None
     )
-    stamps: dict[str, tuple[int, ...] | None] = {}
-    if root is not None:
-        paths = {asset.path for asset in effective.assets.values()}
-        paths.update(asset_refs(effective) - effective.assets.keys())
-        # Separate previews made before plate_input preserved explicit local paths.
-        paths = {name if media.literal_protocol_path(name) else str(opened_media(name)) for name in paths}
-        # Stage state for the current edit skips digest verification, even for hashed sources.
-        paths.update(s.media for s in effective.sources.values())
-        paths.update(s.words_path for s in effective.sources.values() if s.words_path)
-        if any(zoom_follow(op) == "cursor" for op in effective.tracks.zooms):
-            paths.update(s.path + ".cursor.json" for s in effective.sources.values())
-        for name in sorted(paths):
-            try:
-                stamps[name] = saved_stamp(file_stamp(root / name))
-            except OSError:
-                stamps[name] = None
+    stamps = media_stamps(root, media_paths(effective)) if root is not None else {}
     fonts = (caption_stamp(effective.tracks.texts),) if effective.tracks.texts else ()
     tracks = effective.tracks
     # Stage previews and storyboards use automatic renderer selection.
@@ -65,6 +50,30 @@ def render_identity(doc: ProjectDoc, alt: str | None, root: Path | None) -> tupl
         native = (klippt.available() is not None,)
     key = hashlib.sha256(msgspec.json.encode((CACHE_VERSION, effective, stamps, *fonts, *native))).hexdigest()[:12]
     return key, any(native)
+
+
+def media_paths(doc: ProjectDoc) -> set[str]:
+    """Files whose replacement changes the preview of this version."""
+    paths = {asset.path for asset in doc.assets.values()}
+    paths.update(asset_refs(doc) - doc.assets.keys())
+    # Separate previews made before plate_input preserved explicit local paths.
+    paths = {name if media.literal_protocol_path(name) else str(opened_media(name)) for name in paths}
+    # Stage state for the current edit skips digest verification, even for hashed sources.
+    paths.update(s.media for s in doc.sources.values())
+    paths.update(s.words_path for s in doc.sources.values() if s.words_path)
+    if any(zoom_follow(op) == "cursor" for op in doc.tracks.zooms):
+        paths.update(s.path + ".cursor.json" for s in doc.sources.values())
+    return paths
+
+
+def media_stamps(root: Path, paths: Iterable[str]) -> dict[str, tuple[int, ...] | None]:
+    stamps: dict[str, tuple[int, ...] | None] = {}
+    for name in sorted(paths):
+        try:
+            stamps[name] = saved_stamp(file_stamp(root / name))
+        except OSError:
+            stamps[name] = None
+    return stamps
 
 
 def asset_refs(doc: ProjectDoc) -> set[str]:
