@@ -170,7 +170,7 @@ class Cache:
         if "/" in name:
             raise OSError(errno.EINVAL, "Invalid lock name", name)
         with ExitStack() as dirs:
-            root = self._pinned_root(self.root)
+            root, _ = self._open_root(self._root_real)
             dirs.callback(os.close, root)
             with suppress(FileExistsError):
                 os.mkdir("locks", dir_fd=root)
