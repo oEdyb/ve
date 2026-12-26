@@ -5,6 +5,7 @@ import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from io import BufferedReader
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -28,11 +29,25 @@ def atomic(path: Path, data: object) -> None:
             tmp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _project_file(path: Path) -> Generator[BufferedReader, None, None]:
+    # A restore can replace a regular file with a pipe between scanning and opening.
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as file:
+        if not stat.S_ISREG(os.stat(file.fileno()).st_mode):
+            raise Refused(f"Expected a regular file: {path}", "Restore the project JSON file")
+        yield file
+
+
+def read_project_bytes(path: Path) -> bytes:
+    with _project_file(path) as file:
+        return file.read()
+
+
 def load(root: Path, rev: int | None = None) -> ProjectDoc:
     path = root / ("ve.json" if rev is None else f".ve/history/r{rev}.json")
     if not path.exists():
         raise Refused(f"No {path}", "ve init --help")
-    return msgspec.json.decode(path.read_bytes(), type=ProjectDoc)
+    return msgspec.json.decode(read_project_bytes(path), type=ProjectDoc)
 
 
 def now_utc() -> str:
@@ -45,7 +60,7 @@ def save(root: Path, doc: ProjectDoc, commit: CommitInfo) -> ProjectDoc:
     head_rev = head_header(root).rev if (root / "ve.json").exists() else 0
     # History is written first. Only the published head makes it immutable.
     if doc.rev <= head_rev and path.exists():
-        if path.read_bytes() != msgspec.json.encode(doc):
+        if read_project_bytes(path) != msgspec.json.encode(doc):
             raise Refused(f"History r{doc.rev} already exists", "Restore ve.json from .ve/history/ or use a fresh project directory")
     else:
         atomic(path, doc)
@@ -64,7 +79,7 @@ def head_header(root: Path) -> _Header:
     path = root / "ve.json"
     if not path.exists():
         raise Refused(f"No {path}", "ve init --help")
-    return msgspec.json.decode(path.read_bytes(), type=_Header)
+    return msgspec.json.decode(read_project_bytes(path), type=_Header)
 
 
 class _HistoryChanged(Exception):
@@ -136,7 +151,7 @@ def history(
     revs, stamps = _history_files(folder, head.rev, cache is not None)
 
     def read(rev: int) -> bytes:
-        with (folder / f"r{rev}.json").open("rb") as file:
+        with _project_file(folder / f"r{rev}.json") as file:
             data = file.read()
             # A restore can swap directories between the scan and open. Never publish
             # comparisons under another file's identity, even if the old path returns.

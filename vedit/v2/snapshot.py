@@ -14,6 +14,7 @@ from .core.ops import versioned
 from .core.schema import ProjectDoc, Refused
 from .core.timeline import CompiledTimeline, compile_timeline
 from .ingest import read_words
+from .store import read_project_bytes
 
 
 def absolute_sources(doc: ProjectDoc, root: Path) -> ProjectDoc:
@@ -60,7 +61,7 @@ def checked_key(value: str) -> str:
 def load_snapshot(root: Path, alt: str | None, rev: int | None, expected: str | None = None) -> Snapshot:
     path = root / ("ve.json" if rev is None else f".ve/history/r{rev}.json")
     try:
-        raw = path.read_bytes()
+        raw = read_project_bytes(path)
     except FileNotFoundError as e:
         raise StageError("NOT_FOUND", f"Missing {path.name}", "ve log", 404) from e
     fp = hashlib.sha256(raw).hexdigest()[:12]

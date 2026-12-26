@@ -1,4 +1,6 @@
 import json
+import os
+import signal
 import sys
 import threading
 from types import SimpleNamespace
@@ -332,6 +334,50 @@ def test_stage_log_can_read_without_caching_when_identity_check_fails(ve, tmp_pa
     def unavailable(fd):
         raise OSError("metadata unavailable")
 
-    monkeypatch.setattr(store, "os", SimpleNamespace(fstat=unavailable))
+    monkeypatch.setattr(store, "os", SimpleNamespace(**{**vars(os), "fstat": unavailable}))
     assert store.history(tmp_path, cache=cache) == expected
     assert not cache.entries
+
+
+def test_history_rejects_replacement_pipes_and_accepts_regular_links(ve, tmp_path, monkeypatch):
+    ve("init", "a")
+    revision = tmp_path / ".ve/history/r1.json"
+    original = revision.rename(tmp_path / "saved.json")
+    revision.symlink_to(original)
+    doc = store.load(tmp_path, 1)
+    assert store.history(tmp_path)["entries"][0]["kind"] == "init"
+    scan = store._history_files
+
+    def swap(*args):
+        result = scan(*args)
+        if revision.is_symlink():
+            revision.unlink()
+            os.mkfifo(revision)
+        return result
+
+    def timeout(*_):
+        pytest.fail("history blocked opening a pipe")
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(2)
+        monkeypatch.setattr(store, "_history_files", swap)
+        assert store.history(tmp_path, cache=store.HistoryCache())["entries"] == []
+        with pytest.raises(Refused, match="regular file"):
+            play.load_snapshot(tmp_path, None, 1)
+        with pytest.raises(Refused, match="regular file"):
+            store.load(tmp_path, 1)
+        with pytest.raises(Refused, match="regular file"):
+            store.save(tmp_path, doc, doc.commit)
+        revision.unlink()
+        revision.symlink_to(original)
+        assert play.load_snapshot(tmp_path, None, 1).doc.rev == 1
+        head = tmp_path / "ve.json"
+        head.unlink()
+        os.mkfifo(head)
+        with pytest.raises(Refused, match="regular file"):
+            store.history(tmp_path)
+        assert play._stamp(tmp_path) == ("", -1)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
