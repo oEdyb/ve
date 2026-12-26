@@ -365,7 +365,7 @@ class _PcmInputs(ExitStack):
         self.enabled = enabled
         self.stamps: dict[int, tuple[int, ...]] = {}
 
-    def pin(self, path: Path, end: int) -> Path | None:
+    def pin(self, path: Path, end: int) -> int | None:
         if not self.enabled or not _local_wav(path):
             return None
         try:
@@ -379,7 +379,7 @@ class _PcmInputs(ExitStack):
                 os.lseek(fd, 0, os.SEEK_SET)
                 self.enter_context(pending.pop_all())
                 self.stamps[fd] = stamp
-                return Path(f"/dev/fd/{fd}")
+                return fd
         except OSError:
             return None
 
@@ -439,11 +439,15 @@ def _mix(
         chain.extend([f"apad=whole_len={hi - lo - skip}", f"atrim=end_sample={hi - lo - skip}", clock])
         mutes = [e for e in plan.effects if e.op.name == "mute" and e.start - e.soft < muted_to and e.end + e.soft > muted_from]
         if mutes:
-            path = splice(span, lo, hi, chain, mutes, folder, cache)
+            # For several holds the codec probe costs less than decoding each room patch separately.
+            with _PcmInputs(pcm is not None and pcm.enabled and shot.speed == 1 and len(mutes) >= 4) as recording:
+                native = recording.pin(Path(src.media), hi - span.origin)
+                path = splice(span, lo, hi, chain, mutes, folder, cache, native_fd=native)
+                recording.verify()
             idx = add(path, 0, (hi - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
         else:
-            idx = add(pinned or src, (lo + skip - span.origin) * shot.speed / RATE, length)
+            idx = add(Path(f"/dev/fd/{pinned}") if pinned is not None else src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:
             op, a, b = effect.op, effect.start, effect.end
             if op.name == "audio-fx":
