@@ -7,6 +7,7 @@ import sqlite3
 import struct
 import threading
 import time
+import wave
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -366,15 +367,23 @@ def _seekable_pcm(path: Path, end: int, opened: BinaryIO | None = None) -> bool:
         return False
 
 
+_PcmSources = dict[tuple[Path, int], tuple[int, ...]]
+
+
 class _PcmInputs(ExitStack):
     """Keep the recordings checked for direct seeks open through FFmpeg's last read."""
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, retry: _PcmSources | None = None) -> None:
         super().__init__()
         self.enabled = enabled
-        self.stamps: dict[int, tuple[int, ...]] = {}
+        self.retry = retry
+        self.stamps: dict[int, tuple[Path, int, tuple[int, ...]]] = {}
 
-    def pin(self, path: Path, end: int) -> int | None:
+    def pin(self, path: Path, end: int) -> int | tuple[int, ...] | None:
+        # The retry has released its descriptors. Return the original identity
+        # so the mixer can stage the window once it knows the aligned start.
+        if self.retry is not None:
+            return self.retry.get((path, end))
         if not self.enabled or not _local_wav(path):
             return None
         try:
@@ -387,14 +396,44 @@ class _PcmInputs(ExitStack):
                 # Rewind the underlying descriptor even if the buffered reader has read ahead.
                 os.lseek(fd, 0, os.SEEK_SET)
                 self.enter_context(pending.pop_all())
-                self.stamps[fd] = stamp
+                self.stamps[fd] = (path, end, stamp)
                 return fd
         except OSError:
             return None
 
     def verify(self) -> None:
-        if any(_pcm_stamp(os.fstat(fd)) != stamp for fd, stamp in self.stamps.items()):
+        if any(_pcm_stamp(os.fstat(fd)) != stamp for fd, (_, _, stamp) in self.stamps.items()):
             raise media.ToolFailed("Audio input changed during decoding")
+
+
+def _retry_pcm(path: Path, stamp: tuple[int, ...], start: int, end: int, folder: Path) -> Path:
+    """Stage only the requested samples, one verified recording at a time, without inheriting descriptors."""
+    with _open_pcm(path) as source:
+        if _pcm_stamp(os.fstat(source.fileno())) != stamp:
+            raise media.ToolFailed("Audio input changed before retry")
+        with wave.open(source, "rb") as wav:
+            channels = wav.getnchannels()
+            # Keep raw samples explicit: a new WAV header can trigger compressed-stream detection mid-take.
+            suffix = "mono16" if channels == 1 else "stereo16"
+            # Several tracks may share a window. Reuse its private copy within this encode only.
+            key = hashlib.sha256(msgspec.json.encode((stamp, start, end))).hexdigest()
+            dest = folder / f"{key}.{suffix}"
+            if dest.exists():
+                return dest
+            wav.setpos(start)
+            with dest.open("xb") as target:
+                remaining = end - start
+                while remaining:
+                    media.check_cancelled()
+                    count = min(remaining, RATE)
+                    block = wav.readframes(count)
+                    if len(block) != count * channels * 2:
+                        raise media.ToolFailed("Audio input changed during retry")
+                    target.write(block)
+                    remaining -= count
+        if _pcm_stamp(os.fstat(source.fileno())) != stamp:
+            raise media.ToolFailed("Audio input changed during retry")
+    return dest
 
 
 def _mix(
@@ -458,10 +497,14 @@ def _mix(
             # For several holds the codec probe costs less than decoding each room patch separately.
             with _PcmInputs(pcm is not None and pcm.enabled and shot.speed == 1 and len(mutes) >= 4) as recording:
                 native = recording.pin(Path(src.media), hi - span.origin)
+                assert not isinstance(native, tuple)  # This short-lived pin never retries.
                 path = splice(span, lo, finish, chain, mutes, folder, cache, native_fd=native)
                 recording.verify()
             idx = add(path, 0, (finish - lo) / RATE)
             chain = ["aformat=channel_layouts=stereo", "asetpts=N/SR/TB"]
+        elif isinstance(pinned, tuple):
+            path = _retry_pcm(Path(src.media), pinned, lo + skip - span.origin, right - span.origin, folder)
+            idx = add(path, 0, length)
         else:
             idx = add(Path(f"/dev/fd/{pinned}") if pinned is not None else src, (lo + skip - span.origin) * shot.speed / RATE, length)
         for effect in plan.effects:
@@ -630,6 +673,8 @@ def _input(args: list[str | Path], src: SourceTrack | Path, at: float, length: f
         return
     if isinstance(src, Path) and src.suffix == ".pcm":
         args.extend(PCM)
+    elif isinstance(src, Path) and src.suffix in (".mono16", ".stereo16"):
+        args.extend(["-f", "s16le", "-ar", str(RATE), "-ac", "1" if src.suffix == ".mono16" else "2"])
     args.extend(["-ss", str(max(0, at)), "-t", str(length + 0.2), "-i", src if isinstance(src, Path) else src.media])
 
 
@@ -724,6 +769,10 @@ def _transitions(t: CompiledTimeline, start: float, stop: float, w: int, h: int,
 class _PcmLimit(media.ToolFailed):
     """The extra descriptors held for direct seeks may have exhausted the file limit."""
 
+    def __init__(self, message: str, sources: _PcmSources) -> None:
+        super().__init__(message)
+        self.sources = sources
+
 
 class _DecodeFailed(media.ToolFailed):
     """A run that decoded on the GPU failed. The same run may still succeed on the CPU."""
@@ -768,10 +817,8 @@ def _span(
     )
     try:
         encode()
-    except _PcmLimit:
-        # The first graph contains /dev/fd inputs and shortened trims. Rebuild
-        # from the original sources once, after releasing all held descriptors.
-        encode(seek_pcm=False)
+    except _PcmLimit as limit:
+        encode(pcm_retry=limit.sources)
 
 
 def _encode(
@@ -789,7 +836,7 @@ def _encode(
     decoder_threads: int = 0,
     nvdec: bool = False,
     cursor: _CursorFocus | None = None,
-    seek_pcm: bool = True,
+    pcm_retry: _PcmSources | None = None,
 ) -> None:
     audio_only = out.suffix == ".wav"
     still = out.suffix == ".png"
@@ -823,7 +870,7 @@ def _encode(
     tmp = out.with_name(f"{uuid4()}{out.suffix}")
     graph = tmp.with_suffix(".filters")
     root = project_dir or next((p.parent for p in out.parents if p.name == ".ve"), None)
-    with TemporaryDirectory(dir=out.parent) as folder, _PcmInputs(seek_pcm) as pcm:
+    with TemporaryDirectory(dir=out.parent) as folder, _PcmInputs(pcm_retry is None, pcm_retry) as pcm:
         cache = render_cache
         if cache is None and root and audio and any(o.name == "mute" for o, _, _ in t.pins):
             with suppress(RedirectedCache):
@@ -903,7 +950,11 @@ def _encode(
             exhausted = exc.errno in (EMFILE, ENFILE) if isinstance(exc, OSError) else "Too many open files" in str(exc)
             if pcm.stamps and exhausted:
                 pcm.verify()
-                raise _PcmLimit(str(exc)) from exc
+                sources: _PcmSources = {}
+                for path, end, stamp in pcm.stamps.values():
+                    if sources.setdefault((path, end), stamp) != stamp:
+                        raise media.ToolFailed("Audio input changed before retry") from exc
+                raise _PcmLimit(str(exc), sources) from exc
             raise
         finally:
             if cache is not None and cache is not render_cache:

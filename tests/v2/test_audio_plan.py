@@ -590,3 +590,64 @@ def test_fractional_rate_pcm_preview_uses_absolute_cut_edges(doc, tmp_path):
         with wave.open(str(out)) as w:
             assert w.getframerate() == 48000
             assert w.getnframes() == round(b * samples) - round(a * samples)
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_pcm_retry_keeps_original_audio_during_directory_swap(doc, tmp_path, monkeypatch, channels):
+    from vedit.v2.inspect import audio_slice
+
+    folder, other, saved = (tmp_path / name for name in ("source", "other", "saved"))
+    for parent, hz in ((folder, 440), (other, 880)):
+        parent.mkdir()
+        media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=f={hz}:r=48000:d=6", "-ac", str(channels), parent / "take.wav"])
+    source = replace(doc.sources["sys"], path=str(folder / "take.wav"))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    reference = audio_slice(t, 3.125, 5, tmp_path / "reference")
+    run = media.run
+
+    def swap(args, **kwargs):
+        if args[0] != "ffmpeg":
+            return run(args, **kwargs)
+        if kwargs["pass_fds"]:
+            raise OSError(EMFILE, "Too many open files")
+        # Only the packet-aligned window is staged, never the whole take.
+        staged = args[args.index("-i") + 1]
+        assert staged.stat().st_size == (5 * 48000 - (150000 // 4096) * 4096) * channels * 2
+        folder.rename(saved)
+        other.rename(folder)
+        try:
+            return run(args, **kwargs)
+        finally:
+            folder.rename(other)
+            saved.rename(folder)
+
+    monkeypatch.setattr(media, "run", swap)
+    preview = audio_slice(t, 3.125, 5, tmp_path / "preview")
+    assert preview.read_bytes() == reference.read_bytes()
+
+
+def test_pcm_retry_rejects_retarget_before_copy(doc, tmp_path, monkeypatch):
+    from vedit.v2.inspect import audio_slice
+
+    link = tmp_path / "take.wav"
+    for name in ("first.wav", "second.wav"):
+        with wave.open(str(tmp_path / name), "wb") as w:
+            w.setparams((1, 2, 48000, 0, "NONE", ""))
+            w.writeframes(bytes(48000 * 6 * 2))
+    link.symlink_to("first.wav")
+    source = replace(doc.sources["sys"], path=str(link))
+    t = compile_timeline(replace(doc, sources={**doc.sources, "sys": source}, cuts=(CutItem("k1", "s", "0s", "6s"),)), {})
+    run = media.run
+
+    def retarget(args, **kwargs):
+        if args[0] != "ffmpeg":
+            return run(args, **kwargs)
+        assert kwargs["pass_fds"]
+        link.unlink()
+        link.symlink_to("second.wav")
+        raise media.ToolFailed("Too many open files")
+
+    monkeypatch.setattr(media, "run", retarget)
+    with pytest.raises(media.ToolFailed, match="Audio input changed"):
+        audio_slice(t, 3.125, 5, tmp_path / "preview")
+    assert not list((tmp_path / "preview").iterdir())
