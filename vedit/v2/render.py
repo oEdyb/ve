@@ -1290,9 +1290,10 @@ def _cache_directory(folder: Path | str, *, parent: int | None = None) -> Genera
 
 @contextmanager
 def _audio_directory(root: Path, *, create: bool = False) -> Generator[int]:
-    # Pin each component. Opening the full path with O_NOFOLLOW protects only the final name.
+    # The caller may open a project through a symlink. Pin it, then reject links at every cache component.
     with ExitStack() as stack:
-        directory = stack.enter_context(_cache_directory(root))
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
         for name in (".ve", "cache"):
             directory = stack.enter_context(_cache_directory(name, parent=directory))
         if create:
@@ -1306,7 +1307,8 @@ def _soundtrack(
 ) -> Path:
     """Return an AAC track inside folder, where gc cannot remove it."""
     tools = tools or _tools()
-    key = _audio_key(t, start, stop, tools)
+    # The pinned directory walk only addresses the project cache. A custom cache must never publish there.
+    key = _audio_key(t, start, stop, tools) if cache.root == root / ".ve/cache" else None
     path = cache.soundtrack(key or "")
     # Cache reads and publication are optional. A failed link or a changed entry must still allow a fresh mix.
     with suppress(OSError, sqlite3.Error):

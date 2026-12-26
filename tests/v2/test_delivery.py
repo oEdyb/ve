@@ -29,13 +29,13 @@ def video_export(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media, "run", counted)
 
-    def export(order):
+    def export(order, *, project_dir=None):
         doc = ProjectDoc(
             canvas=Canvas(160, 90),
             sources={"c0": SourceTrack("c0", "screen", str(source), width=160, height=90, duration_s=2)},
             cuts=tuple(CutItem(f"k{i}", "c0", f"f{i * 15}", f"f{i * 15 + 10}") for i in order),
         )
-        return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg").read_bytes()
+        return renderer.render(compile_timeline(doc, {}), tmp_path / "out.mp4", backend="ffmpeg", project_dir=project_dir).read_bytes()
 
     return export, calls
 
@@ -84,19 +84,8 @@ def test_repeat_export_rebuilds_redirected_soundtrack(video_export, tmp_path, mo
         assert track.read_bytes() == original.read_bytes()
 
 
-@pytest.mark.parametrize("redirect", [".ve", ".ve/cache", ".ve/cache/audio"])
-@pytest.mark.parametrize("intact", [True, False])
-def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, monkeypatch, redirect, intact):
-    export, _ = video_export
-    good = export([1, 2])
-    directory = tmp_path / redirect
-    moved = directory.rename(tmp_path / "other")
-    directory.symlink_to(moved, target_is_directory=True)
-    audio = moved / (tmp_path / ".ve/cache/audio").relative_to(directory)
-    [track] = audio.glob("*.m4a")
-    if not intact:
-        track.write_bytes(b"other project")
-    before = track.read_bytes()
+@pytest.fixture
+def aac_mixes(monkeypatch):
     run = media.run
     mixes = []
 
@@ -106,9 +95,48 @@ def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp
         return run(args, **kwargs)
 
     monkeypatch.setattr(media, "run", counted)
+    return mixes
+
+
+def test_repeat_export_reuses_audio_through_project_symlink(video_export, tmp_path, aac_mixes):
+    export, _ = video_export
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    good = export([1, 2], project_dir=alias)
+    assert export([1, 2], project_dir=alias) == good
+    assert len(aac_mixes) == 1
+
+
+def test_custom_cache_does_not_replace_project_audio(video_export, tmp_path, monkeypatch):
+    export, _ = video_export
+    good = export([1, 2])
+    [track] = (tmp_path / ".ve/cache/audio").glob("*.m4a")
+    track.write_bytes(b"other cache")
+    cache = renderer.Cache
+    monkeypatch.setattr(renderer, "Cache", lambda root: cache(root, global_dir=tmp_path / "custom"))
+    assert export([1, 2]) == good
+    assert track.read_bytes() == b"other cache"
+
+
+@pytest.mark.parametrize("redirect", [".ve", ".ve/cache", ".ve/cache/audio"])
+@pytest.mark.parametrize("intact", [True, False])
+def test_repeat_export_leaves_redirected_audio_directory_alone(video_export, tmp_path, aac_mixes, redirect, intact):
+    export, _ = video_export
+    good = export([1, 2])
+    aac_mixes.clear()  # Count only the export after the redirect.
+    directory = tmp_path / redirect
+    moved = directory.rename(tmp_path / "other")
+    directory.symlink_to(moved, target_is_directory=True)
+    audio = moved / (tmp_path / ".ve/cache/audio").relative_to(directory)
+    [track] = audio.glob("*.m4a")
+    if not intact:
+        track.write_bytes(b"other project")
+    before = track.read_bytes()
     assert export([1, 2]) == good
     assert track.read_bytes() == before
-    assert len(mixes) == 1
+    assert len(aac_mixes) == 1
 
 
 @pytest.mark.parametrize("redirect", [".ve", ".ve/cache"])
