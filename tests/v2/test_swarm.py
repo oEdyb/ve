@@ -249,3 +249,23 @@ def test_promote_keep_run(ve, tmp_path):
     assert doc.cuts[2] == CutItem("k3", "c0", "c0@0s", "c0@3s", speed=2, by="writer")
     assert doc.tracks.texts == (Op("text", ("k10", "last"), "t1", "writer"),)
     assert doc.next_id == doc.counters["k"] == 12
+
+
+def test_promote_caption_batch(ve, tmp_path):
+    ve("do", "version side", "text k1 hi", "--by", "original")
+    ve("do", "text k1 hi", "text k1 hi", "hook k2 bye", "--alt", "side", "--by", "writer")
+    assert ve("do", "promote side")["created"] == ["t2", "t3"]
+    doc = load(tmp_path)
+    assert doc.tracks.texts == (
+        Op("text", ("k1", "hi"), "t1", "original"),
+        Op("text", ("k1", "hi"), "t2", "writer"),
+        Op("hook", ("k2", "bye"), "t3", "writer"),
+    )
+    assert doc.counters["t"] == 4 and "side:t" not in doc.counters
+
+
+def test_promote_caption_batch_after_cut_removed(ve):
+    ve("do", "version side")
+    ve("do", "text k1 hi", "text k2 bye", "--alt", "side")
+    ve("do", "drop k2")
+    assert ve("do", "promote side", error="REFUSED") == "Unknown cut"

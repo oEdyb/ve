@@ -111,6 +111,12 @@ def adding_captions(n):
     return lambda: apply_batch(doc, ops)
 
 
+def promoting_captions(n):
+    ops = tuple(Op("text", (f"f{i * 12}", "caption", "dur=0.4s")) for i in range(n))
+    doc = replace(make([30 * n]), versions={"alt": VersionPatch(ops)})
+    return lambda: replay(doc, "alt", doc)
+
+
 def removing(n):
     doc, _ = edited(n)
     ops = tuple(Op("remove", (item.id,)) for item in doc.tracks.layouts)
@@ -139,6 +145,7 @@ def promoting(n):
     [
         (opening, 7),
         (promoting, 7),
+        (promoting_captions, 7),
         (removing, 7),
         (adding_captions, 7),
         (compiling, 7),

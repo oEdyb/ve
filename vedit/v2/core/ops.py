@@ -934,14 +934,29 @@ def apply_ops(
     return updated, changes
 
 
-def _append_tracks(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:
+def _append_tracks(
+    doc: ProjectDoc, ops: Sequence[Op], namespace: str, *, promote_to: ProjectDoc | None = None
+) -> tuple[ProjectDoc, list[str]] | None:
     if len(ops) < 2:
         return None
     field = FIELDS.get(ops[0].name)
     if field not in ("texts", "overlays", "zooms", "sfx", "music") or any(FIELDS.get(op.name) != field for op in ops):
         return None
+    # Ordered replay remaps branch-local references and checks both cut lists.
+    if promote_to is not None and (
+        doc.cuts != promote_to.cuts
+        or any(
+            op.args[0].startswith(namespace) or any(arg.startswith(("to=" + namespace, "cut=" + namespace)) for arg in op.args[1:])
+            for op in ops
+        )
+    ):
+        return None
     items: tuple[Op, ...] = getattr(doc.tracks, field)
     seen = {(item.name, item.args) for item in items if item.id.startswith(namespace)}
+    if promote_to is not None:
+        # Deduplicate within the branch only. Identical main items keep their own IDs.
+        doc, namespace = promote_to, ""
+        items = getattr(doc.tracks, field)
     prefix = namespace + PREFIX[field]
     num = doc.counters.get(prefix, 1)
     cuts: set[str] | None = None
@@ -1043,10 +1058,13 @@ def versioned(doc: ProjectDoc, version: str | None) -> ProjectDoc:
 
 
 def replay(doc: ProjectDoc, name: str, main: ProjectDoc, words: dict[str, list[WordTiming]] | None = None) -> ProjectDoc:
+    ops = doc.versions[name].ops
+    if appended := _append_tracks(doc, ops, name + ":", promote_to=main):
+        return appended[0]
     branch = doc
     ids: dict[str, str] = {}
 
-    for op in _keep_runs(doc.versions[name].ops):
+    for op in _keep_runs(ops):
         if isinstance(op, list):
             branch, added = _keeps(branch, op, name + ":")
             if added:
