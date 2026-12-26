@@ -68,6 +68,22 @@ def compiling(n):
     return lambda: compile_timeline(doc, words)
 
 
+def captioning(n):
+    doc = make([30], texts=tuple(Op("text", (f"L{i}", "caption"), f"t{i}") for i in range(1, n + 1)))
+    words = {"c0": [WordTiming(1.1, 1.5, line=i) for i in range(1, n + 1) for _ in range(4)]}
+    return lambda: compile_timeline(doc, words)
+
+
+def test_line_pins_follow_transcript_order_and_refresh_between_compiles():
+    doc = make([30], texts=(Op("text", ("L2", "caption"), "t1"), Op("text", ("L3", "missing"), "t2")))
+    words = {"c0": [WordTiming(1.2, 1.9, line=2), WordTiming(1.3, 1.4), WordTiming(1.1, 1.6, line=2)]}
+    t = compile_timeline(doc, words)
+    assert [(op.id, lo, hi) for op, lo, hi in t.pins] == [("t1", 6, 18)]
+    assert ("PIN_DRIFT", "L3") in {(f.code, f.at) for f in t.findings}
+    words["c0"][-1] = WordTiming(1.5, 1.8, line=2)
+    assert compile_timeline(doc, words).pins[0][2] == 24
+
+
 def digesting(n):
     doc, words = edited(n)
     t = compile_timeline(doc, words)
@@ -113,7 +129,8 @@ def promoting(n):
 # Four times the cuts is 4x the work when linear and 16x when quadratic. A digest still scans the shots
 # once per section and beat, so it only has to stay clear of cubic (64x).
 @pytest.mark.parametrize(
-    ("job", "limit"), [(opening, 7), (promoting, 7), (removing, 7), (compiling, 7), (receipting, 7), (reviewing, 7), (digesting, 25)]
+    ("job", "limit"),
+    [(opening, 7), (promoting, 7), (removing, 7), (compiling, 7), (captioning, 7), (receipting, 7), (reviewing, 7), (digesting, 25)],
 )
 def test_work_follows_project_size(job, limit):
     small, large = opcodes(job(40)), opcodes(job(160))
