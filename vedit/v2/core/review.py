@@ -1,5 +1,6 @@
 """Read-only section projections. Never serialize complete tracks or comment attachments."""
 
+from bisect import bisect_right
 from collections.abc import Sequence
 
 import msgspec
@@ -197,10 +198,7 @@ def _review(
             if next(window(r.source, a, b), None) is not None:
                 continuations.append(dict(code="OMITTED_CONTINUATION", op=f've do "keep {raw_pin(r.source, a, b)}"'))
     for e in events:
-        if e.kind in ("subtitle", "reversal", "reaction") and any(
-            r.source == e.source and r.start_s <= e.start and e.end <= r.end_s for r in x.sources
-        ):
-            decisions.append(dict(code="UNUSED_INDEX", kind=e.kind, text=e.text, pin=e.pin, op=f've do "keep {e.pin}"'))
+        decisions.append(dict(code="UNUSED_INDEX", kind=e.kind, text=e.text, pin=e.pin, op=f've do "keep {e.pin}"'))
     result.update(
         rev=t.doc.rev,
         cuts=[s.id for s in cuts],
@@ -210,6 +208,32 @@ def _review(
         decisions=(decisions + continuations)[:limit],
     )
     return result
+
+
+def _section_indexes(section: Section, indexes: dict[str, SourceIndex]) -> dict[str, SourceIndex]:
+    spans: dict[str, list[Interval]] = {}
+    for r in section.sources:
+        if r.source in indexes:
+            spans.setdefault(r.source, []).append((r.start_s, r.end_s))
+
+    selected: dict[str, SourceIndex] = {}
+    for src, ranges in spans.items():
+        # One span must contain the entire event. Keep the furthest end among
+        # spans starting by the event, without joining adjacent spans.
+        starts: list[float] = []
+        ends: list[float] = []
+        for start, end in sorted(ranges):
+            starts.append(start)
+            ends.append(max(ends[-1], end) if ends else end)
+        index = indexes[src]
+        events = tuple(
+            e
+            for e in index.events
+            if e.kind in ("subtitle", "reversal", "reaction") and (count := bisect_right(starts, e.start)) and e.end <= ends[count - 1]
+        )
+        if events:
+            selected[src] = msgspec.structs.replace(index, events=events)
+    return selected
 
 
 def review_section(
@@ -228,7 +252,7 @@ def review_section(
                 t,
                 x,
                 words,
-                ranked(visible_hits(t, words, indexes)),
+                ranked(visible_hits(t, words, _section_indexes(x, indexes))),
                 open_comments,
                 full,
                 limit,
