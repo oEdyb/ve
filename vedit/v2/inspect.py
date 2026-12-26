@@ -118,6 +118,10 @@ def _write_packets(packets: list[_Packet]) -> None:
         nonlocal batch_size
         args: list[str | Path] = ["ffmpeg", "-v", "error", "-y", "-filter_threads", "1"]
         for source, start, _, _ in batch:
+            if len(batch) > 1:
+                # A replacement after the header check must not inherit WAV's explicit stream mapping.
+                # Let FFmpeg detect the format and retry individually if it changed.
+                args.extend(["-format_whitelist", "wav"])
             args.extend(["-ss", str(start), "-i", source])
         for i, (_, _, duration, dest) in enumerate(batch):
             if len(batch) > 1:
