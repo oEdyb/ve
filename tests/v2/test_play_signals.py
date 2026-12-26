@@ -535,15 +535,16 @@ def test_a_cached_curve_that_cannot_be_opened_is_not_decoded_over(project, monke
     assert "signals_pending" not in state and decoded == [] and target.read_bytes() == before
 
 
-def test_unsupported_open_is_a_cache_miss_only_for_a_socket(tmp_path, monkeypatch):
-    # Simulate the macOS socket error on a real socket and on a regular file.
+@pytest.mark.parametrize("error", [errno.ENXIO, errno.EOPNOTSUPP])
+def test_unsupported_open_is_a_cache_miss_only_for_a_socket(tmp_path, monkeypatch, error):
+    # Simulate Linux and macOS socket errors on a real socket and on a regular file.
     monkeypatch.chdir(tmp_path)
     entry = tmp_path / "curve"
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind("curve")
 
         def unsupported(*args, **kwargs):
-            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            raise OSError(error, "Operation not supported")
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "open", unsupported)
@@ -553,4 +554,4 @@ def test_unsupported_open_is_a_cache_miss_only_for_a_socket(tmp_path, monkeypatc
             entry.write_bytes(b"[]")
             with pytest.raises(OSError) as exc:
                 signals._read_cached(entry)
-            assert exc.value.errno == errno.EOPNOTSUPP
+            assert exc.value.errno == error

@@ -93,11 +93,9 @@ def _read_cached(file: Path) -> bytes:
                 raise FileNotFoundError(errno.ENOENT, "Not a plain file", str(file))
             return f.read()
     except OSError as e:
-        # macOS can report an unsupported operation for a socket. Preserve filesystem errors on regular files.
-        unsupported = getattr(errno, "EOPNOTSUPP", None)
-        if e.errno in (errno.ELOOP, errno.ENXIO) or (
-            unsupported is not None and e.errno == unsupported and stat.S_ISSOCK(file.lstat().st_mode)
-        ):
+        # Linux and macOS report different errors for sockets. Preserve errors on regular files.
+        socket_error = e.errno in (errno.ENXIO, getattr(errno, "EOPNOTSUPP", errno.ENXIO))
+        if e.errno == errno.ELOOP or (socket_error and stat.S_ISSOCK(file.lstat().st_mode)):
             raise FileNotFoundError(errno.ENOENT, "Not a plain file", str(file)) from e
         raise
 
