@@ -463,3 +463,33 @@ def test_scene_matches_local_captions_without_scanning_every_shot():
     scene = compile_scene(replace(t, pins=pins))
     assert [(a["clipIndex"], a["id"]) for a in scene["annotations"]] == [(i, f"t{i}") for i in range(n)]
     assert comparisons < n * 10
+
+
+def test_cursor_links_visit_only_overlapping_shots(tmp_path, monkeypatch):
+    comparisons = 0
+
+    class Start(int):
+        def __ge__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__ge__(other)
+
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    t = timeline()
+    n = 100
+    sources = {f"c{i}": replace(t.doc.sources["c0"], id=f"c{i}") for i in range(n)}
+    cuts = tuple(CutItem(f"k{i}", f"c{i}", "2s", "4s") for i in range(n))
+    t = compile_timeline(replace(t.doc, cuts=cuts, sources=sources), {})
+    shots = tuple(replace(s, start_frame=Start(s.start_frame)) for s in t.shots)
+    zoom = Op("zoom", ("0s", "2", "follow=cursor"), "z")
+    pins = tuple((zoom, i * 60, i * 60 + 60) for i in reversed(range(n)))
+    links = []
+    monkeypatch.setattr(klippt, "link_cursor", lambda screen: links.append(screen.id))
+    monkeypatch.setattr(klippt, "render", lambda *a, **kw: None)
+    render(replace(t, shots=shots, pins=pins), tmp_path / "clip.mp4", backend="klippt")
+    assert links == list(reversed(sources))
+    assert comparisons < n * 10
