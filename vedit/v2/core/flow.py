@@ -181,13 +181,26 @@ def attenuated(plan: PlannedAudio, ws: list[WordTiming]) -> Iterator[Finding]:
         gains.append(Gain(e.op.id, e.start, end, gain_db(e.op), ramp))
     if not any(g.db < 0 for g in gains):
         return
+    starts: dict[int, list[int]] = {}
+    stops: dict[int, list[int]] = {}
+    for index, gain in enumerate(gains):
+        lo, hi = max(span.start, gain.start), min(span.end, gain.end)
+        if lo < hi:
+            starts.setdefault(lo, []).append(index)
+            stops.setdefault(hi, []).append(index)
+    # Even empty effects split ramps at the samples used for level attribution.
     marks = sorted({span.start, span.end, *(x for g in gains for x in (g.start, g.end) if span.start < x < span.end)})
+    live: set[int] = set()
     ranges: list[tuple[int, int, list[Gain]]] = []
     for a, b in zip(marks, marks[1:], strict=False):
-        active = [g for g in gains if g.start <= a < g.end]
-        ranges.extend(quiet_ranges(active, a, b))
+        live.difference_update(stops.get(a, ()))
+        live.update(starts.get(a, ()))
+        if live:
+            # Preserve plan order for floating-point sums and snapshot each interval.
+            ranges.extend(quiet_ranges([gains[j] for j in sorted(live)], a, b))
     if not ranges:
         return
+    range_ends = [b for _, b, _ in ranges]
     muted: dict[str, list[str]] = {}
     levels: dict[str, float] = {}
     first = bisect_left(ws, source_time_at(span, ranges[0][0]), key=lambda w: w.end_s)
@@ -197,7 +210,12 @@ def attenuated(plan: PlannedAudio, ws: list[WordTiming]) -> Iterator[Finding]:
         if start >= ranges[-1][1]:
             break
         end = min(span.end, sample_for_source(span, w.end_s))
-        hits = [(max(start, a), min(end, b), active) for a, b, active in ranges if a < end and b > start]
+        hits: list[tuple[int, int, list[Gain]]] = []
+        for j in range(bisect_left(range_ends, start + 1), len(ranges)):
+            a, b, active = ranges[j]
+            if a >= end:
+                break
+            hits.append((max(start, a), min(end, b), active))
         overlap = sum(b - a for a, b, _ in hits)
         if overlap > 0 and (overlap >= 0.06 * RATE or overlap * 100 >= 35 * (end - start)):
             # Attribute only attenuation inside this word, including late ramp entries.
