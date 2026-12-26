@@ -323,3 +323,29 @@ def test_track_selection_scales_with_recording_groups():
         return opcodes(select)
 
     assert work(160) < 7 * work(40)
+
+
+def test_index_span_maps_each_shot_once(monkeypatch, tmp_path):
+    from argparse import Namespace
+
+    from vedit.v2 import views
+    from vedit.v2.core.index import IndexEvent, SourceIndex
+
+    t = compile_timeline(make([30] * 10), {})
+    # The span runs from source time 1.5 to 10.5. A point at a cut
+    # touches both adjacent shots but falls strictly inside neither.
+    events = tuple(IndexEvent(a, b, "motion") for a, b in [(1, 1.5), (2, 2), (2, 2.1), (10.4, 10.6), (10.5, 11)])
+    index = SourceIndex(1, "", "take_seconds", "test", events)
+    monkeypatch.setattr(views, "read_indexes", lambda doc: {"c0": index})
+    original = Shot.source_at
+    calls = []
+
+    def counted(self, frame, fps):
+        calls.append(frame)
+        return original(self, frame, fps)
+
+    monkeypatch.setattr(Shot, "source_at", counted)
+    args = Namespace(mode="index", span="0.5-9.5", source=None, kind=None, search=None, unused=False, limit=100)
+    result = views.show(t, args, {}, tmp_path)
+    assert [(e.start, e.end) for e in result["events"]] == [(2, 2.1), (10.4, 10.6)]
+    assert len(calls) <= 2 * len(t.shots)
