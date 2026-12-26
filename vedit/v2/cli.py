@@ -36,7 +36,7 @@ from .core.timeline import CompiledTimeline, WordTiming, compile_timeline
 from .ingest import ingest_handoff, ingest_media, read_index, read_indexes, read_transcript, read_words
 from .probe import Stream, grid, probe
 from .snapshot import comment_snapshot
-from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, save
+from .store import atomic, head_header, history, load, locked, now_utc, prepare_undo, read_project_bytes, save
 from .tools.registry import Result, ToolCtx, ToolServices, ToolSpec, discover
 from .views import camera_findings, compare_view, inspect_view, missing_files, show, span_frames
 
@@ -686,7 +686,11 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             data.update(audio_analyzed=True, sound_jumps=len(jumps), analyzed_joins=len(records))
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
-            record = msgspec.json.decode(receipt.read_bytes(), type=dict[str, object])
+            try:
+                # A restore can leave a pipe here, and this holds both locks while it reads.
+                record = msgspec.json.decode(read_project_bytes(receipt), type=dict[str, object])
+            except (OSError, Refused) as exc:
+                raise HardCheck("Stale or missing render", "ve render --final") from exc
             path = Path(str(record["path"]))
             if record.get("proxy"):
                 raise HardCheck("Proxy render cannot pass final check", "ve render --final")

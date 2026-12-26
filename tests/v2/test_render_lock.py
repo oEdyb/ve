@@ -423,3 +423,19 @@ def test_receipt_without_inputs_still_passes(ve, project):
     assert record.pop("inputs")
     receipt.write_text(json.dumps(record))
     assert ve("check", "--final")["data"]["render_verified"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_final_check_refuses_a_receipt_that_is_not_a_file(project, kind):
+    receipt = project / ".ve/last_render.json"
+    receipt.unlink(missing_ok=True)
+    os.mkfifo(receipt) if kind == "fifo" else receipt.mkdir()
+    proc = spawn(project, "check", "--final")
+    try:
+        result = json.loads(proc.communicate(timeout=60)[0])
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        pytest.fail("Final check blocked on the receipt")
+    assert result["error"] == "Stale or missing render" and result["fix"] == "ve render --final"
+    assert not held(project, "render.lock") and not held(project, "lock")
