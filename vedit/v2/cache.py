@@ -117,16 +117,26 @@ class Cache:
             self.db.execute("INSERT OR REPLACE INTO grids VALUES(?,?,?,?,?,?,?)", (*key, ticks))
         return ticks
 
+    def _artifact_paths(self, path: Path) -> tuple[str, str]:
+        # Resolve only the cache root. Keep the original spelling for legacy lookups.
+        absolute = path.absolute()
+        root = self.root.absolute()
+        stored = self._root_real / absolute.relative_to(root) if absolute.is_relative_to(root) else absolute
+        return str(stored), str(absolute)
+
     def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            stored, legacy = self._artifact_paths(path)
             pinned = pinned or bool(
-                self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path=?) AND pinned=1", (key, str(path.absolute()))).fetchone()
+                self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path IN (?,?)) AND pinned=1", (key, stored, legacy)).fetchone()
             )
             stat = path.stat(follow_symlinks=False)
+            if legacy != stored:
+                self.db.execute("DELETE FROM artifacts WHERE path=?", (legacy,))
             self.db.execute(
                 "INSERT OR REPLACE INTO artifacts VALUES(?,?,?,?,?,?)",
-                (key, _artifact_kind(kind, stat), str(path.absolute()), stat.st_size, time.time_ns(), pinned),
+                (key, _artifact_kind(kind, stat), stored, stat.st_size, time.time_ns(), pinned),
             )
 
     def touch(self, keys: list[str]) -> None:
@@ -173,8 +183,13 @@ class Cache:
     def soundtrack(self, key: str) -> Path:
         return self.root / "audio" / f"{key}.m4a"
 
+    def artifact(self, key: str, path: Path) -> tuple[int, str] | None:
+        return self.db.execute(
+            "SELECT size_bytes,kind FROM artifacts WHERE key=? AND path IN (?,?)", (key, *self._artifact_paths(path))
+        ).fetchone()
+
     def reusable(self, key: str, path: Path) -> bool:
-        row = self.db.execute("SELECT size_bytes,kind FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+        row = self.artifact(key, path)
         return row is not None and _matches(path, row[0], row[1])
 
     def _evict(self, key: str, path: Path) -> bool:
@@ -188,8 +203,8 @@ class Cache:
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
 
-    def _pinned_root(self, folder: Path, flags: int = 0) -> int:
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | flags)
+    def _pinned_root(self, folder: Path) -> int:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
             found = os.fstat(fd)
         except BaseException:
@@ -206,12 +221,9 @@ class Cache:
         Match both location and identity. The original directory may have moved inside
         a replacement cache. Never treat a link inside the cache as its root.
         """
-        for anchor in (self.root.absolute(), self._root_real):
+        for anchor in (self._root_real, self.root.absolute()):
             if path.is_relative_to(anchor):
                 return self._pinned_root(anchor), anchor
-        for folder in reversed(path.parents):
-            if folder.resolve(strict=True) == self._root_real:
-                return self._pinned_root(folder, os.O_NOFOLLOW), folder
         raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
 
     def _unlink_inside(self, path: Path) -> None:

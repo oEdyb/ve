@@ -1513,7 +1513,7 @@ def _mux(t: CompiledTimeline, out: Path, listing: Path, audio: Path, cache: Cach
             verified_stamp = None
             # Never hardlink a writable export to the cache. Verify the copy before publishing, including after concurrent gc.
             with suppress(OSError, sqlite3.Error, Refused):
-                row = cache.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+                row = cache.artifact(key, path)
                 if row:
                     with _cached_delivery(path, row[0]) as source, tmp.open("x+b") as target:
                         shutil.copyfileobj(source, target, 1 << 20)

@@ -724,7 +724,7 @@ def test_gc_evicts_the_oldest_entry_across_global_root_aliases(tmp_path, registe
         cache.db.close()
 
 
-def test_entries_under_a_symlinked_global_root_spelling_stay_listed_from_its_target(tmp_path):
+def test_legacy_entries_under_a_symlinked_global_root_spelling_stay_listed_from_its_target(tmp_path):
     # Accepting the link itself as the root would also accept links inside the cache back to the root.
     real = tmp_path / "ve"
     real.mkdir()
@@ -735,6 +735,10 @@ def test_entries_under_a_symlinked_global_root_spelling_stay_listed_from_its_tar
     entry.parent.mkdir()
     entry.write_bytes(b"abc")
     cache.register("old", "audio:test", entry)
+    # Before root normalization, the database recorded the original alias.
+    with cache.db:
+        cache.db.execute("UPDATE artifacts SET path=? WHERE key='old'", (str(entry),))
+    assert cache.reusable("old", entry)
     cache.db.close()
     cache = Cache(tmp_path, global_dir=real)
     try:
@@ -787,5 +791,69 @@ def test_eviction_refuses_a_root_moved_below_its_original_location(tmp_path):
         assert cache.evict_lru(0) == []
         assert unrelated.read_bytes() == b"keep me"
         assert cache.status()["count"] == 1
+    finally:
+        cache.db.close()
+
+
+def test_retargeted_alias_never_changes_eviction_depth(tmp_path):
+    real = tmp_path / "real"
+    root = real / "audio"
+    root.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    cache = Cache(tmp_path, global_dir=alias / "audio")
+    entry, _ = _linked_back(cache)
+    cache.db.close()
+    alias.unlink()
+    alias.mkdir()
+    (alias / "audio").symlink_to(real)
+    cache = Cache(tmp_path, global_dir=root)
+    try:
+        assert cache.evict_lru(0) == ["old"]
+        assert (root / entry.name).read_bytes() == b"keep me"
+        assert not cache.soundtrack("old").exists()
+    finally:
+        cache.db.close()
+
+
+def test_cache_entry_reused_and_removed_across_two_aliases(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    first, second = tmp_path / "first", tmp_path / "second"
+    for alias in (first, second):
+        alias.symlink_to(real)
+    cache = Cache(first)
+    entry, _ = _linked_back(cache)
+    cache.db.close()
+    cache = Cache(second)
+    try:
+        assert cache.reusable("old", cache.soundtrack("old"))
+        assert cache.evict_lru(0) == ["old"]
+        assert not entry.exists()
+    finally:
+        cache.db.close()
+
+
+def test_register_replaces_legacy_alias_row_and_preserves_pin(tmp_path):
+    real = tmp_path / "cache"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    cache = Cache(tmp_path, global_dir=alias)
+    entry = cache.chunk("old")
+    entry.parent.mkdir()
+    entry.write_bytes(b"abc")
+    try:
+        with cache.db:
+            cache.db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)", ("old", "test", str(entry), 3, 0, 1))
+        cache.register("new", "test", entry)
+        assert cache.status()["count"] == 1
+        assert cache.evict_lru(0) == []
+    finally:
+        cache.db.close()
+    cache = Cache(tmp_path, global_dir=real)
+    try:
+        assert cache.reusable("new", cache.chunk("old"))
+        assert cache.evict_lru(0) == []
     finally:
         cache.db.close()
