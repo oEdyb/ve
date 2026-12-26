@@ -1407,7 +1407,7 @@ async function saveComment() {
     return;
   }
   if (draft === mine) {
-    if (filter !== "open") setFilter("open");
+    if (pane === active && filter !== "open") setFilter("open");
     toggleRail(true);
   } else toast(`saved ${res.comment.id}`);
   await loadNotes(pane);

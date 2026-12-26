@@ -184,6 +184,29 @@ const scenarios = {
     checkSelection("c2");
   },
 
+  async saving_on_inactive_pane_preserves_focused_resolved_reply() {
+    const { rows, run, checkSelection } = await openComments();
+    await page.openCompare({ alt: null, rev: 2 });
+    await answer(states().at(-1), snap(2, { current: false }));
+    run("draft = { pane: B, snap: B.S, frame: 0, x: 0, y: 0 }; $('c-text').value = 'new'");
+    const saving = run("saveComment()");
+    const post = sent("/api/comments").at(-1);
+    assert.equal(post.method, "POST");
+    run("activate(A); A.notes = { ...B.notes, on: snapId(A.S) }; drawNotes(); selectNote('c4')");
+    const box = rows.children[0].children.at(-1);
+    document.activeElement = box;
+    box.value = "unfinished reply";
+    box.oninput();
+    await answer(post, { ok: true, comment: { id: "c5" } });
+    assert.equal(ids["f-resolved"].classList.contains("on"), true);
+    await answer(sent("/api/comments").at(-1), { ok: true, comments: [] });
+    await saving;
+    checkSelection("c4");
+    assert.equal(rows.children[0].children.at(-1), box);
+    assert.equal(document.activeElement, box);
+    assert.equal(box.value, "unfinished reply");
+  },
+
   async selecting_a_missing_row_restores_the_list() {
     const { rows, run, checkSelection } = await openComments();
     rows.children.splice(1, 1);
