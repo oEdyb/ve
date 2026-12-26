@@ -1,8 +1,10 @@
+import errno
 import fcntl
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
@@ -56,11 +58,16 @@ class Cache:
     def __init__(self, project_dir: Path, global_dir: Path | None = None):
         self.root = global_dir or project_dir / ".ve/cache"
         self.root.mkdir(parents=True, exist_ok=True)
+        # The folder this cache opened, through any symlinked project or global root. Eviction removes only inside it.
+        found = self.root.stat()
+        self._root_id = found.st_dev, found.st_ino
+        self._root_real = self.root.resolve()
         self.db = sqlite3.connect(self.root / "index.sqlite", timeout=30)
         try:
             self.db.executescript("""
     CREATE TABLE IF NOT EXISTS fingerprints(dev,ino,size,mtime_ns,ctime_ns,sha,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns));
     CREATE TABLE IF NOT EXISTS artifacts(key TEXT PRIMARY KEY,kind,path TEXT UNIQUE,size_bytes,last_used_at,pinned);
+    CREATE INDEX IF NOT EXISTS pinned_artifact_paths ON artifacts(path) WHERE pinned=1;
     CREATE TABLE IF NOT EXISTS grids(dev,ino,size,mtime_ns,ctime_ns,rate,ticks,PRIMARY KEY(dev,ino,size,mtime_ns,ctime_ns,rate));
     """)
         except BaseException:
@@ -111,16 +118,42 @@ class Cache:
             self.db.execute("INSERT OR REPLACE INTO grids VALUES(?,?,?,?,?,?,?)", (*key, ticks))
         return ticks
 
+    def _artifact_paths(self, path: Path) -> tuple[str, str]:
+        # Resolve only the cache root. Keep the original spelling for legacy lookups.
+        absolute = path.absolute()
+        root = self.root.absolute()
+        stored = self._root_real / absolute.relative_to(root) if absolute.is_relative_to(root) else absolute
+        return str(stored), str(absolute)
+
+    def _legacy_pin(self, stored: Path) -> bool:
+        # Old rows may use another project alias. Only resolve possible matches,
+        # and never use a resolved legacy path as a deletion target.
+        for (raw,) in self.db.execute("SELECT path FROM artifacts WHERE pinned=1"):
+            if raw.endswith("/" + stored.name):
+                try:
+                    if Path(raw).resolve(strict=True) == stored:
+                        return True
+                except (OSError, RuntimeError):
+                    return True  # An unreadable alias may still protect this file.
+        return False
+
     def register(self, key: str, kind: str, path: Path, pinned: bool = False) -> None:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            pinned = pinned or bool(
-                self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path=?) AND pinned=1", (key, str(path.absolute()))).fetchone()
+            stored, legacy = self._artifact_paths(path)
+            pinned = (
+                pinned
+                or bool(
+                    self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path IN (?,?)) AND pinned=1", (key, stored, legacy)).fetchone()
+                )
+                or self._legacy_pin(Path(stored))
             )
             stat = path.stat(follow_symlinks=False)
+            if legacy != stored:
+                self.db.execute("DELETE FROM artifacts WHERE path=?", (legacy,))
             self.db.execute(
                 "INSERT OR REPLACE INTO artifacts VALUES(?,?,?,?,?,?)",
-                (key, _artifact_kind(kind, stat), str(path.absolute()), stat.st_size, time.time_ns(), pinned),
+                (key, _artifact_kind(kind, stat), stored, stat.st_size, time.time_ns(), pinned),
             )
 
     def touch(self, keys: list[str]) -> None:
@@ -167,8 +200,13 @@ class Cache:
     def soundtrack(self, key: str) -> Path:
         return self.root / "audio" / f"{key}.m4a"
 
+    def artifact(self, key: str, path: Path) -> tuple[int, str] | None:
+        return self.db.execute(
+            "SELECT size_bytes,kind FROM artifacts WHERE key=? AND path IN (?,?)", (key, *self._artifact_paths(path))
+        ).fetchone()
+
     def reusable(self, key: str, path: Path) -> bool:
-        row = self.db.execute("SELECT size_bytes,kind FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+        row = self.artifact(key, path)
         return row is not None and _matches(path, row[0], row[1])
 
     def _evict(self, key: str, path: Path) -> bool:
@@ -176,11 +214,59 @@ class Cache:
         try:
             if not path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
                 return False
-            path.unlink(missing_ok=True)
+            self._unlink_inside(path)
         except (OSError, RuntimeError):
             return False
         self.db.execute("DELETE FROM artifacts WHERE key=?", (key,))
         return True
+
+    def _pinned_root(self, folder: Path) -> int:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            found = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if (found.st_dev, found.st_ino) == self._root_id:
+            return fd
+        os.close(fd)
+        raise OSError(errno.ESTALE, "Not this cache's folder", str(folder))
+
+    def _open_root(self, path: Path) -> tuple[int, Path]:
+        """Pin the original cache directory even when the project was opened through an alias.
+
+        Match both location and identity. The original directory may have moved inside
+        a replacement cache. Never treat a link inside the cache as its root.
+        """
+        # Legacy alias rows lack a trustworthy root boundary. Leave them listed.
+        if path.is_relative_to(self._root_real):
+            return self._pinned_root(self._root_real), self._root_real
+        raise OSError(errno.EXDEV, "Cache entry outside the cache", str(path))
+
+    def _unlink_inside(self, path: Path) -> None:
+        """Remove a cache entry through descriptors pinned from the cache root.
+
+        A folder swapped for a symlink after the check above must not redirect removal outside the cache.
+        """
+        if ".." in path.parts:
+            raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
+        folder, anchor = self._open_root(path)
+        try:
+            parts = path.relative_to(anchor).parts
+            if not parts:
+                raise OSError(errno.EINVAL, "Cache entry is not a file inside the cache", str(path))
+            for name in parts[:-1]:
+                try:
+                    inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                except FileNotFoundError:
+                    return  # Already gone with its folder, as unlink(missing_ok=True) treated it.
+                old, folder = folder, inner
+                os.close(old)
+            with suppress(FileNotFoundError):
+                # Unlinking never follows the final name, so a symlink entry loses only the link.
+                os.unlink(parts[-1], dir_fd=folder)
+        finally:
+            os.close(folder)
 
     def keep_recent(self, kind: str, count: int) -> None:
         """Remove all but the count most recently used unpinned artifacts whose kind starts with kind."""
