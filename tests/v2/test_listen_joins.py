@@ -367,3 +367,52 @@ def test_packet_header_rejects_replacement_pipe(tmp_path, monkeypatch):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def test_paired_raw_join_uses_the_same_camera_stream_as_the_mix(tmp_path):
+    camera = tmp_path / "camera.mkv"
+    # The first stream carries voice. The container marks a silent second stream as default.
+    media.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=160x90:r=30:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+            "-c:a",
+            "pcm_s16le",
+            camera,
+        ]
+    )
+    doc = ProjectDoc(
+        over={"paired_audio": True},
+        sources={
+            "s": SourceTrack("s", "screen", "screen", duration_s=4, group="a"),
+            "cam": SourceTrack("cam", "camera", str(camera), duration_s=4, width=160, height=90, audio=True, group="a"),
+        },
+        cuts=(CutItem("k1", "s", "0s", "1s"), CutItem("k2", "s", "2s", "3s")),
+    )
+    row = inspect.listen_joins(compile_timeline(doc, {}), tmp_path)["joins"][0]
+    assert row["left_track"] == row["right_track"] == "cam"
+    for key in ("clip_wav", "left_raw_wav", "right_raw_wav"):
+        assert np.argmax(np.abs(np.fft.rfft(samples(row[key])[:24000]))) == 660
