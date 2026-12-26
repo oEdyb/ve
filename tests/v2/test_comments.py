@@ -198,3 +198,24 @@ def test_corrupt_status(project, monkeypatch, capsys):
     assert payload["data"]["comments_open"] is state["comments_open"] is None
     for result in (payload, state):
         assert any(f["code"] == "CORRUPT_COMMENTS" and f["sev"] == "advisory" for f in result["findings"])
+
+
+def test_position_uses_original_cut_without_rescanning_others():
+    _, c = add()
+
+    class Shots(tuple):
+        def __iter__(self):
+            pytest.fail("Scanned all cuts despite a matching indexed anchor")
+
+    t = replace(timeline, shots=Shots((replace(shot, id="other"), shot)))
+    assert t.shot_by_id["k1"] == shot
+    assert core.position(c, t) == (30, 1, "k1", False)
+
+
+def test_position_prefers_later_duplicate_when_first_no_longer_covers_anchor():
+    _, c = add()
+    earlier = replace(shot, id="other")
+    trimmed = replace(shot, start_s=4)
+    t = replace(timeline, shots=(earlier, trimmed, replace(shot, start_frame=90, end_frame=180)))
+    assert core.position(c, t) == (120, 4, "k1", False)
+    assert core.position(c, replace(t, shots=(earlier, trimmed))) == (30, 1, "other", False)
