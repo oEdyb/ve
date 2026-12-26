@@ -12,7 +12,7 @@ import msgspec
 from .audio import RATE, PlannedAudio, planned_audio, sample_for_source, source_time_at
 from .ops import duration, gain_db, options
 from .schema import Finding, Op
-from .timeline import CompiledTimeline, Shot, WordTiming, active_layout, camera, segments
+from .timeline import CompiledTimeline, Shot, WordTiming, camera
 
 Words = dict[str, list[WordTiming]]
 
@@ -320,11 +320,9 @@ def finding_fingerprint(t: CompiledTimeline, f: Finding, speech: SpeechFingerpri
         left_shot, r = t.shots[i - 1 : i + 1]
         key = (left_shot.id, left_shot.source, round(left_shot.end_s, 3), r.id, r.source, round(r.start_s, 3))
     elif f.code == "CAM_DROPPED":
-        s = next(s for s in t.shots if s.id == f.at)
+        s = t.shot_by_id[f.at]
         cam = camera(t, s)
-        layouts = [
-            (a - s.start_frame, b - s.start_frame, active_layout(t, ops)) for _, a, b, ops in segments(t, s.start_frame, s.end_frame)
-        ]
+        layouts = t.camera_layouts[s.start_frame]
         key = (s.id, s.source, round(s.start_s, 3), round(s.end_s, 3), (cam.id, cam.offset_s, cam.duration_s) if cam else None, layouts)
     elif f.code == "MUTED_SPEECH":
         return speech.fingerprint(f.at)

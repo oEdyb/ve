@@ -84,6 +84,15 @@ class CompiledTimeline(msgspec.Struct, frozen=True, dict=True):
         return {s.id: s for s in reversed(self.shots)}
 
     @cached_property
+    def camera_layouts(self) -> dict[int, list[tuple[float, float, str]]]:
+        """Shot-relative segments for camera fingerprints, keyed by playback start to distinguish repeated IDs."""
+        layouts: dict[int, list[tuple[float, float, str]]] = {}
+        for shot, a, b, ops in segments(self, 0, self.frames):
+            start = shot.start_frame
+            layouts.setdefault(start, []).append((a - start, b - start, active_layout(self, ops)))
+        return layouts
+
+    @cached_property
     def transition_joins(self) -> dict[str, tuple[Shot, Shot] | None]:
         playable: dict[str, tuple[Shot, Shot]] = {}
         for left, right in pairwise(self.shots):
