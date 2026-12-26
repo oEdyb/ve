@@ -140,3 +140,23 @@ def test_mixed_promotion_keeps_identical_main_items(track_writes):
     assert result.tracks == Tracks(texts=(original, replace(text, id="t2")), zooms=(replace(zoom, id="z1"),))
     assert result.counters == {"t": 3, "z": 2}
     assert track_writes() == 1
+
+
+def test_mixed_branch_batches_tracks_between_ordered_edits(track_writes):
+    gains = tuple(Op("audio-fx", (f"f{i}", "gain=2", "track=microphone", "layer=match")) for i in range(8))
+    layout = ops.parse_op("layout k1 camera")
+    zooms = tuple(Op("zoom", (f"f{i}", "1.5")) for i in range(8))
+    batch = (*gains, gains[0], layout, *zooms, ops.parse_op("remove alt:z2"))
+    result, changes, recorded = ops.apply_batch(DOC, batch, "alt:")
+    assert result.tracks.audio_fx == tuple(replace(op, id=f"alt:afx{i}") for i, op in enumerate(gains, 1))
+    assert result.tracks.layouts == (replace(layout, id="alt:l1", framing_order=1),)
+    assert result.tracks.zooms == tuple(replace(op, id=f"alt:z{i}") for i, op in enumerate(zooms, 1) if i != 2)
+    assert changes == ["audio-fx"] * 8 + ["layout"] + ["zoom"] * 8 + ["remove"]
+    assert recorded == batch
+    assert track_writes() == 4
+
+
+def test_track_runs_validate_against_cuts_at_that_step():
+    gains = (ops.parse_op("audio-fx k1 gain=2"),) * 8
+    with pytest.raises(Refused, match="Unknown cut"):
+        ops.apply_batch(DOC, (*gains, ops.parse_op("drop k1"), *gains))
