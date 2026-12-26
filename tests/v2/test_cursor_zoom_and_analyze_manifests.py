@@ -165,3 +165,13 @@ def test_analysis_manifest_falls_back_when_hardlinks_fail(project: Path, monkeyp
     index_path = doc.sources["c0"].index_path
     assert index_path and Path(index_path).is_file()
     assert read_indexes(doc)["c0"].events[0].text == "exfat"
+
+
+def test_analysis_manifest_cleans_temp_file_on_fsync_failure(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    (project / "events.json").write_text('[{"start":1,"end":2,"kind":"scene","text":"diskfull"}]')
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("no space left")))
+    with pytest.raises(OSError, match="no space left"):
+        analyze(project, monkeypatch)
+    assert not list((project / ".ve/cache").glob("tmp*"))

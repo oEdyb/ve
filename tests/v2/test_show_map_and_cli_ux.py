@@ -226,6 +226,23 @@ def test_failed_decode_reports_failure_instead_of_false_silence(cli: Run, projec
     assert empty["signals_failed"] == ["c0"] and "beats" not in empty and "signals_pending" not in empty
 
 
+def test_short_tail_motion_tile_is_not_treated_as_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "tail.mp4").write_text("tail")
+    src = SourceTrack("c0", "screen", "tail.mp4", sha256="tailsha", duration_s=30.1, width=160, height=90, audio=True)
+    t = compile_timeline(
+        replace(PRESETS["short"], canvas=Canvas(160, 90, 30), sources={"c0": src}, cuts=(CutItem("k1", "c0", "0s", "30.1s"),)),
+        {},
+    )
+    monkeypatch.setattr(
+        signals,
+        "_decode",
+        lambda path, tile, duration: [0.5] * 120 if tile is None else ([1.0] * 120 if tile == 0 else []),
+    )
+    measured = measure_timeline(t, tmp_path)
+    assert (measured.done, measured.total, measured.failed, measured.pending) == (3, 3, (), 0)
+    assert measured.signals["motion"] and measured.signals["audio"]
+
+
 def test_map_flags_only_fit_map(monkeypatch: pytest.MonkeyPatch) -> None:
     assert refusal(monkeypatch, "show", "cuts", "--quick") == ("--quick requires map", "ve show map --quick")
     assert refusal(monkeypatch, "show", "--wait") == ("--wait requires map", "ve show map --wait")
