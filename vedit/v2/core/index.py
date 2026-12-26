@@ -56,7 +56,10 @@ def kept(t: CompiledTimeline, src: str) -> list[Interval]:
 
 def omitted(intervals: list[Interval], a: float, b: float) -> list[Interval]:
     gaps: list[Interval] = []
-    for lo, hi in intervals:
+    # Merged intervals have increasing ends. Skip those ending at or before the window.
+    first = bisect_right(intervals, a, key=lambda span: span[1])
+    for i in range(first, len(intervals)):
+        lo, hi = intervals[i]
         if lo >= b:
             break
         if lo > a:
