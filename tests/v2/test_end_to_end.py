@@ -381,3 +381,62 @@ def test_animated_plate(cli, tmp_path):
     # Frame five still holds the second red plate frame at 10 fps.
     still = render(compile_timeline(doc, {}), tmp_path / "held.png", start=5, end=6, backend="ffmpeg")
     assert Image.open(still).getpixel((20, 30))[0] > 230
+
+
+def test_reingest_repairs_truncated_normalization(tmp_path):
+    from vedit.v2.cache import Cache
+    from vedit.v2.probe import track
+
+    source = Path(video(tmp_path / "camera.mp4", vfr=True))
+    cache = Cache(tmp_path)
+    try:
+        normalized = Path(track(cache, source, "c0", "camera").media)
+        normalized.write_bytes(b"partial")
+        recovered = track(cache, source, "c0", "camera")
+        assert recovered.frames == 60 and recovered.fps_num == 30
+        assert cache.verify() == []
+    finally:
+        cache.db.close()
+
+
+def test_changed_vfr_input_never_publishes_under_original_hash(tmp_path, monkeypatch):
+    from vedit.v2.cache import Cache
+    from vedit.v2.core.schema import Refused
+    from vedit.v2.probe import track
+
+    source = Path(video(tmp_path / "source.mp4", vfr=True))
+    other = Path(video(tmp_path / "other.mp4", volume=0.25, vfr=True))
+    cache = Cache(tmp_path)
+    run = media.run
+
+    def swap(args, **kwargs):
+        if args[0] == "ffmpeg":
+            other.replace(source)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(media, "run", swap)
+    try:
+        with pytest.raises(Refused, match="changed"):
+            track(cache, source, "c0", "screen")
+        assert not list((cache.root / "cfr").iterdir())
+        assert cache.status()["count"] == 0
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"{",
+        b"[]",
+        b'{"version":4}',
+        b'{"kind":"klippt-source-handoff","version":4,"sources":[],"edit":{"full":{"pieces":[]}},"transcript":{"transcripts":2}}',
+    ],
+)
+def test_bad_handoff_is_refused_before_project_creation(cli, tmp_path, data):
+    path = tmp_path / "handoff.json"
+    path.write_bytes(data)
+    assert "handoff" in cli("init", path, code=2)["error"].lower()
+    assert path.read_bytes() == data
+    assert not (tmp_path / "ve.json").exists()
+    assert not (tmp_path / ".ve/history").exists()

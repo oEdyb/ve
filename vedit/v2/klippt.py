@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import stat
+import sys
 import time
 from collections.abc import Iterable
 from contextlib import suppress
@@ -51,6 +52,12 @@ def socket_path() -> Path:
     runtime = os.getenv("XDG_RUNTIME_DIR")
     default = Path(runtime) / "ve/render.sock" if runtime else Path(f"/tmp/ve-render-{os.getuid()}.sock")
     return Path(os.getenv("VE_RENDER_SOCKET", str(default)))
+
+
+def _socket_usable(path: Path) -> bool:
+    # Avoid starting a persistent worker when AF_UNIX cannot address this path.
+    limit = 107 if sys.platform == "linux" else 103
+    return len(os.fsencode(path)) <= limit
 
 
 def _reply(lines: Iterable[bytes], request: Message) -> Message:
@@ -136,19 +143,24 @@ class Client:
             request["audio"] = audio
         if frame_range is not None:
             request["range"] = dict(start=frame_range[0], end=frame_range[1])
+        connected = False
         try:
+            if not _socket_usable(self.sock_path):
+                raise OSError("AF_UNIX path too long")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(7200)
                 conn.connect(str(self.sock_path))
+                connected = True
                 conn.sendall(msgspec.json.encode(request) + b"\n")
                 with conn.makefile("rb") as stream:
                     return _reply(iter(lambda: stream.readline(1 << 20), b""), request)
-        except (ConnectionRefusedError, FileNotFoundError) as e:
+        except OSError as e:
+            # Once sendall starts, a failed connection may still have submitted the render.
+            if connected:
+                raise BackendUnavailable(f"ve-render connection failed after send: {e}", FALLBACK) from e
             binary = self.binary or available()
             if not binary:
                 raise BackendUnavailable(f"ve-render unavailable: {e}", INSTALL) from e
-        except OSError as e:
-            raise BackendUnavailable(f"ve-render connection failed after send: {e}", FALLBACK) from e
         with NamedTemporaryFile(suffix=".json") as tmp:
             tmp.write(msgspec.json.encode(request))
             tmp.flush()
@@ -218,5 +230,6 @@ def render(
     if not binary:
         raise BackendUnavailable("ve-render executable unavailable", INSTALL)
     path = socket_path()
-    ensure_server(binary, path)
+    if _socket_usable(path):
+        ensure_server(binary, path)
     return Client(path, binary).render(scene, output_path, kind=kind, codec=codec, profile=profile, frame_range=frame_range, audio=audio)

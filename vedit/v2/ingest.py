@@ -81,7 +81,11 @@ def ingest_media(paths: Sequence[Path], project_dir: Path, preset: Preset, scrip
 def ingest_handoff(
     handoff_path: Path, project_dir: Path, preset: Preset, clean: bool = False, script: list[str] | None = None
 ) -> ProjectDoc:
-    h = msgspec.json.decode(handoff_path.read_bytes(), type=Handoff)
+    try:
+        h = msgspec.json.decode(handoff_path.read_bytes(), type=Handoff)
+        transcripts = msgspec.convert(h.transcript.get("transcripts", []), type=list[dict[str, object]])
+    except msgspec.DecodeError as exc:
+        raise Refused(f"Invalid handoff: {exc}", "Check handoff.json and retry ve init") from exc
     if h.kind != "klippt-source-handoff" or h.version != 4:
         raise Refused("Unsupported handoff", "ve init --help")
     edit = h.edit.get("clean" if clean else "full")
@@ -90,7 +94,6 @@ def ingest_handoff(
     cache = Cache(project_dir)
     sources: dict[str, SourceTrack] = {}
     ids: dict[str, str] = {}
-    transcripts = msgspec.convert(h.transcript.get("transcripts", []), type=list[dict[str, object]])
     for i, take in enumerate(h.sources):
         key = f"c{i}"
         ids[take.assetId] = key

@@ -381,3 +381,9 @@ def test_history_rejects_replacement_pipes_and_accepts_regular_links(ve, tmp_pat
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def test_corrupt_snapshot_recovery_is_consistent_across_cli_commands(ve, tmp_path):
+    ve("init", "a")
+    (tmp_path / "ve.json").write_bytes(b"{")
+    assert ve("show", "comments", error=True) == ve("show", "status", error=True)

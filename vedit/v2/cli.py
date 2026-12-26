@@ -23,7 +23,7 @@ from vedit.v2.core.schema import CommitInfo, Conflict, HardCheck, Op
 
 from . import comments, play_cache
 from .arguments import Help, parse
-from .cache import Cache, file_stamp
+from .cache import Cache, file_stamp, saved_stamp
 from .core.audio import planned_audio
 from .core.comments import ID, Comment, find_comment
 from .core.flow import analyze_joins, flow_receipt
@@ -558,9 +558,29 @@ def _comments(root: Path, args: Namespace) -> dict[str, object]:
     return dict(ok=True, rev=doc.rev, state=doc.state, data=data, findings=[], findings_total=0, next="ve show comments")
 
 
-def _stamp(path: Path) -> tuple[int, int]:
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns
+def _checked_output(receipt: Path, rev: int, alt: str | None, t: CompiledTimeline) -> tuple[Path, tuple[int, ...]]:
+    try:
+        # Both reads hold the locks and must reject replacement pipes without blocking.
+        record = msgspec.json.decode(read_project_bytes(receipt), type=dict[str, object])
+        name = record.get("path")
+        if not isinstance(name, str) or not name:
+            raise ValueError
+        path = Path(name)
+        stamp = file_stamp(path)
+    except (OSError, ValueError) as exc:
+        raise HardCheck("Stale or missing render", "ve render --final") from exc
+    if record.get("proxy"):
+        raise HardCheck("Proxy render cannot pass final check", "ve render --final")
+    if (
+        record.get("rev") != rev
+        or record.get("alt") != alt
+        or not path.is_file()
+        or (record.get("size"), record.get("mtime_ns")) != stamp[:2]
+        or ("output" in record and record["output"] != list(saved_stamp(stamp)))
+        or not _inputs_unchanged(record, t)
+    ):
+        raise HardCheck("Stale or missing render", "ve render --final")
+    return path, stamp
 
 
 def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[str, object]:
@@ -686,44 +706,20 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
             data.update(audio_analyzed=True, sound_jumps=len(jumps), analyzed_joins=len(records))
         receipt = root / ".ve/last_render.json"
         if args.final and receipt.exists():
+            path, stamp = _checked_output(receipt, doc.rev, args.alt, t)
             try:
-                # A restore can leave a pipe here, and this holds both locks while it reads.
-                record = msgspec.json.decode(read_project_bytes(receipt), type=dict[str, object])
-            except (OSError, Refused) as exc:
-                raise HardCheck("Stale or missing render", "ve render --final") from exc
-            path = Path(str(record["path"]))
-            if record.get("proxy"):
-                raise HardCheck("Proxy render cannot pass final check", "ve render --final")
-            if (
-                record["rev"] != doc.rev
-                or record.get("alt") != args.alt
-                or not path.is_file()
-                or (record.get("size"), record.get("mtime_ns")) != _stamp(path)
-                or not _inputs_unchanged(record, t)
-            ):
-                raise HardCheck("Stale or missing render", "ve render --final")
-            try:
-                before_out = file_stamp(path)
                 streams = probe(path).streams
             except (OSError, media.ToolFailed) as exc:
                 raise HardCheck("Unreadable render", "ve render --final") from exc
-
-            def unchanged() -> bool:
-                try:
-                    after_out, size = file_stamp(path), _stamp(path)
-                except OSError:
-                    return False
-                return after_out == before_out and (record.get("size"), record.get("mtime_ns")) == size and _inputs_unchanged(record, t)
-
             stale = HardCheck("Stale or missing render", "ve render --final")
             try:
                 lufs, peak = _measure_render(path, streams, t)
             except (HardCheck, media.ToolFailed, OSError, TimeoutExpired) as exc:
                 # A scan of a file replaced under it can fail too. Name the replacement, not the scan.
-                if not unchanged():
+                if _checked_output(receipt, doc.rev, args.alt, t) != (path, stamp):
                     raise stale from exc
                 raise
-            if not unchanged():
+            if _checked_output(receipt, doc.rev, args.alt, t) != (path, stamp):
                 raise stale
             if lufs <= -70 or peak > 0:
                 raise HardCheck("Silent or clipping render", "ve listen at 0s")
@@ -779,8 +775,12 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                 raise Refused("An input changed while rendering", shlex.join(["ve", *sys.argv[1:]])) from failure
             if failure:
                 raise failure
-            size, mtime_ns = _stamp(tmp)
+            # Rename changes ctime. Keep the pre-rename identity to catch a concurrent replacement.
+            before = file_stamp(tmp)
             tmp.replace(out)
+            output = file_stamp(out)
+            if output[:4] != before[:4]:
+                raise Refused("Output changed while publishing", "ve render --final")
         finally:
             tmp.unlink(missing_ok=True)
         if start is not None and end is not None:
@@ -793,8 +793,9 @@ def execute(args: Namespace, root: Path, unlock: Callable[[], object]) -> dict[s
                     path=str(out.resolve()),
                     alt=args.alt,
                     proxy=args.proxy,
-                    size=size,
-                    mtime_ns=mtime_ns,
+                    size=output[0],
+                    mtime_ns=output[1],
+                    output=saved_stamp(output),
                     # What the render read, checked before it was published. Edits may have changed a file since.
                     inputs=inputs,
                 ),

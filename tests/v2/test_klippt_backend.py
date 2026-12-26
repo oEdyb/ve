@@ -1,3 +1,4 @@
+import contextlib
 import json
 import socketserver
 import sys
@@ -493,3 +494,38 @@ def test_cursor_links_visit_only_overlapping_shots(tmp_path, monkeypatch):
     render(replace(t, shots=shots, pins=pins), tmp_path / "clip.mp4", backend="klippt")
     assert links == list(reversed(sources))
     assert comparisons < n * 10
+
+
+def test_connect_path_too_long_retries_once(tmp_path, monkeypatch):
+    calls = []
+
+    def retry(args, **kwargs):
+        request = json.loads(Path(args[3]).read_text())
+        calls.append(request["id"])
+        return SimpleNamespace(stdout=json.dumps(dict(v=1, id=request["id"], ok=True)).encode())
+
+    monkeypatch.setattr(media, "run", retry)
+    long_sock = tmp_path / ("deep" * 40) / "missing.sock"
+    client = klippt.Client(long_sock, Path(sys.executable))
+    reply = client.render(compile_scene(timeline()), tmp_path / "out.mp4", kind="video", codec="h264", profile="master")
+    assert reply["ok"] and calls == [reply["id"]]
+
+    # Top-level klippt.render must skip ensure_server on an unusable AF_UNIX path and fall back to one-shot.
+    monkeypatch.setenv("VE_RENDER_BIN", sys.executable)
+    monkeypatch.setenv("VE_RENDER_SOCKET", str(long_sock))
+    monkeypatch.setattr(klippt, "ensure_server", lambda *_a, **_kw: pytest.fail("ensure_server called on long socket path"))
+    reply2 = klippt.render(compile_scene(timeline()), tmp_path / "out2.mp4", kind="video", codec="h264", profile="master")
+    assert reply2["ok"] and calls == [reply["id"], reply2["id"]]
+
+
+def test_transport_error_after_connect_never_submits_twice(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    conn.sendall.side_effect = ConnectionRefusedError("worker died")
+    monkeypatch.setattr(klippt.socket, "socket", lambda *_: contextlib.nullcontext(conn))
+    monkeypatch.setattr(media, "run", lambda *_a, **_kw: pytest.fail("duplicate render"))
+    client = klippt.Client(tmp_path / "render.sock", Path(sys.executable))
+    with pytest.raises(BackendUnavailable, match="after send"):
+        client.render(compile_scene(timeline()), tmp_path / "out.mp4", kind="video", codec="h264", profile="master")
+    conn.sendall.assert_called_once()

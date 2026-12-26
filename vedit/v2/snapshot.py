@@ -14,7 +14,7 @@ from .core.ops import versioned
 from .core.schema import ProjectDoc, Refused
 from .core.timeline import CompiledTimeline, compile_timeline
 from .ingest import read_words
-from .store import read_project_bytes
+from .store import decode_project, read_project_bytes
 
 
 def absolute_sources(doc: ProjectDoc, root: Path) -> ProjectDoc:
@@ -67,9 +67,7 @@ def load_snapshot(root: Path, alt: str | None, rev: int | None, expected: str | 
     fp = hashlib.sha256(raw).hexdigest()[:12]
     if expected is not None and checked_key(expected) != fp:
         raise StageError("STALE_TARGET", "Snapshot has changed", "Refresh /api/state and retry")
-    doc = msgspec.json.decode(raw, type=ProjectDoc)
-    if rev is not None and doc.rev != rev:
-        raise Refused(f"History revision mismatch for r{rev}", "Restore the original history file")
+    doc = decode_project(raw, path, rev)
     return Snapshot(doc, alt, fp, *play_cache.render_identity(doc, alt, root))
 
 

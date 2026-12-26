@@ -435,9 +435,8 @@ def test_motion_reuse_requires_the_same_permitted_window(project, ve, monkeypatc
 def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monkeypatch):
     from types import SimpleNamespace
 
-    from vedit.v2.core.index import overlap_index
     from vedit.v2.core.ops import WordTiming
-    from vedit.v2.tools.builtin.analyze import candidates
+    from vedit.v2.tools.builtin.analyze import _overlap_index, candidates
 
     src = load(project).sources["c0"]
     decode = media.run
@@ -453,7 +452,7 @@ def test_cached_motion_reclassifies_speech_and_repairs_bad_scores(project, monke
     monkeypatch.setattr(media, "run", track)
 
     def motion(words):
-        speech = overlap_index([(w.start_s, w.end_s) for w in words])
+        speech = _overlap_index([(w.start_s, w.end_s) for w in words])
         (_, scene), (score, event) = candidates(project, src, 0, 0.5, speech, None, 0)
         assert scene.kind == "scene" and score == 10 and event.start == 0.25
         return event.kind

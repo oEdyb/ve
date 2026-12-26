@@ -16,6 +16,7 @@ from functools import cache
 from http.client import HTTPConnection
 from pathlib import Path
 from subprocess import TimeoutExpired  # noqa: TID251 - media.run propagates this exception
+from tempfile import TemporaryDirectory, gettempdir
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -144,6 +145,16 @@ def reaper() -> tuple[str, ...]:
 
 @contextmanager
 def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
+    # Chrome's sockets live outside the profile and survive SIGKILL. Keep their paths
+    # short enough for Linux's Unix socket limit even with a deep project directory.
+    parent = gettempdir()
+    base = parent if len(os.fsencode(parent)) <= 52 else "/tmp"
+    with TemporaryDirectory(prefix="ve-", dir=base, ignore_cleanup_errors=True) as scratch, _chrome(folder, w, h, scratch) as page:
+        yield page
+
+
+@contextmanager
+def _chrome(folder: Path, w: int, h: int, scratch: str) -> Generator[Page]:
     profile = folder / "profile"
     # A SIGKILL of ve runs no cleanup. On Linux the kernel then kills Chrome, which takes its helpers with it.
     proc = media.spawn(
@@ -168,6 +179,7 @@ def chrome(folder: Path, w: int, h: int) -> Generator[Page]:
             "about:blank",
         ],
         folder / "chrome.log",
+        env={**media.tool_env(), "TMPDIR": scratch},
     )
     try:
         deadline = time.monotonic() + START_S

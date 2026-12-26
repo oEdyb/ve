@@ -426,8 +426,7 @@ class Pane {
 
   refresh(fp) {
     const ahead = this.loading;
-    // Restoring a missing project can announce the same bytes after a failed load.
-    if (!ahead) { if (this.failed || this.fp !== fp) this.load(); return; }
+    if (!ahead) { if (this.fp !== fp) this.load(); return; }
     this.announced = fp;
     setTimeout(() => { if (this.loading === ahead && this.announced) this.load(); }, PATIENCE_MS);
   }
@@ -475,8 +474,6 @@ class Pane {
     this.shown = name(this.target);
     this.fp = data.fp;
     if (data.video_ready) {
-      // The state retry succeeded. A later mount failure will set its own warning.
-      if (this.failed) this.say("");
       this.mount(data.video_url, data, token, keep);
       if (behind) this.load(token);
       return;

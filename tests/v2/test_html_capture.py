@@ -491,3 +491,16 @@ def test_a_cancelled_setpriv_check_is_not_remembered(tmp_path, monkeypatch, requ
         _cdp.reaper()
     setpriv.write_text("#!/bin/sh\nexit 0\n")
     assert _cdp.reaper() == ("setpriv", "--pdeathsig", "KILL")
+
+
+def test_headless_capture_does_not_leave_private_sockets_in_temp(tmp_path, monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    # Short path for Chrome's Unix socket, independent of the pytest workspace or TMPDIR length.
+    with TemporaryDirectory(prefix="ve-", dir="/tmp") as tmp:
+        monkeypatch.setenv("TMPDIR", tmp)
+        monkeypatch.setattr(_cdp, "gettempdir", lambda: tmp)
+        with chrome(tmp_path, W, H):
+            assert any(Path(tmp).glob("ve-*"))
+        assert list(Path(tmp).iterdir()) == []

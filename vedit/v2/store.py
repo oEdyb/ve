@@ -47,7 +47,17 @@ def load(root: Path, rev: int | None = None) -> ProjectDoc:
     path = root / ("ve.json" if rev is None else f".ve/history/r{rev}.json")
     if not path.exists():
         raise Refused(f"No {path}", "ve init --help")
-    return msgspec.json.decode(read_project_bytes(path), type=ProjectDoc)
+    return decode_project(read_project_bytes(path), path, rev)
+
+
+def decode_project(raw: bytes, path: Path, rev: int | None) -> ProjectDoc:
+    try:
+        doc = msgspec.json.decode(raw, type=ProjectDoc)
+    except msgspec.DecodeError as exc:
+        raise Refused(f"Invalid {path.name}", "Restore a verified copy from .ve/history/ or a backup") from exc
+    if rev is not None and doc.rev != rev:
+        raise Refused(f"History revision mismatch for r{rev}", "Restore the original history file")
+    return doc
 
 
 def now_utc() -> str:
@@ -79,7 +89,10 @@ def head_header(root: Path) -> _Header:
     path = root / "ve.json"
     if not path.exists():
         raise Refused(f"No {path}", "ve init --help")
-    return msgspec.json.decode(read_project_bytes(path), type=_Header)
+    try:
+        return msgspec.json.decode(read_project_bytes(path), type=_Header)
+    except msgspec.DecodeError as exc:
+        raise Refused(f"Invalid {path.name}", "Restore a verified copy from .ve/history/ or a backup") from exc
 
 
 class _HistoryChanged(Exception):

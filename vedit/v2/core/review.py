@@ -1,30 +1,17 @@
 """Read-only section projections. Never serialize complete tracks or comment attachments."""
 
-from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+from operator import attrgetter
 
 import msgspec
 
 from .comments import Comment, position
 from .flow import Words, midpoint
-from .index import (
-    Hit,
-    IndexEvent,
-    Interval,
-    SourceIndex,
-    allowed_event,
-    fraction,
-    hits,
-    kept,
-    omitted,
-    overlap_index,
-    overlaps,
-    raw_pin,
-    visible_words,
-)
+from .index import Hit, Interval, SourceIndex, allowed_event, fraction, hits, kept, omitted, raw_pin, visible_words
 from .ops import CUT_ID, CUT_RANGE, split_range
 from .schema import Beat, Refused, ReviewSpan, Section
-from .timeline import CompiledTimeline, beat_interval, beat_status, resolve
+from .timeline import CompiledTimeline, Shot, beat_interval, beat_status, resolve
 from .word_windows import Window, word_windows
 
 
@@ -67,23 +54,24 @@ def same_take(t: CompiledTimeline, left: str, right: str) -> bool:
     return a.id == b.id or bool(a.group and a.group == b.group) or a.id.startswith(b.id + ".") or b.id.startswith(a.id + ".")
 
 
-def permitted_events(events: Iterable[IndexEvent], restrictions: Iterable[ReviewSpan]) -> Iterator[IndexEvent]:
-    groups: dict[tuple[str, ...], list[Interval]] = {}
-    for r in restrictions:
-        groups.setdefault(r.roles, []).append((r.start_s, r.end_s))
-    indexes = [(roles, overlap_index(spans)) for roles, spans in groups.items()]
-    for e in events:
-        if all(allowed_event(e, roles) for roles, spans in indexes if overlaps(e.start, e.end, spans)):
-            yield e
-
-
 def visible_indexes(t: CompiledTimeline, indexes: dict[str, SourceIndex]) -> dict[str, SourceIndex]:
     restrictions = [r for x in t.doc.sections for r in x.sources if r.roles]
-    result: dict[str, SourceIndex] = {}
-    for src, idx in indexes.items():
-        relevant = [r for r in restrictions if same_take(t, r.source, src)] if idx.events else []
-        result[src] = msgspec.structs.replace(idx, events=tuple(permitted_events(idx.events, relevant))) if relevant else idx
-    return result
+    # Enforce every overlapping restriction, including events straddling a boundary.
+    return {
+        src: msgspec.structs.replace(
+            idx,
+            events=tuple(
+                e
+                for e in idx.events
+                if all(
+                    allowed_event(e, r.roles)
+                    for r in restrictions
+                    if same_take(t, r.source, src) and e.start < r.end_s and e.end > r.start_s
+                )
+            ),
+        )
+        for src, idx in indexes.items()
+    }
 
 
 def visible_hits(t: CompiledTimeline, words: Words, indexes: dict[str, SourceIndex]) -> list[Hit]:
@@ -149,7 +137,6 @@ def _comment_frames(t: CompiledTimeline, comments: Sequence[Comment]) -> list[tu
 def _review(
     t: CompiledTimeline,
     x: Section,
-    frames: list[tuple[int, int]],
     words: Words,
     events: list[Hit],
     comments: Sequence[tuple[Comment, int]],
@@ -159,20 +146,19 @@ def _review(
     places: list[BeatPlace],
     summary: bool = False,
 ) -> dict[str, object]:
-    cuts: list[str] = []
-    last = -1
+    frames = _frames(t, x, words)
+    # Compiled shots are contiguous. Only joins strictly inside a window count.
+    # Disjoint windows can still share a cut, so append each shot just once.
+    cuts: list[Shot] = []
     joins: set[str] = set()
+    seen_until = 0
     for a, b in frames:
-        first = bisect_right(t.shots, a, key=lambda shot: shot.end_frame)
-        for i in range(max(first, last + 1), len(t.shots)):
-            start = t.shots[i].start_frame
-            if start >= b:
-                break
-            cuts.append(t.shots[i].id)
-            last = i
-            if i and a < start:
-                joins.add(f"j{i}")
-    ids = set(cuts)
+        first = bisect_right(t.shots, a, key=attrgetter("end_frame"))
+        stop = bisect_left(t.shots, b, lo=first, key=attrgetter("start_frame"))
+        cuts.extend(t.shots[max(first, seen_until) : stop])
+        joins.update(f"j{i}" for i in range(first + 1, stop))
+        seen_until = stop
+    ids = {s.id for s in cuts}
     notes: list[dict[str, object]] = []
     for c, frame in comments:
         if any(a <= frame < b for a, b in frames):
@@ -237,7 +223,7 @@ def _review(
         decisions.append(dict(code="UNUSED_INDEX", kind=e.kind, text=e.text, pin=e.pin, op=f've do "keep {e.pin}"'))
     result.update(
         rev=t.doc.rev,
-        cuts=cuts,
+        cuts=[s.id for s in cuts],
         comments=notes,
         join_issues=[f for f in findings if f.at in joins],
         sources=sources,
@@ -287,7 +273,6 @@ def review_section(
             return _review(
                 t,
                 x,
-                _frames(t, x, words),
                 words,
                 ranked(visible_hits(t, words, _section_indexes(x, indexes))),
                 _comment_frames(t, open_comments),
@@ -304,15 +289,11 @@ def digest(
 ) -> dict[str, object]:
     status, places = beat_status(t, words), beat_places(t, words)
     comments = _comment_frames(t, open_comments) if t.doc.sections else []
-    first_by_name = {x.name: x for x in reversed(t.doc.sections)}
     return dict(
         rev=t.doc.rev,
         duration_s=t.frames / t.fps,
         cuts=len(t.shots),
-        sections=[
-            _review(t, x, _frames(t, first_by_name[x.name], words), words, [], comments, False, limit, status, places, True)
-            for x in t.doc.sections
-        ],
+        sections=[_review(t, x, words, [], comments, False, limit, status, places, True) for x in t.doc.sections],
         findings=[
             f for f in t.findings if f.code in ("BEAT_LOST", "PAYOFF_WITHOUT_SETUP", "CAM_DROPPED", "BROKEN_THOUGHT", "MUTED_SPEECH")
         ][:limit],

@@ -431,28 +431,3 @@ def test_piece_grid_opens_file_urls_and_propagates_stops(tmp_path, monkeypatch):
     with pytest.raises(media.ToolStopped):
         render(t, tmp_path / "out.mp4", project_dir=tmp_path / "fresh", backend="ffmpeg")
     assert attempts == [path]
-
-
-def test_fresh_chunk_checks_rate_and_packets_in_one_probe(tmp_path, monkeypatch):
-    src = tmp_path / "source.mp4"
-    media.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=1", "-c:v", "libx264", src])
-    doc = ProjectDoc(
-        canvas=Canvas(160, 90, 30, 1),
-        sources={"c0": SourceTrack("c0", "screen", str(src), width=160, height=90, duration_s=1)},
-        cuts=(CutItem("k1", "c0", "f0", "f15"),),
-    )
-    t = compile_timeline(doc, {})
-    run = media.run
-    checks = []
-
-    def record(args, **kwargs):
-        result = run(args, **kwargs)
-        if args[0] == "ffprobe":
-            checks.append(json.loads(result.stdout))
-        return result
-
-    monkeypatch.setattr(media, "run", record)
-    renderer._span(t, tmp_path / "chunk.mp4", 0, 15, False, "libx264", chunk=True)
-    assert len(checks) == 1
-    assert checks[0]["streams"][0]["r_frame_rate"] == "30/1"
-    assert len(checks[0]["packets"]) == 15

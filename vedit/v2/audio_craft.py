@@ -13,7 +13,7 @@ import numpy.typing as npt
 
 from vedit import media
 
-from .cache import Cache
+from .cache import Cache, persistent_stamp
 from .core.audio import RATE, AppliedEffect, AudioSpan
 from .core.ops import duration, options
 from .core.schema import Op, Refused, SourceTrack
@@ -27,8 +27,7 @@ Effect = tuple[Op, int, int]
 
 def feature_key(src: SourceTrack) -> str:
     path = Path(src.media)
-    st = path.stat()
-    return hashlib.sha256(f"room-v2:{src.sha256 or path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    return hashlib.sha256(f"room-v3:{src.sha256 or path.resolve()}:{persistent_stamp(path)}".encode()).hexdigest()
 
 
 def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: int | None = None) -> FloatArray:
@@ -49,18 +48,24 @@ def envelope(src: SourceTrack, folder: Path, cache: Cache | None, *, native_fd: 
             f"ametadata=print:key=lavfi.astats.Overall.RMS_level:file={log.name}"
         )
         source = f"/dev/fd/{native_fd}" if native_fd is not None else Path(src.media).resolve()
-        media.run(
-            [*FF, "-i", source, "-map", "0:a:0", "-af", filters, "-f", "null", "-"],
-            cwd=folder,
-            pass_fds=(native_fd,) if native_fd is not None else (),
-            timeout=7200,
-            nice=True,
-        )
-        with log.open() as stream:
-            levels = np.fromiter((float(line.partition("=")[2]) for line in stream if line.startswith("lavfi.")), dtype=np.float32)
+        try:
+            media.run(
+                [*FF, "-i", source, "-map", "0:a:0", "-af", filters, "-f", "null", "-"],
+                cwd=folder,
+                pass_fds=(native_fd,) if native_fd is not None else (),
+                timeout=7200,
+                nice=True,
+            )
+            with log.open() as stream:
+                levels = np.fromiter((float(line.partition("=")[2]) for line in stream if line.startswith("lavfi.")), dtype=np.float32)
+        finally:
+            log.unlink(missing_ok=True)
         tmp = dest.with_suffix(f".{uuid4()}.tmp")
-        levels.tofile(tmp)
-        tmp.replace(dest)
+        try:
+            levels.tofile(tmp)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
     if cache:
         cache.register(key, "room", dest)
     return np.fromfile(dest, dtype=np.float32)

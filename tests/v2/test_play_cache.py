@@ -436,3 +436,38 @@ def test_file_url_overlay_stamps_the_file_ffmpeg_opens(project):
     before = play_cache.render_key(doc, root=project)
     path.write_bytes(b"changed")
     assert play_cache.render_key(doc, root=project) != before
+
+
+def test_prune_does_not_remove_slow_live_writer(tmp_path):
+    target = play_cache.artifact(tmp_path, "123456abcdef")
+    with play_cache.publish(tmp_path, target) as out:
+        out.write_bytes(b"partial")
+        os.utime(out.parent, (1, 1))
+        assert play_cache.prune(tmp_path) == []
+        assert out.read_bytes() == b"partial"
+        out.write_bytes(b"ready")
+    assert target.read_bytes() == b"ready"
+
+
+def test_prune_does_not_wait_on_a_replaced_marker(tmp_path):
+    import signal
+
+    folder = tmp_path / ".ve/play/tmp/abandoned"
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / ".active")
+    os.utime(folder, (1, 1))
+    previous = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("prune blocked on a pipe"))
+    try:
+        signal.alarm(2)
+        assert "play/tmp/abandoned" in play_cache.prune(tmp_path)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_prune_removes_abandoned_dir_when_marker_is_a_directory(tmp_path):
+    folder = tmp_path / ".ve/play/tmp/weird"
+    (folder / ".active").mkdir(parents=True)
+    os.utime(folder, (1, 1))
+    assert "play/tmp/weird" in play_cache.prune(tmp_path)
+    assert not folder.exists()

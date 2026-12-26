@@ -429,3 +429,22 @@ def test_otio_groups_markers_once_and_only_on_matching_screen_clips():
     ]
     assert not any(clip["markers"] for track in tracks[1:] for clip in track["children"])
     assert findings.scans == 1
+
+
+def test_digest_disjoint_chapters_follow_project_size():
+    def job(n):
+        sections = tuple(Section(f"s{i}", spans=(f"k{i}-k{i + 4}",)) for i in range(1, n, 5))
+        t = compile_timeline(replace(make([30] * n), sections=sections), {})
+        return lambda: digest(t, {}, {}, [])
+
+    # Four times as many adjacent five-cut chapters should not need 16x the work.
+    assert opcodes(job(160)) < 7 * opcodes(job(40))
+
+
+def test_review_disjoint_windows_count_each_cut_once_and_only_interior_joins():
+    section = Section("take", spans=("f2-f5", "f7-f38", "f60-f90"))
+    t = compile_timeline(replace(make([30] * 4), sections=(section,)), {})
+    findings = tuple(Finding("CAM_DROPPED", "advisory", f"j{i}", "camera", "") for i in (1, 2, 3))
+    result = review_section(replace(t, findings=findings), "take", {}, {}, [])
+    assert result["cuts"] == ["k1", "k2", "k3"]
+    assert result["join_issues"] == [findings[0]]

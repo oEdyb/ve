@@ -439,3 +439,65 @@ def test_final_check_refuses_a_receipt_that_is_not_a_file(project, kind):
         pytest.fail("Final check blocked on the receipt")
     assert result["error"] == "Stale or missing render" and result["fix"] == "ve render --final"
     assert not held(project, "render.lock") and not held(project, "lock")
+
+
+def test_final_rejects_replaced_output_with_original_size_and_time(ve, project):
+    ve(*RENDER)
+    path = project / "render.mp4"
+    stat = path.stat()
+    other = project / "other.mp4"
+    other.write_bytes(path.read_bytes())
+    os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    other.replace(path)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"
+
+
+def test_invalid_receipt_gives_actionable_hard_check(ve, project):
+    path = project / ".ve/last_render.json"
+    for data in (b"{", b"[]", b"{}", b'{"rev":3,"path":null}', b'{"rev":3,"path":"a\\u0000"}'):
+        path.write_bytes(data)
+        assert ve("check", "--final", code=4)["fix"] == "ve render --final"
+        assert path.read_bytes() == data
+
+
+def test_invalid_project_does_not_overwrite_history(ve, project):
+    head = project / "ve.json"
+    history = project / ".ve/history/r3.json"
+    good = history.read_bytes()
+    head.write_bytes(b'{"rev":3,')
+    for args in (("do", "drop k2"), ("log",), ("show", "status")):
+        result = ve(*args, code=2)
+        assert ".ve/history" in result["fix"]
+        assert head.read_bytes() == b'{"rev":3,' and history.read_bytes() == good
+
+
+def test_undo_rejects_misfiled_revision(ve, project):
+    history = project / ".ve/history"
+    before = (project / "ve.json").read_bytes()
+    (history / "r2.json").write_bytes((history / "r1.json").read_bytes())
+    assert "r2" in ve("undo", "--to", "2", code=2)["error"]
+    assert (project / "ve.json").read_bytes() == before
+    assert not (history / "r4.json").exists()
+
+
+def test_final_accepts_legacy_output_stamp(ve, project):
+    ve(*RENDER)
+    receipt = project / ".ve/last_render.json"
+    record = json.loads(receipt.read_bytes())
+    del record["output"]
+    receipt.write_text(json.dumps(record))
+    assert ve("check", "--final")["data"]["render_verified"]
+
+
+def test_final_rechecks_receipt_after_scan(ve, project, monkeypatch):
+    ve(*RENDER)
+    receipt = project / ".ve/last_render.json"
+    measure = cli._measure_render
+
+    def change_receipt(*args):
+        levels = measure(*args)
+        receipt.write_bytes(b"{")
+        return levels
+
+    monkeypatch.setattr(cli, "_measure_render", change_receipt)
+    assert ve("check", "--final", code=4)["error"] == "Stale or missing render"

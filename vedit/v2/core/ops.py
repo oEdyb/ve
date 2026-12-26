@@ -939,7 +939,8 @@ def _append_tracks(
 ) -> tuple[ProjectDoc, list[str]] | None:
     if len(ops) < 2:
         return None
-    if any(FIELDS.get(op.name) not in ("texts", "overlays", "zooms", "sfx", "music") or not op.args for op in ops):
+    field = FIELDS.get(ops[0].name)
+    if field not in ("texts", "overlays", "zooms", "sfx", "music") or any(FIELDS.get(op.name) != field for op in ops):
         return None
     # Ordered replay remaps branch-local references and checks both cut lists.
     if promote_to is not None and (
@@ -950,14 +951,16 @@ def _append_tracks(
         )
     ):
         return None
-    # Deduplicate against the branch, even when writing to main. Lanes
-    # allocate IDs independently, but changes follow the original edit order.
-    target = promote_to or doc
-    counters = target.counters.copy()
-    seen: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
-    added: dict[str, list[Op]] = {}
-    changes: list[str] = []
+    items: tuple[Op, ...] = getattr(doc.tracks, field)
+    seen = {(item.name, item.args) for item in items if item.id.startswith(namespace)}
+    if promote_to is not None:
+        # Deduplicate within the branch only. Identical main items keep their own IDs.
+        doc, namespace = promote_to, ""
+        items = getattr(doc.tracks, field)
+    prefix = namespace + PREFIX[field]
+    num = doc.counters.get(prefix, 1)
     cuts: set[str] | None = None
+    added: list[Op] = []
     for op in ops:
         key = op.args[0]
         if CUT_ID.fullmatch(key):
@@ -965,23 +968,15 @@ def _append_tracks(
                 cuts = {cut.id for cut in doc.cuts}
             if key not in cuts:
                 raise Refused("Unknown cut", "ve show cuts")
-        field = FIELDS[op.name]
-        if field not in seen:
-            items: tuple[Op, ...] = getattr(doc.tracks, field)
-            seen[field] = {(item.name, item.args) for item in items if item.id.startswith(namespace)}
         identity = (op.name, op.args)
-        if identity in seen[field]:
-            continue
-        seen[field].add(identity)
-        prefix = ("" if promote_to is not None else namespace) + PREFIX[field]
-        num = counters.get(prefix, 1)
-        added.setdefault(field, []).append(replace(op, id=f"{prefix}{num}"))
-        counters[prefix] = num + 1
-        changes.append(op.name)
+        if identity not in seen:
+            seen.add(identity)
+            added.append(replace(op, id=f"{prefix}{num}"))
+            num += 1
     if not added:
-        return target, []
-    lanes = {field: (*getattr(target.tracks, field), *ops_added) for field, ops_added in added.items()}
-    return replace(target, tracks=replace(target.tracks, **lanes), counters=counters), changes
+        return doc, []
+    tracks = replace(doc.tracks, **{field: (*items, *added)})
+    return replace(doc, tracks=tracks, counters={**doc.counters, prefix: num}), [op.name for op in added]
 
 
 def _batch_audio(doc: ProjectDoc, ops: Sequence[Op], namespace: str) -> tuple[ProjectDoc, list[str]] | None:

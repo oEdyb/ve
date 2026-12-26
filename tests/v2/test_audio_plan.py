@@ -546,3 +546,41 @@ def test_only_descriptor_failure_rebuilds_mix_once_without_pins(doc, tmp_path, m
         audio_slice(t, 3.125, 5, tmp_path / "preview")
     assert attempts[0] and attempts[1:] == ([()] if retry else [])
     assert not list((tmp_path / "preview").iterdir())
+
+
+@pytest.mark.parametrize("num,den", [(24000, 1001), (30000, 1001), (60000, 1001), (25, 1), (60, 1)])
+def test_random_cut_edges_partition_the_absolute_sample_clock(doc, num, den):
+    from fractions import Fraction
+    from random import Random
+
+    rng = Random(26012)
+    lengths = [rng.randint(1, num // den * 8) for _ in range(600)]
+    cuts = tuple(CutItem(f"k{i}", "s", "f0", f"f{length}") for i, length in enumerate(lengths, 1))
+    canvas = replace(doc.canvas, fps_num=num, fps_den=den)
+    t = compile_timeline(replace(doc, canvas=canvas, cuts=cuts), {})
+    assert t.frames == sum(lengths)
+    frame = sample = 0
+    for length, span in zip(lengths, audio_plan(t), strict=True):
+        frame += length
+        boundary = round(Fraction(frame * 48000 * den, num))
+        assert (span.start, span.end) == (sample, boundary)
+        sample = boundary
+
+
+def test_fractional_rate_pcm_preview_uses_absolute_cut_edges(doc, tmp_path):
+    from fractions import Fraction
+
+    path = tmp_path / "mic.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setparams((1, 2, 48000, 0, "NONE", ""))
+        w.writeframes(struct.pack("<h", 1500) * (48000 * 10))
+    src = replace(doc.sources["sys"], path=str(path), role="microphone")
+    canvas = replace(doc.canvas, fps_num=30000, fps_den=1001)
+    cuts = (CutItem("k1", "s", "f0", "f31"), CutItem("k2", "s", "f42", "f83"))
+    t = compile_timeline(replace(doc, canvas=canvas, sources={"s": doc.sources["s"], "sys": src}, cuts=cuts), {})
+    samples = Fraction(48000 * 1001, 30000)
+    for a, b in [(0, 72), (0, 31), (31, 72), (30, 32), (31, 32)]:
+        out = render(t, tmp_path / "preview.wav", start=a, end=b, backend="ffmpeg")
+        with wave.open(str(out)) as w:
+            assert w.getframerate() == 48000
+            assert w.getnframes() == round(b * samples) - round(a * samples)

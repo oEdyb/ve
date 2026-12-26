@@ -94,17 +94,32 @@ def touch(path: Path) -> None:
 @contextlib.contextmanager
 def publish(root: Path, target: Path) -> Generator[Path]:
     folder = target.parent / "tmp" / uuid.uuid4().hex
-    with locked(root):
-        folder.mkdir(parents=True)
-        (folder / ".active").touch()
+    with contextlib.ExitStack() as stack:
+        with locked(root):
+            folder.mkdir(parents=True)
+            stack.callback(shutil.rmtree, folder, ignore_errors=True)
+            marker = stack.enter_context((folder / ".active").open("x"))
+            fcntl.flock(marker, fcntl.LOCK_EX)
+        try:
+            temporary = folder / target.name
+            yield temporary
+            with locked(root):
+                temporary.replace(target)
+        finally:
+            with locked(root):
+                stack.close()
+
+
+def _active(folder: Path) -> bool:
+    # Age cannot distinguish a slow writer from a killed one. A dead process drops its lock.
     try:
-        temporary = folder / target.name
-        yield temporary
-        with locked(root):
-            temporary.replace(target)
-    finally:
-        with locked(root):
-            shutil.rmtree(folder, ignore_errors=True)
+        with open(folder / ".active", "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def prune(root: Path, keep_keys: Iterable[str] = (), max_groups: int = 8, max_bytes: int = 2 * 1024**3) -> list[str]:
@@ -128,7 +143,7 @@ def prune(root: Path, keep_keys: Iterable[str] = (), max_groups: int = 8, max_by
             for child in sorted(tmp.iterdir()):
                 if child.is_symlink():
                     continue
-                if (child.is_dir() and not any(child.iterdir())) or child.stat().st_mtime < time.time() - 86400:
+                if (child.is_dir() and not any(child.iterdir())) or (child.stat().st_mtime < time.time() - 86400 and not _active(child)):
                     remove(child)
             if not any(tmp.iterdir()):
                 remove(tmp)

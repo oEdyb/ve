@@ -1,7 +1,6 @@
 """Immutable review threads anchored to source time."""
 
 import re
-from itertools import chain
 from typing import Literal, cast
 
 import msgspec
@@ -75,15 +74,7 @@ def position(comment: Comment, timeline: CompiledTimeline) -> tuple[int, float, 
     if comment.source_anchor:
         src, _, stamp = comment.source_anchor.partition("@")
         at = float(stamp.removesuffix("s"))
-        shots = timeline.shots
-        original = timeline.shot_by_id.get(comment.cut_id) if comment.cut_id is not None else None
-        # A trimmed cut can lose its anchor. Prefer every occurrence of its ID
-        # before falling back to the first match in playback order.
-        if original and len(timeline.shot_by_id) != len(shots):
-            candidates = sorted(shots, key=lambda s: s.id != comment.cut_id)
-        else:
-            candidates = chain((original,), shots) if original else shots
-        for shot in candidates:
+        for shot in sorted(timeline.shots, key=lambda s: s.id != comment.cut_id):
             if shot.source == src and shot.start_s - 1e-9 <= at <= shot.end_s + 1e-9:
                 f = shot.start_frame + round((at - shot.start_s) * timeline.fps / shot.speed)
                 f = max(shot.start_frame, min(f, shot.end_frame - 1))

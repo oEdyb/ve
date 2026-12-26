@@ -3,6 +3,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from os import stat_result
 from pathlib import Path
 from stat import S_ISREG
 
@@ -13,6 +14,42 @@ def file_stamp(path: Path) -> tuple[int, ...]:
     """A replacement or rewrite can preserve both size and modification time."""
     stat = path.stat()
     return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
+
+
+def saved_stamp(stamp: tuple[int, ...]) -> tuple[int, ...]:
+    """Drop st_dev before saving to disk; filesystems such as Btrfs change device numbers on reboot."""
+    return stamp[0], stamp[1], stamp[3], stamp[4]
+
+
+def persistent_stamp(path: Path) -> tuple[int, ...]:
+    """File identity for saved receipts and caches across reboots."""
+    return saved_stamp(file_stamp(path))
+
+
+def _artifact_kind(kind: str, stat: stat_result) -> str:
+    # Preserve the shared SQLite schema. Hardlinking a chunk for muxing changes ctime on every reuse.
+    # Omit st_dev, which changes across reboots on filesystems such as Btrfs.
+    if kind == "chunk":
+        return f"chunk:{stat.st_ino}:{stat.st_mtime_ns}"
+    if kind == "cfr":
+        return f"cfr:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+    return kind
+
+
+def _matches(path: Path, size: int, kind: str, *, require_stamp: bool = True) -> bool:
+    # One stat: a concurrent gc may remove the file at any moment.
+    try:
+        stat = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not S_ISREG(stat.st_mode) or stat.st_size != size:
+        return False
+    family, sep, _ = kind.partition(":")
+    if family not in ("chunk", "cfr"):
+        return True
+    if not sep and not require_stamp:
+        return True
+    return kind == _artifact_kind(family, stat)
 
 
 class Cache:
@@ -78,9 +115,10 @@ class Cache:
             pinned = pinned or bool(
                 self.db.execute("SELECT 1 FROM artifacts WHERE (key=? OR path=?) AND pinned=1", (key, str(path.absolute()))).fetchone()
             )
+            stat = path.stat(follow_symlinks=False)
             self.db.execute(
                 "INSERT OR REPLACE INTO artifacts VALUES(?,?,?,?,?,?)",
-                (key, kind, str(path.absolute()), path.stat().st_size, time.time_ns(), pinned),
+                (key, _artifact_kind(kind, stat), str(path.absolute()), stat.st_size, time.time_ns(), pinned),
             )
 
     def touch(self, keys: list[str]) -> None:
@@ -128,13 +166,8 @@ class Cache:
         return self.root / "audio" / f"{key}.m4a"
 
     def reusable(self, key: str, path: Path) -> bool:
-        row = self.db.execute("SELECT size_bytes FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
-        try:
-            # One stat: a concurrent gc may remove the file at any moment.
-            stat = path.stat()
-        except FileNotFoundError:
-            return False
-        return row is not None and S_ISREG(stat.st_mode) and stat.st_size == row[0]
+        row = self.db.execute("SELECT size_bytes,kind FROM artifacts WHERE key=? AND path=?", (key, str(path.absolute()))).fetchone()
+        return row is not None and _matches(path, row[0], row[1])
 
     def keep_recent(self, kind: str, count: int) -> None:
         """Remove all but the count most recently used unpinned artifacts whose kind starts with kind."""
@@ -143,9 +176,9 @@ class Cache:
             query = "SELECT key,path FROM artifacts WHERE substr(kind,1,?)=? AND pinned=0 ORDER BY last_used_at DESC LIMIT -1 OFFSET ?"
             for k, p in self.db.execute(query, (len(kind), kind, count)).fetchall():
                 path = Path(p)
-                # A symlink loop can raise RuntimeError during resolution. Leave unreadable entries for gc.
-                with suppress(OSError, RuntimeError):
-                    if path.resolve(strict=path.is_symlink()).is_relative_to(self.root.resolve()):
+                if path.resolve().is_relative_to(self.root.resolve()):
+                    # Housekeeping during a render must not fail it. An entry that cannot be removed is left for gc.
+                    with suppress(OSError):
                         path.unlink(missing_ok=True)
                         self.db.execute("DELETE FROM artifacts WHERE key=?", (k,))
 
@@ -156,8 +189,8 @@ class Cache:
     def verify(self) -> list[str]:
         return [
             k
-            for k, p, n in self.db.execute("SELECT key,path,size_bytes FROM artifacts")
-            if not Path(p).is_file() or Path(p).stat().st_size != n
+            for k, p, n, kind in self.db.execute("SELECT key,path,size_bytes,kind FROM artifacts")
+            if not _matches(Path(p), n, kind, require_stamp=False)
         ]
 
     def evict_lru(self, max_bytes: int) -> list[str]:

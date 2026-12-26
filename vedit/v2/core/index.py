@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal
@@ -96,42 +95,16 @@ class Hit(msgspec.Struct, frozen=True):
     context: str
 
 
-def overlap_index(spans: Iterable[Interval]) -> list[Interval]:
-    # Words may be points and saved restrictions may be reversed. Keep strict
-    # comparisons: among starts before the event ends, only the greatest end matters.
-    index: list[Interval] = []
-    for start, end in sorted((a, b) for a, b in spans if not math.isnan(a) and not math.isnan(b)):
-        if not index or end > index[-1][1]:
-            index.append((start, end))
-    return index
-
-
-def overlaps(start: float, end: float, spans: list[Interval]) -> bool:
-    # Both starts and ends are ordered. Touching edges do not overlap.
-    pos = bisect_left(spans, (end,))
-    return bool(pos and spans[pos - 1][1] > start)
-
-
 def visible_words(t: CompiledTimeline, src: str, words: list[WordTiming]) -> list[WordTiming]:
     from .review import same_take
 
-    hidden = overlap_index(
-        (r.start_s, r.end_s)
+    hidden = [
+        r
         for x in t.doc.sections
         for r in x.sources
         if r.roles and not {"microphone", "dialogue"}.intersection(r.roles) and same_take(t, src, r.source)
-    )
-    if not hidden:
-        return words
-
-    def visible(w: WordTiming) -> bool:
-        """A word ending exactly at a restricted start is hidden too."""
-        if math.isnan(w.start_s) or math.isnan(w.end_s):
-            return True
-        pos = bisect_right(hidden, (w.end_s, math.inf))
-        return not pos or hidden[pos - 1][1] <= w.start_s
-
-    return [w for w in words if visible(w)]
+    ]
+    return [w for w in words if not any(w.start_s < r.end_s and w.end_s >= r.start_s for r in hidden)] if hidden else words
 
 
 # Take time, edit order, cut or join label.

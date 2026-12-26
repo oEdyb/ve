@@ -2,13 +2,12 @@ import pytest
 from msgspec.structs import replace
 
 from vedit.v2.core import ops
-from vedit.v2.core.schema import CutItem, Op, ProjectDoc, Refused, Tracks, VersionPatch
+from vedit.v2.core.schema import CutItem, Op, ProjectDoc, Refused, Tracks
 
 DOC = ProjectDoc(state="edited", cuts=(CutItem("k1", "c0", "0s", "5s"),))
 
 
-@pytest.fixture
-def track_writes(monkeypatch):
+def test_caption_batch_materializes_lane_once(monkeypatch):
     writes = 0
 
     def counted(obj, **fields):
@@ -18,16 +17,12 @@ def track_writes(monkeypatch):
         return replace(obj, **fields)
 
     monkeypatch.setattr(ops, "replace", counted)
-    return lambda: writes
-
-
-def test_caption_batch_materializes_lane_once(track_writes):
     batch = tuple(Op("text", (f"f{i}", "Hi"), by="A") for i in range(100))
     result, changes, recorded = ops.apply_batch(DOC, batch + batch)
     assert result.tracks.texts == tuple(Op("text", (f"f{i}", "Hi"), f"t{i + 1}", "A") for i in range(100))
     assert changes == ["text"] * 100
     assert recorded == batch + batch
-    assert track_writes() == 1
+    assert writes == 1
 
 
 def test_branch_captions_keep_first_author_and_share_counter():
@@ -110,33 +105,3 @@ def test_audio_batch_preserves_unrelated_effect_with_no_arguments():
     assert result.tracks.audio_fx == (mute, replace(duck, id="afx2"))
     assert changes == ["duck"]
     assert recorded == (duck,) * 4
-
-
-def test_mixed_appends_materialize_tracks_once(track_writes):
-    text = Op("text", ("k1", "Hi"), by="A")
-    zoom = Op("zoom", ("k1", "1.5"))
-    hook = Op("hook", ("0s", "Hi"))
-    batch = (text, zoom, replace(text, by="B"), hook, zoom)
-    doc = replace(DOC, tracks=Tracks(texts=(replace(text, id="t1"),)), counters={"t": 2, "alt:z": 4})
-    result, changes, recorded = ops.apply_batch(doc, batch, "alt:")
-    assert result.tracks.texts == (*doc.tracks.texts, replace(text, id="alt:t1"), replace(hook, id="alt:t2"))
-    assert result.tracks.zooms == (replace(zoom, id="alt:z4"),)
-    assert result.counters == {"t": 2, "alt:z": 5, "alt:t": 3}
-    assert changes == ["text", "zoom", "hook"]
-    assert recorded == batch
-    assert ops.apply_batch(result, batch, "alt:") == (result, [], batch)
-    with pytest.raises(Refused, match="Unknown cut"):
-        ops.apply_batch(doc, (*batch, Op("zoom", ("k99", "2"))), "alt:")
-    assert track_writes() == 1
-
-
-def test_mixed_promotion_keeps_identical_main_items(track_writes):
-    text = Op("text", ("k1", "Hi"), by="A")
-    zoom = Op("zoom", ("k1", "1.5"))
-    patch = VersionPatch((text, zoom, replace(text, by="B"), zoom))
-    original = replace(text, id="t1", by="original")
-    doc = replace(DOC, tracks=Tracks(texts=(original,)), counters={"t": 2}, versions={"alt": patch})
-    result = ops.replay(doc, "alt", doc)
-    assert result.tracks == Tracks(texts=(original, replace(text, id="t2")), zooms=(replace(zoom, id="z1"),))
-    assert result.counters == {"t": 3, "z": 2}
-    assert track_writes() == 1

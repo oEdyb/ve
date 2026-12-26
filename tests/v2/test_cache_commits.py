@@ -1,3 +1,4 @@
+import os
 import sqlite3
 
 import pytest
@@ -303,3 +304,69 @@ def test_busy_piece_waits_for_its_own_duration_and_keeps_mux_order(timeline, chu
     assert waits[0][0] != waits[1][0]
     assert waits[-1] == (waits[0][0], renderer.CLAIM_WAIT_S + 2 * 6 / 30)
     assert chunks()[0] == 0
+
+
+def test_verify_handles_eviction_between_file_checks(tmp_path, monkeypatch):
+    cache = Cache(tmp_path)
+    chunk = cache.root / "clip.mp4"
+    chunk.write_bytes(b"data")
+    cache.register("clip", "chunk", chunk)
+    stat = type(chunk).stat
+
+    def disappear(path, **kwargs):
+        result = stat(path, **kwargs)
+        if path == chunk:
+            chunk.unlink()
+        return result
+
+    monkeypatch.setattr(type(chunk), "stat", disappear)
+    try:
+        # Either side of the eviction is a consistent observation.
+        assert cache.verify() in ([], ["clip"])
+        assert cache.verify() == ["clip"]
+    finally:
+        cache.db.close()
+
+
+@pytest.mark.parametrize("damage", ["retarget", "replace", "rewrite"])
+def test_chunk_rejects_same_length_damage(tmp_path, timeline, chunks, damage):
+    chunks()
+    cache = Cache(tmp_path)
+    try:
+        path = cache.chunk(renderer._chunk_key(timeline, timeline.shots[0], True, "h264", "libx264"))
+        other = tmp_path / "wrong.mp4"
+        stamp = path.stat()
+        other.write_bytes(b"x" * stamp.st_size)
+        os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        if damage == "retarget":
+            path.unlink()
+            path.symlink_to(other)
+        elif damage == "replace":
+            other.replace(path)
+        else:
+            path.write_bytes(other.read_bytes())
+            os.utime(path, (1, 1))
+        rendered, _, data = chunks()
+        assert rendered == 1 and data == expected(timeline)
+        if damage == "retarget":
+            assert other.read_bytes().startswith(b"x")
+    finally:
+        cache.db.close()
+
+
+def test_legacy_unstamped_rows_rebuild_once_without_failing_verify(tmp_path):
+    cache = Cache(tmp_path)
+    try:
+        chunk = cache.root / "legacy.mp4"
+        chunk.write_bytes(b"abcd")
+        with cache.db:
+            cache.db.execute(
+                "INSERT INTO artifacts VALUES(?,?,?,?,?,?)",
+                ("legacy", "chunk", str(chunk.absolute()), 4, 1, 0),
+            )
+        assert cache.verify() == []
+        assert not cache.reusable("legacy", chunk)
+        chunk.write_bytes(b"short")
+        assert cache.verify() == ["legacy"]
+    finally:
+        cache.db.close()

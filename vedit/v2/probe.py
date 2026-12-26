@@ -12,7 +12,7 @@ import msgspec
 from vedit import media
 from vedit.v2.core.schema import BackendUnavailable
 
-from .cache import Cache
+from .cache import Cache, file_stamp
 from .core.schema import Refused, SourceTrack
 
 
@@ -90,7 +90,7 @@ def _cuda() -> bool:
 
 
 @lru_cache(maxsize=256)
-def _gpu_format(path: str, stamp: tuple[int, int]) -> str:
+def _gpu_format(path: str, stamp: tuple[int, ...]) -> str:
     raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt", "-of", "json", path])
     streams = msgspec.json.decode(raw.stdout, type=dict[str, list[_Picture]]).get("streams") or [_Picture()]
     return streams[0].pix_fmt if (streams[0].codec_name, streams[0].pix_fmt) in NVDEC else ""
@@ -101,8 +101,7 @@ def gpu_format(path: str) -> str:
     if not _cuda():
         return ""
     try:
-        stat = Path(path).stat()
-        return _gpu_format(path, (stat.st_size, stat.st_mtime_ns))
+        return _gpu_format(path, file_stamp(Path(path)))
     except media.ToolStopped:
         raise
     except (media.ToolFailed, msgspec.DecodeError, OSError):
@@ -118,27 +117,11 @@ def _microseconds(value: object) -> int | Fraction:
     return Fraction(text) * 1_000_000
 
 
-class _GridReport(msgspec.Struct):
-    packets: list[dict[str, object]]
-    streams: list[Stream] = []
-
-
 def grid(path: Path, v: Stream) -> tuple[int, bool]:
-    return video_grid(path, v)[1]
-
-
-def video_grid(path: Path, v: Stream | None = None) -> tuple[Stream, tuple[int, bool]]:
-    """Read packet times and, for freshly encoded chunks, the stream they belong to in the same pass."""
-    entries = "packet=pts_time"
-    if v is None:
-        entries += ":stream=codec_type,nb_frames,r_frame_rate,time_base"
-    raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json", path]).stdout
+    raw = media.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "json", path]).stdout
     try:
-        report = msgspec.json.decode(raw, type=_GridReport)
-        if v is None:
-            (v,) = report.streams
-        packets = report.packets
-        pts = sorted(_microseconds(p["pts_time"]) for p in packets)
+        packets = msgspec.json.decode(raw, type=dict[str, list[Packet]])["packets"]
+        pts = sorted(_microseconds(p.pts_time) for p in packets)
         if not pts or (v.nb_frames.isdigit() and int(v.nb_frames) != len(pts)):
             raise ValueError
         step = 1_000_000 / Fraction(v.r_frame_rate)
@@ -150,12 +133,11 @@ def video_grid(path: Path, v: Stream | None = None) -> tuple[Stream, tuple[int, 
     # Compare in a shared unit so even fractional frame rates need no rounding.
     scale = math.lcm(step.denominator, tolerance.denominator)
     stride, limit = int(step * scale), int(tolerance * scale)
-    variable = any(abs((p - pts[0]) * scale - i * stride) > limit for i, p in enumerate(pts))
-    return v, (len(pts), variable)
+    return len(pts), any(abs((p - pts[0]) * scale - i * stride) > limit for i, p in enumerate(pts))
 
 
 @lru_cache(maxsize=256)
-def _steady(path: Path, seconds: int, sha: str, stamp: tuple[int, int]) -> bool:
+def _steady(path: Path, seconds: int, sha: str, stamp: tuple[int, ...]) -> bool:
     """Whether the decoder reports one picture format from the start. `stamp` drops the answer when the file changes."""
     if sha:
         return media.sha256(path) == sha
@@ -200,7 +182,6 @@ def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") ->
         stream = info.streams[0]
         zero = float(info.format.start_time)
         shown = [float(p.pts_time) - zero for p in info.packets if p.pts_time and "D" not in p.flags]
-        stat = path.stat()
         if (
             # These containers index keyframes. Others can land between them.
             info.format.format_name.startswith(("mov,", "matroska,"))
@@ -214,7 +195,7 @@ def seek_before(path: Path, at: float, end: float, fps: float, sha: str = "") ->
             # FFmpeg rebuilds the graph when the picture format changes, which restarts fps and trim. Only H.264 is cheap to check.
             and (sha or stream.codec_name == "h264")
             # Doubling the checked length lets later cuts reuse the answer. FFmpeg reads a little past `end`.
-            and _steady(path, 2 ** math.ceil(math.log2(end + 4)), sha, (stat.st_size, stat.st_mtime_ns))
+            and _steady(path, 2 ** math.ceil(math.log2(end + 4)), sha, file_stamp(path))
         ):
             return k
     except media.ToolStopped:
@@ -258,9 +239,16 @@ def _pcm_duration(path: Path) -> float | None:
 
 def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, group: str = "", fps: int = 30) -> SourceTrack:
     path = path.resolve()
+    original = file_stamp(path)
+
+    def check_source() -> None:
+        if file_stamp(path) != original:
+            raise Refused(f"Source changed during ingest: {path}", "Retry ve init once the source has finished writing")
+
     sha = cache.file_fingerprint(path)
     duration = _pcm_duration(path)
     if duration is not None:
+        check_source()
         return SourceTrack(key, role, str(path), offset_s=offset, duration_s=duration, sha256=sha, group=group, audio=True)
     info = probe(path)
     video = next((v for v in info.streams if v.codec_type == "video"), None)
@@ -278,7 +266,7 @@ def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, grou
             name = f"{sha}-{fps}"
             out = cache.root / "cfr" / f"{name}.mp4"
             out.parent.mkdir(exist_ok=True)
-            if not out.exists():
+            if not cache.reusable(name, out):
                 tmp = out.with_name(f"{uuid4()}.mp4")
                 try:
                     media.run(
@@ -302,19 +290,21 @@ def track(cache: Cache, path: Path, key: str, role: str, offset: float = 0, grou
                         ],
                         timeout=7200,
                     )
+                    check_source()
                     tmp.replace(out)
                 finally:
                     tmp.unlink(missing_ok=True)
-            cache.register(name, "cfr", out, True)
             normalized = str(out)
             video = next(v for v in probe(out).streams if v.codec_type == "video")
             frames, vfr = grid(out, video)
             if vfr:
                 raise BackendUnavailable("CFR verification failed", "ve init --help")
+            cache.register(name, "cfr", out, True)
         rate = Fraction(video.r_frame_rate)
         duration = frames / float(rate)
     if duration <= 0 or not (video or audio):
         raise BackendUnavailable(f"No usable media in {path}", "ve init --help")
+    check_source()
     return SourceTrack(
         key,
         role,
